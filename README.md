@@ -1,0 +1,106 @@
+# histoloc
+
+Menghitung *lines of code* untuk **setiap rilis (tag), setiap hari (commit first-parent terakhir per hari), dan HEAD** dari repo git mana pun, dari commit pertama sampai hari ini.
+
+```
+browser ──► histoloc-api (Go + Gin, Svelte ter-embed) ──► PostgreSQL ◄── histoloc-scanner (Rust)
+                    │ submit / refresh = INSERT jobs           ▲               │ git fetch (blobless) ─► GitHub dll.
+                    └──── SSE progres ◄────────────────────────┘               └ tokei: hitung blob baru saja
+```
+
+## Menjalankan
+
+```bash
+cp .env.example .env            # isi POSTGRES_PASSWORD (dan GITHUB_TOKEN opsional)
+docker compose up -d --build    # http://localhost:8080
+docker compose --profile tls up -d --build   # + Caddy HTTPS untuk $DOMAIN
+```
+
+Saat start, API menjalankan migrasi dan seed project kurasi (Laravel, Laravel skeleton, Chromium), lalu scheduler mengantre sync. Repo lain bisa di-submit siapa pun dari halaman depan.
+
+Pengembangan lokal (4 terminal): `make dev-db`, `make dev-api`, `make dev-scanner`, `make dev-web` (Vite di :5173, proxy `/api` ke :8080). Test: `make test`.
+
+## Struktur
+
+| Folder | Isi |
+|---|---|
+| `db/migrations/` | Skema (kontrak antara Go dan Rust) + seed kurasi. Dijalankan oleh API saat start |
+| `scanner/` | Rust: `worker` (antrean job), `measure` (PoC tanpa DB), `refs` (hitung tag tanpa download) |
+| `api/` | Go/Gin: API publik, validasi URL submit, cooldown refresh, rate limit, SSE, scheduler sync |
+| `web/` | SvelteKit (adapter-static) → di-embed ke binary Go |
+| `deploy/` | Caddyfile |
+
+## Cara kerja inti (memo berbasis SHA)
+
+1. `git ls-remote` membandingkan tag/HEAD dengan DB (beberapa KB). Tidak ada yang baru berarti selesai.
+2. Per snapshot: `fetch --depth=1 --filter=blob:none` mengambil commit + semua tree, tanpa isi file, ke folder sementara.
+3. Tree yang SHA-nya sudah ada di `tree_stats` tidak dibuka. Blob baru diambil per batch (`fetch --stdin`), dihitung tokei, disimpan ke `blob_stats`, lalu packfile-nya **langsung dihapus**.
+4. Statistik tree baru disimpan, lalu snapshot diagregasi per (komponen, kind, bahasa).
+5. Folder sementara dihapus. DB menyimpan angka per SHA, bukan kode.
+
+**Batch + paralel.** Worker mengklaim satu job menurut prioritas, lalu ikut mengambil job lain dari source yang sama (bertetangga dalam waktu). Satu fetch tree dan satu fetch blob dipakai untuk seluruh batch, tapi agregasi akhir tetap dari root tree masing-masing snapshot, sehingga hasilnya identik dengan scan satu per satu (dibuktikan oleh `histoloc-scanner verify`). Ukuran batch = `BATCH_TREE_BUDGET / tree per snapshot` (Laravel 100, Chromium ±2), dibatasi `BATCH_MAX`. `CONCURRENCY` worker berjalan paralel. Kalau batch gagal, setiap snapshot diulang satu per satu.
+
+Memo bersifat global lintas repo (fork dan kode vendored ikut berbagi). `classify::VER` dinaikkan bila engine hitung atau aturan klasifikasi berubah.
+
+Kind: `src`, `tests`, `vendor`, `docs`, `examples`, `generated`. Aturan direktori terluar menang (`vendor/x/tests/a.php` → vendor). Konfigurasi per source: `path_prefixes`, `component_root`, `tag_pattern`, `tag_select` (`all|first_per_major|last_per_major`), `sample_daily`, `sample_since/until`, `max_tags`, `priority`.
+
+## Churn (baris ditambahkan / dibuang)
+
+Untuk setiap source (kecuali Chromium, `sources.churn = false`) disimpan **mirror blobless** (semua commit + tree, tanpa isi file; laravel/framework ±50 MB) di `/data/mirror`. Job `churn_source` (otomatis setelah setiap sync) menghitung tiga jenis pasangan:
+
+| Jenis | Dibandingkan dengan |
+|---|---|
+| `commit` | setiap commit first-parent vs first parent-nya (merge = seluruh PR) |
+| `prev` | snapshot sebelumnya: harian vs hari sebelumnya, tag vs versi sebelumnya di major yang sama, HEAD vs harian terakhir |
+| `major` | rilis stabil pertama tiap major vs milik major sebelumnya |
+
+- `git diff-tree` di mirror memberi daftar file yang berubah tanpa mengunduh isi. Hanya blob yang belum ada di memo yang diunduh, lalu packfile-nya dibuang lagi.
+- **+/− baris** dari diff histogram (sama dengan `git diff --numstat --diff-algorithm=histogram`). **Net code/comment/blank** eksak dari tokei (baru − lama).
+- File yang dipindah dengan isi **dan bahasa** sama = moved (0 baris). Net-nya pindah dari komponen lama ke komponen baru.
+- Memo `blob_diff (old_sha, new_sha)` dipakai bersama lintas commit, rilis, dan repo.
+
+Verifikasi:
+- `histoloc-scanner verify-diff`: 500/500 file yang berubah di sejarah Laravel identik dengan `git diff --numstat`.
+- Invarian: Σ net churn semua commit sampai HEAD = LOC HEAD, per (komponen × kind × bahasa). Laravel framework 258/258 kombinasi cocok, Laravel Rust 91/91 dan 25/25.
+
+## Kontributor, aktivitas, hotspot
+
+- **Commit mana yang dihitung untuk orang:** setiap commit **non-merge** yang masuk ke branch utama, baik di jalur utama maupun yang masuk lewat merge PR (`kind = side`), masing-masing dibandingkan dengan parent-nya sendiri. Merge commit **tidak** dikreditkan ke orang yang melakukan merge. Di laravel/framework ada 3.697 merge di jalur utama (2.824 oleh Taylor Otwell); tanpa aturan ini hanya 840 author terlihat, bukan 4.910.
+- **Grafik churn proyek** tetap memakai jalur utama (merge = satu perubahan), karena di level proyek itu benar.
+- **Identitas:** `.mailmap` repo, lalu union-find atas email ↔ nama yang dinormalisasi ↔ login GitHub noreply (`scanner/src/identity.rs`). Contoh: laravel/framework tidak punya `.mailmap`, dan Taylor Otwell muncul dengan 3 email, yang digabung menjadi satu. Dua orang dengan nama persis sama ikut tergabung (seperti `git shortlog`). Nama yang tampil adalah nama yang paling sering dipakai sepanjang sejarah.
+- **Privasi:** email (kunci identitas) tidak pernah keluar dari database. API hanya mengirim nama dan hash.
+- **Bot** (`[bot]`, dependabot, github-actions, StyleCI, renovate, …) disembunyikan secara default.
+- **AI agent** (Amp `ampcode.com`, Claude `anthropic.com`, Copilot, Cursor, OpenHands, Codex, `(aider)`) diberi label "AI" dan **ditampilkan secara default** (sama seperti GitHub); bisa disembunyikan lewat toggle (`?ai=0`). Satu agent = satu email. AI agent dan bot tidak pernah digabung dengan identitas manusia.
+- **Commits = author atau co-author** (`Co-authored-by`), dihitung sekali per commit, sama seperti halaman contributors GitHub. Kolom "As author" dan "Co-authored" memberi rinciannya. Baris kode tetap dikreditkan ke author utama. Cocok dengan GitHub: laravel/rust-framework Taylor Otwell 1.979 vs 1.978 dan Amp 1.726 vs 1.725 (selisih 1 commit karena waktu sinkronisasi).
+- **Hotspot:** file yang paling sering diubah (jumlah commit, jumlah orang, +/−), dari tabel `churn_files`.
+
+## Hasil PoC (2 Des 2026, MacBook, koneksi rumah)
+
+| Pengukuran | Hasil |
+|---|---|
+| laravel/framework v12.0.0, scan dingin | 2.554 blob, 13 MB diunduh, **4,9 dtk**, disk puncak 2 MB |
+| v12.1.0 setelahnya (memo) | 63 blob baru (692 dari memo), 1 MB, **2,1 dtk** |
+| Laravel 1 (commit pertama, 8 Jun 2011) | framework di `system/`: 48 file, **2.479 baris kode** |
+| Laravel v3.2.14 (`laravel/`) | 21.302 baris kode |
+| laravel/framework HEAD (13.x) | 381.292 baris kode, 3.535 file |
+| Sejarah commit laravel/laravel (treeless) | 2,2 MB untuk 3.670 commit first-parent |
+| Worker end-to-end (386 snapshot) | 0 gagal, rata-rata **2,2 dtk/snapshot**, DB 32 MB |
+| Chromium `ls-remote` | 40.175 tag dalam 1,9 dtk; `^\d+\.0\.\d+\.0$` = 7.706; `first_per_major` = **158 milestone** |
+| **Chromium HEAD, scan dingin** | 521.439 file, **44,3 juta baris kode**; tree 18 MB (9 dtk); 374.042 blob = 2,43 GB dalam 7,5 mnt (~5,4 MB/dtk); hitung 16,7 dtk CPU; total **8 mnt 18 dtk**; **disk puncak 52 MB; RAM puncak 633 MB** |
+| Docker idle | scanner 28 MB, API 9 MB, Postgres 54 MB |
+| **Batch + paralel** (2 worker, batch adaptif) | 2.788 snapshot dalam 2 menit (**±23/dtk**, sebelumnya ±0,55/dtk, ±40×). RAM scanner 366 MB |
+| **Churn semua source** (20.014 pasangan, 99 ribu diff unik) | ±4–6 menit, 0 gagal; mirror total 70 MB |
+| **Golden test** (`verify`, batch vs per-snapshot) | framework 384/384 dan Laravel 1–3 33/33 **identik**; batch 77 ms/snapshot dengan memo kosong vs 1.831 ms |
+
+Kesimpulan: Chromium muat di VPS 2 vCPU / 4 GB / 60 GB. Bottleneck-nya bandwidth unduh blob, bukan CPU, RAM, atau disk.
+
+## Belum dikerjakan / langkah berikutnya
+
+1. Mode "repo hangat" (blobless clone permanen per source) untuk repo kecil belum dibuat. Setelah batching, kebutuhannya kecil.
+2. **Biaya inkremental antar milestone Chromium belum diukur**: `make poc-chromium-two`.
+3. `tree_entries` berkedalaman terbatas (untuk treemap/diff antar tag) belum ada.
+4. Churn Chromium (perlu mirror blobless ±1,3 juta commit, tidak muat di disk target). Kontributor dan hotspot belum ada.
+5. Belum ada login (GitHub OAuth). Rate limit submit masih per IP di memori.
+6. Repo privat belum didukung (fase 2).
+7. File di atas 5 MB tetap terunduh tapi dihitung 0 baris. File tanpa ekstensi yang bergantung pada shebang tidak terdeteksi bahasanya.
+8. Admin UI untuk source kurasi belum ada (sementara lewat SQL).

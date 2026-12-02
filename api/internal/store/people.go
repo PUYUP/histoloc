@@ -1,0 +1,237 @@
+package store
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// PeopleFilter narrows contributor, activity and hotspot queries.
+type PeopleFilter struct {
+	Since  *time.Time // nil = all time
+	Series string     // "" = every series of the project
+	Kinds  []string   // src, tests, vendor, docs, other (lines only)
+	Bots   bool       // include automation accounts
+	HideAI bool       // leave out AI coding agents (Amp, Claude, Copilot, ...)
+}
+
+// personID hides the identity key (derived from an email) behind an opaque hash.
+func personID(key string) string {
+	h := sha256.Sum256([]byte("histoloc:" + key))
+	return hex.EncodeToString(h[:6])
+}
+
+// partCTE: everyone who took part in each commit of "c" - the author and every
+// Co-authored-by (as GitHub counts contributions). Lines stay with the author.
+// The AI filter is a fixed fragment chosen by a bool, never user text.
+func partCTE(f PeopleFilter) string {
+	ai := ""
+	if f.HideAI {
+		ai = " AND k NOT LIKE 'ai:%'"
+	}
+	return `,
+part AS (
+    SELECT c.id, c.author_key AS k, true AS is_author, c.committed_at FROM c
+    UNION ALL
+    SELECT c.id, ck, false, c.committed_at FROM c, unnest(c.coauthor_keys) ck WHERE ck <> c.author_key),
+pf AS (SELECT * FROM part WHERE ($4 OR k NOT LIKE 'bot:%')` + ai + `)`
+}
+
+const kindCase = `CASE WHEN cs.kind IN ('src', 'tests', 'vendor', 'docs') THEN cs.kind ELSE 'other' END`
+
+// authored selects commits that count for people: every non-merge commit that reached the
+// branch (first-parent non-merges + commits merged in). Merge commits are excluded so the
+// person who merged a PR is not credited with its contents.
+const authored = `((p.kind = 'commit' AND NOT p.is_merge) OR p.kind = 'side')`
+
+// commitsCTE selects the project's analysed authored commits matching the filter as "c".
+const commitsCTE = `
+c AS (
+    SELECT p.id, p.author_key, p.author_name, p.author_bot, p.coauthor_keys, p.coauthor_names, p.committed_at
+      FROM churn_pairs p JOIN sources so ON so.id = p.source_id
+     WHERE so.project_id = $1 AND ` + authored + ` AND p.status = 'done' AND p.author_key IS NOT NULL
+       AND ($2::timestamptz IS NULL OR p.committed_at >= $2)
+       AND ($3 = '' OR so.series = $3)
+       AND ($4 OR NOT p.author_bot))`
+
+type Contributor struct {
+	ID         string    `json:"id"`
+	Name       string    `json:"name"`
+	Bot        bool      `json:"bot"`
+	AI         bool      `json:"ai"`
+	Commits    int64     `json:"commits"`
+	AsAuthor   int64     `json:"as_author"`
+	CoAuthored int64     `json:"co_authored"`
+	Added      int64     `json:"added"`
+	Removed    int64     `json:"removed"`
+	NetCode    int64     `json:"net_code"`
+	First      time.Time `json:"first"`
+	Last       time.Time `json:"last"`
+	Components []string  `json:"components"` // where most of their lines went
+	key        string
+}
+
+type Contributors struct {
+	People  []Contributor `json:"people"`
+	Total   int64         `json:"total"`   // distinct people in the period
+	Commits int64         `json:"commits"` // commits in the period
+}
+
+func (s *Store) Contributors(ctx context.Context, project int64, f PeopleFilter, sortBy string, limit int) (*Contributors, error) {
+	order := "commits DESC, added DESC"
+	if sortBy == "lines" {
+		order = "added + removed DESC, commits DESC"
+	}
+	out := &Contributors{People: []Contributor{}}
+	keys := []string{}
+	rows, err := s.DB.Query(ctx, `WITH `+commitsCTE+partCTE(f)+`,
+lines AS (
+    SELECT cs.pair_id,
+           sum(cs.lines_added) FILTER (WHERE `+kindCase+` = ANY($5)) a,
+           sum(cs.lines_removed) FILTER (WHERE `+kindCase+` = ANY($5)) r,
+           sum(cs.net_code) FILTER (WHERE `+kindCase+` = ANY($5)) n
+      FROM churn_stats cs WHERE cs.pair_id IN (SELECT id FROM c) GROUP BY 1),
+names AS (  -- the name a person used most often over ALL history, as author or co-author
+    SELECT DISTINCT ON (k) k, name FROM (
+        SELECT p.author_key k, p.author_name name, count(*) n
+          FROM churn_pairs p JOIN sources so ON so.id = p.source_id
+         WHERE so.project_id = $1 AND `+authored+` AND p.author_key IN (SELECT k FROM pf)
+         GROUP BY 1, 2
+        UNION ALL
+        SELECT x.ck, x.cn, count(*)
+          FROM churn_pairs p JOIN sources so ON so.id = p.source_id, unnest(p.coauthor_keys, p.coauthor_names) AS x(ck, cn)
+         WHERE so.project_id = $1 AND `+authored+` AND x.ck IN (SELECT k FROM pf)
+         GROUP BY 1, 2) y
+     ORDER BY k, n DESC),
+agg AS (
+    SELECT pf.k, count(DISTINCT pf.id) commits,
+           count(*) FILTER (WHERE pf.is_author) as_author, count(*) FILTER (WHERE NOT pf.is_author) as_co,
+           COALESCE(sum(l.a) FILTER (WHERE pf.is_author), 0)::bigint added,
+           COALESCE(sum(l.r) FILTER (WHERE pf.is_author), 0)::bigint removed,
+           COALESCE(sum(l.n) FILTER (WHERE pf.is_author), 0)::bigint net,
+           min(pf.committed_at) first, max(pf.committed_at) last
+      FROM pf LEFT JOIN lines l ON l.pair_id = pf.id GROUP BY 1)
+SELECT agg.k, names.name, agg.k LIKE 'bot:%', agg.k LIKE 'ai:%', agg.commits, agg.as_author, agg.as_co, agg.added, agg.removed, agg.net,
+       agg.first, agg.last, count(*) OVER (), (SELECT count(*) FROM c)
+  FROM agg JOIN names USING (k)
+ ORDER BY `+order+` LIMIT $6`, project, f.Since, f.Series, f.Bots, f.Kinds, limit)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var p Contributor
+		if err := rows.Scan(&p.key, &p.Name, &p.Bot, &p.AI, &p.Commits, &p.AsAuthor, &p.CoAuthored, &p.Added, &p.Removed, &p.NetCode,
+			&p.First, &p.Last, &out.Total, &out.Commits); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		p.ID = personID(p.key)
+		p.Components = []string{}
+		out.People = append(out.People, p)
+		keys = append(keys, p.key)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(keys) == 0 {
+		return out, nil
+	}
+	// top 3 components per person by lines touched
+	crows, err := s.DB.Query(ctx, `WITH `+commitsCTE+partCTE(f)+`
+SELECT k, component FROM (
+    SELECT pf.k, cs.component, row_number() OVER (PARTITION BY pf.k ORDER BY sum(cs.lines_added + cs.lines_removed) DESC) rn
+      FROM pf JOIN churn_stats cs ON cs.pair_id = pf.id
+     WHERE pf.k = ANY($5) AND cs.lines_added + cs.lines_removed > 0
+     GROUP BY pf.k, cs.component) x
+ WHERE rn <= 3 ORDER BY k, rn`, project, f.Since, f.Series, f.Bots, keys)
+	if err != nil {
+		return nil, err
+	}
+	defer crows.Close()
+	idx := map[string]int{}
+	for i, p := range out.People {
+		idx[p.key] = i
+	}
+	for crows.Next() {
+		var k, comp string
+		if err := crows.Scan(&k, &comp); err != nil {
+			return nil, err
+		}
+		if i, ok := idx[k]; ok {
+			out.People[i].Components = append(out.People[i].Components, comp)
+		}
+	}
+	return out, crows.Err()
+}
+
+type ActivityBucket struct {
+	At         time.Time `json:"at"`
+	Commits    int64     `json:"commits"`
+	Authors    int64     `json:"authors"`     // distinct people committing in the period
+	NewAuthors int64     `json:"new_authors"` // people whose first commit ever falls in the period
+}
+
+func (s *Store) Activity(ctx context.Context, project int64, bucket string, f PeopleFilter) ([]ActivityBucket, error) {
+	rows, err := s.DB.Query(ctx, `WITH `+commitsCTE+partCTE(f)+`,
+firsts AS (SELECT k, min(committed_at) f FROM pf GROUP BY 1),
+b AS (SELECT date_trunc($5, committed_at AT TIME ZONE 'UTC') t, count(DISTINCT id) commits, count(DISTINCT k) authors FROM pf GROUP BY 1),
+n AS (SELECT date_trunc($5, f AT TIME ZONE 'UTC') t, count(*) n FROM firsts GROUP BY 1)
+SELECT b.t AT TIME ZONE 'UTC', b.commits, b.authors, COALESCE(n.n, 0) FROM b LEFT JOIN n USING (t) ORDER BY 1`,
+		project, nil, f.Series, f.Bots, bucket)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (ActivityBucket, error) {
+		var a ActivityBucket
+		err := r.Scan(&a.At, &a.Commits, &a.Authors, &a.NewAuthors)
+		return a, err
+	})
+}
+
+type Hotspot struct {
+	Series    string    `json:"series"`
+	Path      string    `json:"path"`
+	Component string    `json:"component"`
+	Commits   int64     `json:"commits"`
+	Authors   int64     `json:"authors"`
+	Added     int64     `json:"added"`
+	Removed   int64     `json:"removed"`
+	Last      time.Time `json:"last"`
+	Exists    bool      `json:"exists"` // false when the file has since been deleted or moved away
+}
+
+func (s *Store) Hotspots(ctx context.Context, project int64, f PeopleFilter, limit int) ([]Hotspot, error) {
+	rows, err := s.DB.Query(ctx, `WITH `+commitsCTE+partCTE(f)+`,
+files AS (
+    SELECT so.series, cf.path, max(cf.component) component, count(DISTINCT cf.pair_id) commits,
+           sum(cf.lines_added)::bigint added, sum(cf.lines_removed)::bigint removed,
+           max(c.committed_at) last,
+           (array_agg(cf.status ORDER BY c.committed_at DESC))[1] last_status
+      FROM c JOIN churn_files cf ON cf.pair_id = c.id
+      JOIN churn_pairs p ON p.id = c.id JOIN sources so ON so.id = p.source_id
+     WHERE (CASE WHEN cf.kind IN ('src', 'tests', 'vendor', 'docs') THEN cf.kind ELSE 'other' END) = ANY($5)
+     GROUP BY so.series, cf.path
+     ORDER BY count(DISTINCT cf.pair_id) DESC, sum(cf.lines_added) + sum(cf.lines_removed) DESC LIMIT $6),
+people AS (  -- authors and co-authors who touched each of the top files
+    SELECT so.series, cf.path, count(DISTINCT pf.k) n
+      FROM pf JOIN churn_files cf ON cf.pair_id = pf.id
+      JOIN churn_pairs p ON p.id = pf.id JOIN sources so ON so.id = p.source_id
+     WHERE (so.series, cf.path) IN (SELECT series, path FROM files)
+     GROUP BY 1, 2)
+SELECT f.series, f.path, f.component, f.commits, COALESCE(pe.n, 0), f.added, f.removed, f.last, f.last_status <> 'D'
+  FROM files f LEFT JOIN people pe USING (series, path)
+ ORDER BY f.commits DESC, f.added + f.removed DESC`,
+		project, f.Since, f.Series, f.Bots, f.Kinds, limit)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (Hotspot, error) {
+		var h Hotspot
+		err := r.Scan(&h.Series, &h.Path, &h.Component, &h.Commits, &h.Authors, &h.Added, &h.Removed, &h.Last, &h.Exists)
+		return h, err
+	})
+}

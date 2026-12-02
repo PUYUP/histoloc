@@ -1,0 +1,806 @@
+//! Worker loop and job handlers.
+
+use crate::churn;
+use crate::db::{self, Job, PgMemo};
+use crate::git::{self, Oid, Scratch};
+use crate::scan::{self, ScanOpts};
+use anyhow::{anyhow, bail, Result};
+use chrono::{DateTime, NaiveDate, TimeZone, Utc};
+use postgres::Client;
+use regex::Regex;
+use postgres::fallible_iterator::FallibleIterator;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+pub struct Worker {
+    pub main: Client,
+    pub side: Client, // progress updates + LISTEN, so it is free while `main` is busy
+    pub data_dir: PathBuf,
+    pub id: String,
+    pub opts: ScanOpts,
+    pub batch: BatchCfg,
+}
+
+#[derive(Clone, Copy)]
+pub struct BatchCfg {
+    /// trees one worker may hold per batch (cold-scan size of a snapshot is the unit)
+    pub tree_budget: i64,
+    pub max: i64,
+}
+
+impl Worker {
+    pub fn run(&mut self) -> Result<()> {
+        self.side.batch_execute("LISTEN histoloc_jobs")?;
+        eprintln!("worker {} ready", self.id);
+        loop {
+            match db::claim(&mut self.main, &self.id)? {
+                Some(job) if job.kind == "scan_snapshot" => self.scan_jobs(job)?,
+                Some(job) => self.handle(job)?,
+                None => {
+                    // sleep until a job is inserted (NOTIFY) or 30s pass (delayed retries)
+                    let mut n = self.side.notifications();
+                    let _ = n.timeout_iter(Duration::from_secs(30)).next();
+                    while let Ok(Some(_)) = n.iter().next() {}
+                }
+            }
+        }
+    }
+
+    fn handle(&mut self, job: Job) -> Result<()> {
+        let t = Instant::now();
+        eprintln!("job {} {} {}", job.id, job.kind, job.payload);
+        let res = match job.kind.as_str() {
+            "sync_source" => self.sync_source(&job),
+            "churn_source" => self.churn_source(&job),
+            other => Err(anyhow!("unknown job type {other}")),
+        };
+        match res {
+            Ok(()) => {
+                db::finish(&mut self.main, job.id)?;
+                eprintln!("job {} done in {:.1}s", job.id, t.elapsed().as_secs_f32());
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                eprintln!("job {} failed: {msg}", job.id);
+                let retry = db::fail(&mut self.main, &job, &msg)?;
+                if !retry {
+                    self.record_final_failure(&job, &msg)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn record_final_failure(&mut self, job: &Job, msg: &str) -> Result<()> {
+        if let Some(id) = job.payload.get("snapshot_id").and_then(|v| v.as_i64()) {
+            self.main.execute(
+                "UPDATE snapshots SET status = 'failed', error = $2 WHERE id = $1",
+                &[&id, &msg],
+            )?;
+        }
+        if let Some(id) = job.payload.get("source_id").and_then(|v| v.as_i64()) {
+            self.main.execute(
+                "UPDATE sources SET last_error = $2, last_checked_at = now() WHERE id = $1",
+                &[&id, &msg],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn progress(&mut self, job: i64, msg: &str) {
+        let _ = db::progress(&mut self.side, job, msg);
+    }
+
+    // ---------------------------------------------------------------- sync_source
+
+    fn sync_source(&mut self, job: &Job) -> Result<()> {
+        let sid = job.payload["source_id"].as_i64().ok_or_else(|| anyhow!("source_id missing"))?;
+        let r = self.main.query_one(
+            "SELECT r.id, r.url, s.tag_pattern, s.max_tags, s.include_head, s.sample_daily,
+                    s.sample_since, s.sample_until, s.priority, r.default_branch, s.tag_select
+               FROM sources s JOIN repos r ON r.id = s.repo_id WHERE s.id = $1",
+            &[&sid],
+        )?;
+        let repo_id: i64 = r.get(0);
+        let url: String = r.get(1);
+        let tag_pattern: Option<String> = r.get(2);
+        let max_tags: i32 = r.get(3);
+        let include_head: bool = r.get(4);
+        let sample_daily: bool = r.get(5);
+        let since: Option<NaiveDate> = r.get(6);
+        let until: Option<NaiveDate> = r.get(7);
+        let priority: i32 = r.get(8);
+        let tag_select: String = r.get(10);
+
+        self.progress(job.id, "listing remote refs");
+        let refs = git::ls_remote(&url)?;
+        let branch = refs.head_branch.clone().or(r.get(9)).unwrap_or_else(|| "main".into());
+        self.main.execute(
+            "UPDATE repos SET default_branch = $2 WHERE id = $1",
+            &[&repo_id, &branch],
+        )?;
+
+        let mut rows: Vec<SnapRow> = Vec::new();
+
+        // tags
+        let re = match tag_pattern.as_deref() {
+            None => Some(Regex::new(".*")?),
+            Some("") => None,
+            Some(p) => Some(Regex::new(p)?),
+        };
+        if let Some(re) = re {
+            let matched: Vec<_> = refs.tags.iter().filter(|(n, _)| re.is_match(n)).cloned().collect();
+            let tags = select_tags(matched, &tag_select)?;
+            if max_tags > 0 && tags.len() > max_tags as usize {
+                bail!("{} tags match, limit is {max_tags}; narrow tag_pattern or ask an admin", tags.len());
+            }
+            for (name, sha) in tags {
+                let (ma, mi, pa, pre) = parse_version(&name);
+                rows.push(SnapRow { kind: "tag", name, sha, v: [ma, mi, pa], pre, at: None });
+            }
+        }
+
+        // HEAD of the default branch = "today"
+        if include_head {
+            if let Some(sha) = refs.head_sha {
+                rows.push(SnapRow { kind: "head", name: "HEAD".into(), sha, v: [None; 3], pre: false, at: None });
+            }
+        }
+
+        // last first-parent commit of every UTC day
+        if sample_daily {
+            self.progress(job.id, "updating commit history (treeless)");
+            let meta = self.data_dir.join("meta").join(format!("source-{sid}.git"));
+            git::update_meta_repo(&meta, &url, &branch)?;
+            let mut days: BTreeMap<NaiveDate, (Oid, i64)> = BTreeMap::new();
+            for (sha, ts) in git::first_parent_log(&meta, &branch)? {
+                let Some(dt) = Utc.timestamp_opt(ts, 0).single() else { continue };
+                let d = dt.date_naive();
+                if since.is_some_and(|s| d < s) || until.is_some_and(|u| d > u) {
+                    continue;
+                }
+                days.entry(d).or_insert((sha, ts)); // log is newest first -> first seen = last of day
+            }
+            for (d, (sha, ts)) in days {
+                rows.push(SnapRow {
+                    kind: "daily",
+                    name: d.to_string(),
+                    sha,
+                    v: [None; 3],
+                    pre: false,
+                    at: Utc.timestamp_opt(ts, 0).single(),
+                });
+            }
+        }
+
+        self.progress(job.id, &format!("upserting {} snapshots", rows.len()));
+        upsert_snapshots(&mut self.main, sid, &rows)?;
+
+        let n = self.main.execute(
+            "INSERT INTO jobs (type, payload, dedup_key, priority)
+             SELECT 'scan_snapshot', jsonb_build_object('snapshot_id', sn.id), 'scan:' || sn.id,
+                    $2 + CASE sn.kind WHEN 'head' THEN 300 WHEN 'tag' THEN 200 ELSE 100 END
+               FROM snapshots sn
+              WHERE sn.source_id = $1 AND sn.status = 'pending'
+              ORDER BY sn.kind = 'head' DESC, sn.v_major DESC NULLS LAST, sn.v_minor DESC NULLS LAST,
+                       sn.v_patch DESC NULLS LAST, sn.ref_name DESC
+             ON CONFLICT (dedup_key) WHERE status IN ('queued', 'running') DO NOTHING",
+            &[&sid, &priority],
+        )?;
+        self.main.execute(
+            "INSERT INTO jobs (type, payload, dedup_key, priority)
+             SELECT 'churn_source', jsonb_build_object('source_id', id), 'churn:' || id, 150 + priority
+               FROM sources WHERE id = $1 AND churn
+             ON CONFLICT (dedup_key) WHERE status IN ('queued', 'running') DO NOTHING",
+            &[&sid],
+        )?;
+        self.main.execute(
+            "UPDATE sources SET last_checked_at = now(), last_error = NULL WHERE id = $1",
+            &[&sid],
+        )?;
+        self.progress(job.id, &format!("{} snapshots, {n} scans queued", rows.len()));
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------ churn_source
+
+    fn churn_source(&mut self, job: &Job) -> Result<()> {
+        let sid = job.payload["source_id"].as_i64().ok_or_else(|| anyhow!("source_id missing"))?;
+        let r = self.main.query_one(
+            "SELECT r.url, r.default_branch, s.path_prefixes, s.component_root, s.churn,
+                    s.sample_since, s.sample_until
+               FROM sources s JOIN repos r ON r.id = s.repo_id WHERE s.id = $1",
+            &[&sid],
+        )?;
+        let url: String = r.get(0);
+        let branch: String = r.get::<_, Option<String>>(1).unwrap_or_else(|| "main".into());
+        if !r.get::<_, bool>(4) {
+            return Ok(());
+        }
+        let since: Option<NaiveDate> = r.get(5);
+        let until: Option<NaiveDate> = r.get(6);
+        let opts = churn::ChurnOpts {
+            path_prefixes: r.get(2),
+            component_root: r.get(3),
+            fetch_batch: self.opts.fetch_batch,
+            max_blob_bytes: self.opts.max_blob_bytes,
+        };
+
+        self.progress(job.id, "churn: updating blobless mirror");
+        let mirror = Scratch::mirror(&self.data_dir.join("mirror").join(format!("source-{sid}.git")), &url, &branch)?;
+
+        // every first-parent commit vs its first parent (project timeline, merges included) and
+        // every non-merge commit that came in through a merge vs its own parent (people stats)
+        let in_range = |ts: i64| {
+            let d = Utc.timestamp_opt(ts, 0).single().map(|a| a.date_naive());
+            !d.is_some_and(|d| since.is_some_and(|s| d < s) || until.is_some_and(|u| d > u))
+        };
+        let first = mirror.first_parent_commits(&branch)?;
+        let on_chain: std::collections::HashSet<Oid> = first.iter().map(|c| c.sha).collect();
+        let side: Vec<git::CommitLine> = mirror
+            .non_merge_commits(&branch)?
+            .into_iter()
+            .filter(|c| !on_chain.contains(&c.sha))
+            .collect();
+        for (kind, list) in [("commit", &first), ("side", &side)] {
+            let list: Vec<&git::CommitLine> = list.iter().filter(|c| in_range(c.ts)).collect();
+            for chunk in list.chunks(5000) {
+                let news: Vec<&[u8]> = chunk.iter().map(|c| c.sha.as_slice()).collect();
+                let bases: Vec<Vec<u8>> = chunk.iter().map(|c| c.parent.map(|p| p.to_vec()).unwrap_or_default()).collect();
+                let ats: Vec<Option<DateTime<Utc>>> = chunk.iter().map(|c| Utc.timestamp_opt(c.ts, 0).single()).collect();
+                let merges: Vec<bool> = chunk.iter().map(|c| c.parents > 1).collect();
+                self.main.execute(
+                    "INSERT INTO churn_pairs (source_id, kind, new_sha, base_sha, committed_at, is_merge)
+                     SELECT $1, $6, n, b, a, m FROM unnest($2::bytea[], $3::bytea[], $4::timestamptz[], $5::bool[]) AS t(n, b, a, m)
+                     ON CONFLICT (source_id, kind, snapshot_id, new_sha, base_sha) DO UPDATE SET is_merge = EXCLUDED.is_merge
+                     WHERE churn_pairs.is_merge <> EXCLUDED.is_merge",
+                    &[&sid, &news, &bases, &ats, &merges, &kind],
+                )?;
+            }
+        }
+        self.progress(job.id, "churn: reading authors");
+        self.update_authors(sid, &mirror, &branch)?;
+        self.register_snapshot_pairs(sid)?;
+
+        let total: i64 = self
+            .main
+            .query_one("SELECT count(*) FROM churn_pairs WHERE source_id = $1 AND status = 'pending'", &[&sid])?
+            .get(0);
+        let mut done = 0i64;
+        loop {
+            // snapshot pairs first (release table), then first-parent commits, then merged-in commits
+            let rows = self.main.query(
+                "SELECT id, new_sha, base_sha, kind IN ('commit', 'side') FROM churn_pairs WHERE source_id = $1 AND status = 'pending'
+                  ORDER BY CASE kind WHEN 'commit' THEN 1 WHEN 'side' THEN 2 ELSE 0 END, committed_at DESC NULLS LAST, id LIMIT 500",
+                &[&sid],
+            )?;
+            if rows.is_empty() {
+                break;
+            }
+            let commit_ids: std::collections::HashSet<i64> =
+                rows.iter().filter(|r| r.get::<_, bool>(3)).map(|r| r.get(0)).collect();
+            let pairs: Vec<churn::Pair> = rows
+                .iter()
+                .map(|r| {
+                    let (n, b): (Vec<u8>, Vec<u8>) = (r.get(1), r.get(2));
+                    churn::Pair {
+                        id: r.get(0),
+                        new: n.as_slice().try_into().unwrap_or([0; 20]),
+                        base: if b.is_empty() { None } else { b.as_slice().try_into().ok() },
+                    }
+                })
+                .collect();
+            match self.compute_churn(&mirror, &pairs, &opts, job.id, &commit_ids) {
+                Ok(()) => {}
+                Err(e) if pairs.len() > 1 => {
+                    // isolate the bad pair(s): retry one by one
+                    eprintln!("churn chunk failed ({e:#}); retrying pairs one by one");
+                    for p in &pairs {
+                        if let Err(e) = self.compute_churn(&mirror, std::slice::from_ref(p), &opts, job.id, &commit_ids) {
+                            self.main.execute(
+                                "UPDATE churn_pairs SET status = 'failed', error = $2 WHERE id = $1",
+                                &[&p.id, &format!("{e:#}")],
+                            )?;
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.main.execute(
+                        "UPDATE churn_pairs SET status = 'failed', error = $2 WHERE id = $1",
+                        &[&pairs[0].id, &format!("{e:#}")],
+                    )?;
+                }
+            }
+            done += pairs.len() as i64;
+            self.progress(job.id, &format!("churn: {}/{} pairs", done.min(total), total));
+        }
+        Ok(())
+    }
+
+    fn compute_churn(
+        &mut self,
+        mirror: &Scratch,
+        pairs: &[churn::Pair],
+        opts: &churn::ChurnOpts,
+        job_id: i64,
+        commit_ids: &std::collections::HashSet<i64>,
+    ) -> Result<()> {
+        let side = &mut self.side;
+        let mut progress = |m: String| {
+            let _ = db::progress(side, job_id, &m);
+        };
+        let results = {
+            let mut memo = PgMemo { c: &mut self.main };
+            churn::compute(mirror, pairs, opts, &mut memo, &mut progress)?
+        };
+        let ids: Vec<i64> = results.iter().map(|r| r.0).collect();
+        let (mut pid, mut comp, mut kind, mut lang) = (vec![], vec![], vec![], vec![]);
+        let (mut fa, mut fr, mut fm, mut fmv) = (vec![], vec![], vec![], vec![]);
+        let (mut la, mut lr, mut nc, mut ncm, mut nb) = (vec![], vec![], vec![], vec![], vec![]);
+        // per-file rows, commits only
+        let (mut f_pid, mut f_path, mut f_comp, mut f_kind, mut f_lang, mut f_st, mut f_a, mut f_r) =
+            (vec![], vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
+        for (id, _, files) in results.iter().filter(|r| commit_ids.contains(&r.0)) {
+            for f in files {
+                f_pid.push(*id);
+                f_path.push(f.path.as_str());
+                f_comp.push(f.component.as_str());
+                f_kind.push(f.kind.as_str());
+                f_lang.push(f.language.as_str());
+                f_st.push(f.status.to_string());
+                f_a.push(f.added);
+                f_r.push(f.removed);
+            }
+        }
+        for (id, map, _) in &results {
+            for ((c, k, l), v) in map {
+                pid.push(*id);
+                comp.push(c.as_str());
+                kind.push(k.as_str());
+                lang.push(l.as_str());
+                fa.push(v.files_added as i32);
+                fr.push(v.files_removed as i32);
+                fm.push(v.files_modified as i32);
+                fmv.push(v.files_moved as i32);
+                la.push(v.lines_added);
+                lr.push(v.lines_removed);
+                nc.push(v.net_code);
+                ncm.push(v.net_comment);
+                nb.push(v.net_blank);
+            }
+        }
+        let mut tx = self.main.transaction()?;
+        tx.execute("DELETE FROM churn_stats WHERE pair_id = ANY($1)", &[&ids])?;
+        tx.execute(
+            "INSERT INTO churn_stats (pair_id, component, kind, language, files_added, files_removed,
+                    files_modified, files_moved, lines_added, lines_removed, net_code, net_comment, net_blank)
+             SELECT * FROM unnest($1::int8[], $2::text[], $3::text[], $4::text[], $5::int4[], $6::int4[],
+                                  $7::int4[], $8::int4[], $9::int8[], $10::int8[], $11::int8[], $12::int8[], $13::int8[])",
+            &[&pid, &comp, &kind, &lang, &fa, &fr, &fm, &fmv, &la, &lr, &nc, &ncm, &nb],
+        )?;
+        tx.execute("DELETE FROM churn_files WHERE pair_id = ANY($1)", &[&ids])?;
+        tx.execute(
+            "INSERT INTO churn_files (pair_id, path, component, kind, language, status, lines_added, lines_removed)
+             SELECT * FROM unnest($1::int8[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::int8[], $8::int8[])
+             ON CONFLICT DO NOTHING",
+            &[&f_pid, &f_path, &f_comp, &f_kind, &f_lang, &f_st, &f_a, &f_r],
+        )?;
+        tx.execute("UPDATE churn_pairs SET status = 'done', error = NULL WHERE id = ANY($1)", &[&ids])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Author (mailmap applied), bot flag and co-authors of every first-parent commit.
+    fn update_authors(&mut self, sid: i64, mirror: &Scratch, branch: &str) -> Result<()> {
+        let authors = mirror.commit_authors(branch)?;
+        // merge identities over the whole history (bots stay separate)
+        // co-authors take part too, so "Claude Opus 5.5" under two emails becomes one person
+        let people: Vec<(&str, &str)> = authors
+            .iter()
+            .flat_map(|a| std::iter::once((a.name.as_str(), a.email.as_str())).chain(a.coauthors.iter().map(|c| (c.0.as_str(), c.1.as_str()))))
+            .filter(|(n, e)| !git::is_bot(n, e) && !git::is_ai(n, e))
+            .collect();
+        let ids = crate::identity::Identities::build(people.into_iter());
+        // bots and AI agents never merge with people; an agent is one identity per email
+        // ("Claude" and "Claude Opus 5.5" both commit as noreply@anthropic.com)
+        let key = |name: &str, email: &str| {
+            if git::is_bot(name, email) {
+                format!("bot:{}", email.to_lowercase())
+            } else if git::is_ai(name, email) {
+                format!("ai:{}", email.trim().to_lowercase())
+            } else {
+                ids.key(name, email)
+            }
+        };
+        for chunk in authors.chunks(5000) {
+            let shas: Vec<&[u8]> = chunk.iter().map(|a| a.sha.as_slice()).collect();
+            let keys: Vec<String> = chunk.iter().map(|a| key(&a.name, &a.email)).collect();
+            let names: Vec<&str> = chunk.iter().map(|a| a.name.as_str()).collect();
+            let bots: Vec<bool> = chunk.iter().map(|a| git::is_bot(&a.name, &a.email)).collect();
+            let co: Vec<serde_json::Value> = chunk
+                .iter()
+                .map(|a| {
+                    serde_json::json!({
+                        "k": a.coauthors.iter().map(|c| key(&c.0, &c.1)).collect::<Vec<_>>(),
+                        "n": a.coauthors.iter().map(|c| c.0.clone()).collect::<Vec<_>>(),
+                    })
+                })
+                .collect();
+            self.main.execute(
+                "UPDATE churn_pairs p
+                    SET author_key = t.k, author_name = t.n, author_bot = t.b,
+                        coauthor_keys = ARRAY(SELECT jsonb_array_elements_text(t.c->'k')),
+                        coauthor_names = ARRAY(SELECT jsonb_array_elements_text(t.c->'n'))
+                   FROM unnest($2::bytea[], $3::text[], $4::text[], $5::bool[], $6::jsonb[]) AS t(s, k, n, b, c)
+                  WHERE p.source_id = $1 AND p.kind IN ('commit', 'side') AND p.new_sha = t.s
+                    AND (p.author_key IS DISTINCT FROM t.k OR p.author_name IS DISTINCT FROM t.n
+                         OR p.author_bot <> t.b OR p.coauthor_keys <> ARRAY(SELECT jsonb_array_elements_text(t.c->'k')))",
+                &[&sid, &shas, &keys, &names, &bots, &co],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// prev: daily vs previous day, HEAD vs last daily (or newest tag), tag vs previous
+    /// version of the same major. major: first stable of each major vs the previous major's.
+    fn register_snapshot_pairs(&mut self, sid: i64) -> Result<()> {
+        struct S {
+            id: i64,
+            kind: String,
+            name: String,
+            sha: Vec<u8>,
+            v: (Option<i32>, Option<i32>, Option<i32>),
+            pre: bool,
+        }
+        let snaps: Vec<S> = self
+            .main
+            .query(
+                "SELECT id, kind, ref_name, commit_sha, v_major, v_minor, v_patch, prerelease
+                   FROM snapshots WHERE source_id = $1",
+                &[&sid],
+            )?
+            .iter()
+            .map(|r| S { id: r.get(0), kind: r.get(1), name: r.get(2), sha: r.get(3), v: (r.get(4), r.get(5), r.get(6)), pre: r.get(7) })
+            .collect();
+        let mut out: Vec<(&S, &'static str, &S)> = Vec::new(); // (snapshot, kind, base)
+
+        let mut daily: Vec<&S> = snaps.iter().filter(|s| s.kind == "daily").collect();
+        daily.sort_by(|a, b| a.name.cmp(&b.name));
+        for w in daily.windows(2) {
+            out.push((w[1], "prev", w[0]));
+        }
+        let mut tags: Vec<&S> = snaps.iter().filter(|s| s.kind == "tag" && s.v.0.is_some()).collect();
+        tags.sort_by(|a, b| (a.v, !a.pre, &a.name).cmp(&(b.v, !b.pre, &b.name)));
+        if let Some(head) = snaps.iter().find(|s| s.kind == "head") {
+            if let Some(base) = daily.last().copied().or_else(|| tags.last().copied()) {
+                out.push((head, "prev", base));
+            }
+        }
+        for w in tags.windows(2) {
+            if w[0].v.0 == w[1].v.0 {
+                out.push((w[1], "prev", w[0]));
+            }
+        }
+        let mut first_stable: BTreeMap<i32, &S> = BTreeMap::new();
+        for t in tags.iter().filter(|t| !t.pre) {
+            first_stable.entry(t.v.0.unwrap()).or_insert(t);
+        }
+        let firsts: Vec<&S> = first_stable.into_values().collect();
+        for w in firsts.windows(2) {
+            out.push((w[1], "major", w[0]));
+        }
+
+        let snap_ids: Vec<i64> = out.iter().map(|o| o.0.id).collect();
+        let kinds: Vec<&str> = out.iter().map(|o| o.1).collect();
+        let news: Vec<&[u8]> = out.iter().map(|o| o.0.sha.as_slice()).collect();
+        let bases: Vec<&[u8]> = out.iter().map(|o| o.2.sha.as_slice()).collect();
+        let base_ids: Vec<i64> = out.iter().map(|o| o.2.id).collect();
+        let mut tx = self.main.transaction()?;
+        // drop pairs that no longer apply (HEAD moved, a new daily became the base, ...)
+        tx.execute(
+            "DELETE FROM churn_pairs p WHERE p.source_id = $1 AND p.kind IN ('prev', 'major')
+               AND NOT EXISTS (SELECT 1 FROM unnest($2::int8[], $3::text[], $4::bytea[], $5::bytea[]) AS t(s, k, n, b)
+                                WHERE t.s = p.snapshot_id AND t.k = p.kind AND t.n = p.new_sha AND t.b = p.base_sha)",
+            &[&sid, &snap_ids, &kinds, &news, &bases],
+        )?;
+        tx.execute(
+            "INSERT INTO churn_pairs (source_id, kind, new_sha, base_sha, snapshot_id, base_snapshot_id, committed_at)
+             SELECT $1, k, n, b, s, bs, (SELECT committed_at FROM snapshots WHERE id = s)
+               FROM unnest($2::int8[], $3::text[], $4::bytea[], $5::bytea[], $6::int8[]) AS t(s, k, n, b, bs)
+             ON CONFLICT DO NOTHING",
+            &[&sid, &snap_ids, &kinds, &news, &bases, &base_ids],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------ scan_snapshot (batched)
+
+    /// Adaptive batch size: how many snapshots of this source fit in the tree budget,
+    /// judged by its largest scan done alone (the cold one). Unknown sources start at 1.
+    fn batch_size(&mut self, source_id: i64) -> Result<i64> {
+        let row = self.main.query_one(
+            "SELECT max((metrics->>'trees_total_visited')::bigint) FROM snapshots
+              WHERE source_id = $1 AND status = 'done' AND metrics ? 'trees_total_visited'
+                AND COALESCE((metrics->>'batch_size')::int, 1) = 1",
+            &[&source_id],
+        )?;
+        let trees: Option<i64> = row.get(0);
+        Ok(match trees {
+            None => 1,
+            Some(t) => (self.batch.tree_budget / t.max(1)).clamp(1, self.batch.max),
+        })
+    }
+
+    /// `leader` was claimed by priority; it brings along queued snapshots of the same source.
+    fn scan_jobs(&mut self, leader: Job) -> Result<()> {
+        let t = Instant::now();
+        let snap = leader.payload["snapshot_id"].as_i64().ok_or_else(|| anyhow!("snapshot_id missing"))?;
+        let source_id: Option<i64> = self
+            .main
+            .query_opt("SELECT source_id FROM snapshots WHERE id = $1", &[&snap])?
+            .map(|r| r.get(0));
+        let Some(source_id) = source_id else {
+            return self.job_failed(&leader, "snapshot no longer exists");
+        };
+        let n = self.batch_size(source_id)?;
+        let mut jobs = vec![leader];
+        if n > 1 {
+            jobs.extend(db::claim_more_scans(&mut self.main, &self.id, source_id, n - 1)?);
+        }
+        let claimed = jobs.len();
+
+        let mut todo: Vec<Todo> = Vec::new();
+        for job in jobs {
+            match self.prepare(&job) {
+                Ok(Some(t)) => todo.push(t),
+                Ok(None) => db::finish(&mut self.main, job.id)?,
+                Err(e) => self.job_failed(&job, &format!("{e:#}"))?,
+            }
+        }
+        if todo.is_empty() {
+            return Ok(());
+        }
+        if let Err(e) = self.scan_group(&todo) {
+            let msg = format!("{e:#}");
+            if todo.len() == 1 {
+                self.job_failed(&todo[0].job, &msg)?;
+            } else {
+                // never let one bad snapshot sink the others: retry them one by one
+                eprintln!("batch of {} failed ({msg}); falling back to single scans", todo.len());
+                for t in &todo {
+                    if let Err(e) = self.scan_group(std::slice::from_ref(t)) {
+                        self.job_failed(&t.job, &format!("{e:#}"))?;
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "source {source_id}: batch of {claimed} ({} scanned) in {:.1}s",
+            todo.len(),
+            t.elapsed().as_secs_f32()
+        );
+        Ok(())
+    }
+
+    /// Resolve trivial cases without touching git. Some(..) = needs a scan.
+    fn prepare(&mut self, job: &Job) -> Result<Option<Todo>> {
+        let snap = job.payload["snapshot_id"].as_i64().ok_or_else(|| anyhow!("snapshot_id missing"))?;
+        let r = self.main.query_one(
+            "SELECT source_id, commit_sha, status FROM snapshots WHERE id = $1",
+            &[&snap],
+        )?;
+        let source_id: i64 = r.get(0);
+        let sha: Vec<u8> = r.get(1);
+        let status: String = r.get(2);
+        if status == "done" {
+            return Ok(None);
+        }
+        // same commit already scanned for this source (e.g. a tag that is also a daily sample)
+        if let Some(other) = self.main.query_opt(
+            "SELECT id FROM snapshots WHERE source_id = $1 AND commit_sha = $2 AND status = 'done' AND id <> $3 LIMIT 1",
+            &[&source_id, &sha, &snap],
+        )? {
+            let other: i64 = other.get(0);
+            let mut tx = self.main.transaction()?;
+            tx.execute("DELETE FROM snapshot_stats WHERE snapshot_id = $1", &[&snap])?;
+            tx.execute(
+                "INSERT INTO snapshot_stats SELECT $1, component, kind, language, files, code, comment, blank
+                   FROM snapshot_stats WHERE snapshot_id = $2",
+                &[&snap, &other],
+            )?;
+            tx.execute(
+                "UPDATE snapshots s SET status = o.status, committed_at = o.committed_at, scanned_at = now(),
+                        scan_ms = 0, metrics = jsonb_build_object('copied_from', o.id), error = NULL
+                   FROM snapshots o WHERE s.id = $1 AND o.id = $2",
+                &[&snap, &other],
+            )?;
+            tx.commit()?;
+            return Ok(None);
+        }
+        Ok(Some(Todo { job: job.clone(), snap, sha }))
+    }
+
+    /// One scratch repo, one tree fetch and shared blob fetches for the whole group.
+    /// Err = the group as a whole failed; per-snapshot failures are recorded here.
+    fn scan_group(&mut self, todo: &[Todo]) -> Result<()> {
+        let r = self.main.query_one(
+            "SELECT s.path_prefixes, s.component_root, r.url
+               FROM snapshots sn JOIN sources s ON s.id = sn.source_id JOIN repos r ON r.id = s.repo_id
+              WHERE sn.id = $1",
+            &[&todo[0].snap],
+        )?;
+        let mut opts = self.opts.clone();
+        opts.path_prefixes = r.get(0);
+        opts.component_root = r.get(1);
+        let url: String = r.get(2);
+
+        let dir = self.data_dir.join("scratch").join(format!("batch-{}", todo[0].snap));
+        let scratch = Scratch::create(&dir, &url, false)?;
+        let revs: Vec<String> = todo.iter().map(|t| hex::encode(&t.sha)).collect();
+        let side = &mut self.side;
+        let leader = todo[0].job.id;
+        let mut progress = |m: String| {
+            let _ = db::progress(side, leader, &m);
+        };
+        let results = {
+            let mut memo = PgMemo { c: &mut self.main };
+            scan::scan_batch(&scratch, &revs, &opts, &mut memo, &mut progress)?
+        };
+        drop(scratch);
+
+        let n = todo.len();
+        for (t, res) in todo.iter().zip(results) {
+            match res {
+                Ok(res) => {
+                    self.write_result(t.snap, &res, n)?;
+                    db::finish(&mut self.main, t.job.id)?;
+                }
+                Err(e) => self.job_failed(&t.job, &format!("{e:#}"))?,
+            }
+        }
+        Ok(())
+    }
+
+    fn write_result(&mut self, snap: i64, res: &scan::ScanResult, batch_n: usize) -> Result<()> {
+        let status = if res.prefix_used.is_some() { "done" } else { "skipped" };
+        let committed_at = Utc.timestamp_opt(res.committed_at, 0).single();
+        let metrics = serde_json::to_value(&res.metrics)?;
+        let scan_ms = (res.metrics.total_ms / batch_n.max(1) as u128) as i32; // amortized
+
+        let mut comps = Vec::new();
+        let mut kinds = Vec::new();
+        let mut langs = Vec::new();
+        let (mut files, mut code, mut comment, mut blank) = (vec![], vec![], vec![], vec![]);
+        for ((c, k, l), v) in &res.stats {
+            comps.push(c.as_str());
+            kinds.push(k.as_str());
+            langs.push(l.as_str());
+            files.push(v.files);
+            code.push(v.code);
+            comment.push(v.comment);
+            blank.push(v.blank);
+        }
+        let mut tx = self.main.transaction()?;
+        tx.execute("DELETE FROM snapshot_stats WHERE snapshot_id = $1", &[&snap])?;
+        tx.execute(
+            "INSERT INTO snapshot_stats (snapshot_id, component, kind, language, files, code, comment, blank)
+             SELECT $1, c, k, l, f, co, cm, b
+               FROM unnest($2::text[], $3::text[], $4::text[], $5::int8[], $6::int8[], $7::int8[], $8::int8[])
+                    AS t(c, k, l, f, co, cm, b)",
+            &[&snap, &comps, &kinds, &langs, &files, &code, &comment, &blank],
+        )?;
+        tx.execute(
+            "UPDATE snapshots SET status = $2, committed_at = COALESCE($3, committed_at), scanned_at = now(),
+                    scan_ms = $4, metrics = $5 || jsonb_build_object('prefix', $6::text), error = NULL
+              WHERE id = $1",
+            &[&snap, &status, &committed_at, &scan_ms, &metrics, &res.prefix_used],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn job_failed(&mut self, job: &Job, msg: &str) -> Result<()> {
+        eprintln!("job {} failed: {msg}", job.id);
+        if !db::fail(&mut self.main, job, msg)? {
+            self.record_final_failure(job, msg)?;
+        }
+        Ok(())
+    }
+}
+
+struct Todo {
+    job: Job,
+    snap: i64,
+    sha: Vec<u8>,
+}
+
+struct SnapRow {
+    kind: &'static str,
+    name: String,
+    sha: Oid,
+    v: [Option<i32>; 3],
+    pre: bool,
+    at: Option<DateTime<Utc>>,
+}
+
+fn upsert_snapshots(c: &mut Client, source_id: i64, rows: &[SnapRow]) -> Result<()> {
+    for chunk in rows.chunks(5000) {
+        let kinds: Vec<&str> = chunk.iter().map(|r| r.kind).collect();
+        let names: Vec<&str> = chunk.iter().map(|r| r.name.as_str()).collect();
+        let shas: Vec<&[u8]> = chunk.iter().map(|r| r.sha.as_slice()).collect();
+        let ma: Vec<Option<i32>> = chunk.iter().map(|r| r.v[0]).collect();
+        let mi: Vec<Option<i32>> = chunk.iter().map(|r| r.v[1]).collect();
+        let pa: Vec<Option<i32>> = chunk.iter().map(|r| r.v[2]).collect();
+        let pre: Vec<bool> = chunk.iter().map(|r| r.pre).collect();
+        let at: Vec<Option<DateTime<Utc>>> = chunk.iter().map(|r| r.at).collect();
+        c.execute(
+            "INSERT INTO snapshots (source_id, kind, ref_name, commit_sha, v_major, v_minor, v_patch, prerelease, committed_at)
+             SELECT $1, k, n, s, ma, mi, pa, pr, at
+               FROM unnest($2::text[], $3::text[], $4::bytea[], $5::int4[], $6::int4[], $7::int4[], $8::bool[], $9::timestamptz[])
+                    AS t(k, n, s, ma, mi, pa, pr, at)
+             ON CONFLICT (source_id, kind, ref_name) DO UPDATE
+                SET commit_sha = EXCLUDED.commit_sha,
+                    committed_at = COALESCE(EXCLUDED.committed_at, snapshots.committed_at),
+                    status = CASE WHEN snapshots.commit_sha = EXCLUDED.commit_sha
+                                  THEN snapshots.status ELSE 'pending' END",
+            &[&source_id, &kinds, &names, &shas, &ma, &mi, &pa, &pre, &at],
+        )?;
+    }
+    Ok(())
+}
+
+/// all | first_per_major | last_per_major (by version order).
+/// Chromium: `^\d+\.0\.\d+\.0$` + first_per_major = the first build of every milestone.
+pub fn select_tags(mut tags: Vec<(String, Oid)>, mode: &str) -> Result<Vec<(String, Oid)>> {
+    let key = |n: &str| {
+        let (a, b, c, _) = parse_version(n);
+        (a, b, c)
+    };
+    tags.sort_by(|x, y| key(&x.0).cmp(&key(&y.0)).then(x.0.cmp(&y.0)));
+    let mut out: BTreeMap<Option<i32>, (String, Oid)> = BTreeMap::new();
+    match mode {
+        "all" => return Ok(tags),
+        "first_per_major" => {
+            for t in tags {
+                out.entry(parse_version(&t.0).0).or_insert(t);
+            }
+        }
+        "last_per_major" => {
+            for t in tags {
+                out.insert(parse_version(&t.0).0, t);
+            }
+        }
+        other => bail!("unknown tag_select {other:?}"),
+    }
+    Ok(out.into_values().collect())
+}
+
+/// "v12.3.1" -> (12, 3, 1); "120.0.6099.0" -> (120, 0, 6099); prerelease when alpha/beta/rc/dev.
+pub fn parse_version(name: &str) -> (Option<i32>, Option<i32>, Option<i32>, bool) {
+    static RE: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r"(\d+)(?:\.(\d+))?(?:\.(\d+))?").unwrap());
+    let re = &*RE;
+    let lower = name.to_ascii_lowercase();
+    let pre = ["alpha", "beta", "rc", "dev", "preview", "pre"].iter().any(|p| lower.contains(p));
+    match re.captures(name) {
+        Some(c) => {
+            let g = |i| c.get(i).and_then(|m| m.as_str().parse().ok());
+            (g(1), g(2), g(3), pre)
+        }
+        None => (None, None, None, pre),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_version;
+
+    #[test]
+    fn versions() {
+        assert_eq!(parse_version("v12.3.1"), (Some(12), Some(3), Some(1), false));
+        assert_eq!(parse_version("v4.0.0-BETA3"), (Some(4), Some(0), Some(0), true));
+        assert_eq!(parse_version("v3.2.0-beta-1"), (Some(3), Some(2), Some(0), true));
+    }
+}

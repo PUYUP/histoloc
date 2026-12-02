@@ -1,0 +1,34 @@
+package repourl
+
+import "testing"
+
+func TestParse(t *testing.T) {
+	ok := map[string]string{
+		"https://github.com/laravel/framework":           "https://github.com/laravel/framework.git",
+		"github.com/Laravel/Framework.git":               "https://github.com/laravel/framework.git",
+		"https://github.com/laravel/framework/tree/13.x": "https://github.com/laravel/framework.git",
+		"git@github.com:laravel/framework.git":           "https://github.com/laravel/framework.git",
+		"https://gitlab.com/group/sub/proj/-/tree/main":  "https://gitlab.com/group/sub/proj.git",
+		"https://chromium.googlesource.com/chromium/src": "https://chromium.googlesource.com/chromium/src.git",
+	}
+	for in, want := range ok {
+		r, err := Parse(in)
+		if err != nil {
+			t.Errorf("%s: %v", in, err)
+			continue
+		}
+		if r.URL() != want {
+			t.Errorf("%s: got %s want %s", in, r.URL(), want)
+		}
+	}
+	bad := []string{
+		"", "file:///etc/passwd", "https://127.0.0.1/a/b", "https://evil.com/a/b",
+		"https://github.com/laravel", "https://user:pw@github.com/a/b", "https://github.com:8443/a/b",
+		"https://github.com/../b", "ssh://github.com/a/b", "https://notgooglesource.com/a",
+	}
+	for _, in := range bad {
+		if r, err := Parse(in); err == nil {
+			t.Errorf("%s: expected error, got %s", in, r.URL())
+		}
+	}
+}

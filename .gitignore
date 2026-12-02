@@ -1,0 +1,9 @@
+.env
+/bin/
+/data/
+scanner/target/
+web/node_modules/
+web/.svelte-kit/
+web/build/
+api/web/dist/*
+!api/web/dist/index.html

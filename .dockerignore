@@ -1,0 +1,7 @@
+**/node_modules
+**/target
+web/.svelte-kit
+web/build
+bin
+data
+.env

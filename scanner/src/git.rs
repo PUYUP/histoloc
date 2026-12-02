@@ -1,0 +1,618 @@
+//! Thin wrapper around the git CLI.
+//!
+//! Network operations (ls-remote, fetch) use the git CLI because it is the most
+//! robust partial-clone client. Object reading uses one long-lived
+//! `git cat-file --batch` process per repository.
+
+use anyhow::{anyhow, bail, Context, Result};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+
+pub type Oid = [u8; 20];
+
+pub fn oid_from_hex(s: &str) -> Result<Oid> {
+    let v = hex::decode(s.trim()).with_context(|| format!("bad sha {s:?}"))?;
+    v.try_into().map_err(|_| anyhow!("sha must be 20 bytes: {s}"))
+}
+
+pub fn hex(oid: &Oid) -> String {
+    hex::encode(oid)
+}
+
+/// Base command with hardened settings for untrusted remotes.
+fn git() -> Command {
+    let mut c = Command::new("git");
+    c.env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_NO_LAZY_FETCH", "1") // never fetch objects one by one behind our back
+        .args(["-c", "protocol.allow=never", "-c", "protocol.https.allow=always"])
+        .args(["-c", "core.hooksPath=/dev/null", "-c", "submodule.recurse=false"])
+        .stdin(Stdio::null());
+    c
+}
+
+fn run(mut cmd: Command) -> Result<String> {
+    let out = cmd.output().context("spawn git")?;
+    if !out.status.success() {
+        bail!(
+            "git failed ({:?}): {}",
+            cmd.get_args().collect::<Vec<_>>(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+pub struct RemoteRefs {
+    pub head_branch: Option<String>,
+    pub head_sha: Option<Oid>,
+    /// (tag name, sha the tag finally points to; peeled when annotated)
+    pub tags: Vec<(String, Oid)>,
+}
+
+pub fn ls_remote(url: &str) -> Result<RemoteRefs> {
+    let mut c = git();
+    c.args(["ls-remote", "--symref", url, "HEAD", "refs/tags/*"]);
+    let out = run(c)?;
+    let mut head_branch = None;
+    let mut head_sha = None;
+    let mut tags: std::collections::BTreeMap<String, Oid> = Default::default();
+    let mut peeled: std::collections::HashMap<String, Oid> = Default::default();
+    for line in out.lines() {
+        if let Some(rest) = line.strip_prefix("ref: ") {
+            if let Some((target, name)) = rest.split_once('\t') {
+                if name == "HEAD" {
+                    head_branch = target.strip_prefix("refs/heads/").map(str::to_string);
+                }
+            }
+            continue;
+        }
+        let Some((sha, name)) = line.split_once('\t') else { continue };
+        let Ok(oid) = oid_from_hex(sha) else { continue };
+        if name == "HEAD" {
+            head_sha = Some(oid);
+        } else if let Some(tag) = name.strip_prefix("refs/tags/") {
+            match tag.strip_suffix("^{}") {
+                Some(t) => {
+                    peeled.insert(t.to_string(), oid);
+                }
+                None => {
+                    tags.insert(tag.to_string(), oid);
+                }
+            }
+        }
+    }
+    let tags = tags
+        .into_iter()
+        .map(|(n, o)| {
+            let o = peeled.get(&n).copied().unwrap_or(o);
+            (n, o)
+        })
+        .collect();
+    Ok(RemoteRefs { head_branch, head_sha, tags })
+}
+
+/// A throw-away bare repo used for exactly one snapshot:
+/// commit + all trees (shallow, blobless), then only the blobs we have never counted.
+pub struct Scratch {
+    pub dir: PathBuf,
+    keep: bool,
+}
+
+impl Scratch {
+    pub fn create(dir: &Path, url: &str, keep: bool) -> Result<Self> {
+        if dir.exists() {
+            std::fs::remove_dir_all(dir)?;
+        }
+        std::fs::create_dir_all(dir)?;
+        let s = Scratch { dir: dir.to_path_buf(), keep };
+        let mut c = git();
+        c.args(["init", "--bare", "-q"]).arg(dir);
+        run(c)?;
+        for (k, v) in [
+            ("core.repositoryformatversion", "1"),
+            ("extensions.partialClone", "origin"),
+            ("remote.origin.url", url),
+            ("remote.origin.promisor", "true"),
+            ("remote.origin.partialclonefilter", "blob:none"),
+        ] {
+            let mut c = s.cmd();
+            c.args(["config", k, v]);
+            run(c)?;
+        }
+        Ok(s)
+    }
+
+    /// Persistent blobless mirror of `branch` + all tags: every commit and tree, no file
+    /// contents (laravel/framework: ~50 MB). Kept between jobs; blob packs fetched for
+    /// counting are removed again by the caller.
+    pub fn mirror(dir: &Path, url: &str, branch: &str) -> Result<Self> {
+        if !dir.join("HEAD").exists() {
+            if dir.exists() {
+                std::fs::remove_dir_all(dir)?;
+            }
+            if let Some(parent) = dir.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let mut c = git();
+            c.args(["clone", "-q", "--bare", "--filter=blob:none", "--single-branch", "--no-tags", "--branch"])
+                .arg(branch)
+                .arg(url)
+                .arg(dir);
+            run(c)?;
+        }
+        let s = Scratch { dir: dir.to_path_buf(), keep: true };
+        let mut c = s.cmd();
+        c.args(["fetch", "-q", "--filter=blob:none", "--no-tags", "origin"])
+            .arg(format!("+refs/heads/{branch}:refs/heads/{branch}"))
+            .arg("+refs/tags/*:refs/tags/*");
+        run(c)?;
+        Ok(s)
+    }
+
+    /// Commits along the first-parent chain, newest first.
+    pub fn first_parent_commits(&self, branch: &str) -> Result<Vec<CommitLine>> {
+        self.commit_lines(branch, "--first-parent")
+    }
+
+    /// Every non-merge commit reachable from the branch (including those merged in).
+    pub fn non_merge_commits(&self, branch: &str) -> Result<Vec<CommitLine>> {
+        self.commit_lines(branch, "--no-merges")
+    }
+
+    fn commit_lines(&self, branch: &str, mode: &str) -> Result<Vec<CommitLine>> {
+        let mut c = self.cmd();
+        c.args(["log", mode, "--format=%H %P %ct"]).arg(format!("refs/heads/{branch}"));
+        let out = run(c)?;
+        let mut v = Vec::new();
+        for line in out.lines() {
+            if let Some(c) = parse_commit_line(line)? {
+                v.push(c);
+            }
+        }
+        Ok(v)
+    }
+
+    /// (commit, author name, author email, co-authors) for every commit of the branch, with the
+    /// repository's .mailmap applied so one person with several names/emails becomes one.
+    pub fn commit_authors(&self, branch: &str) -> Result<Vec<CommitAuthor>> {
+        let r = format!("refs/heads/{branch}");
+        // .mailmap is a blob and lazy fetching is disabled: fetch it explicitly
+        let mut c = self.cmd();
+        c.args(["rev-parse", "--verify", "-q"]).arg(format!("{r}:.mailmap"));
+        let mailmap = run(c).ok().and_then(|s| oid_from_hex(s.trim()).ok());
+        if let Some(m) = mailmap {
+            if self.cat_file()?.get(&m)?.is_none() {
+                self.fetch_blobs(&[m])?;
+            }
+        }
+        let mut c = self.cmd();
+        if mailmap.is_some() {
+            c.args(["-c", &format!("mailmap.blob={r}:.mailmap")]);
+        }
+        c.args([
+            "log", "--use-mailmap",
+            "--format=%H%x1f%aN%x1f%aE%x1f%(trailers:key=Co-authored-by,valueonly,separator=%x1e)%x00",
+        ])
+        .arg(&r);
+        let out = run(c)?;
+        let mut v = Vec::new();
+        for rec in out.split('\0') {
+            let rec = rec.trim_start_matches('\n');
+            let f: Vec<&str> = rec.split('\x1f').collect();
+            if f.len() < 3 {
+                continue;
+            }
+            let coauthors = f
+                .get(3)
+                .map(|t| t.split('\x1e').filter_map(parse_person).collect())
+                .unwrap_or_default();
+            v.push(CommitAuthor {
+                sha: oid_from_hex(f[0])?,
+                name: f[1].trim().to_string(),
+                email: f[2].trim().to_string(),
+                coauthors,
+            });
+        }
+        Ok(v)
+    }
+
+    /// `git diff-tree --stdin` over many (new, base) pairs in one process; base None = root.
+    /// Returns raw -z output. Callers must keep `new` unique within one call.
+    pub fn diff_tree(&self, pairs: &[(Oid, Option<Oid>)]) -> Result<Vec<u8>> {
+        let mut c = self.cmd();
+        c.args(["diff-tree", "--stdin", "-r", "-z", "--no-renames", "--raw", "--no-abbrev", "--root"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = c.spawn()?;
+        let mut input = String::with_capacity(pairs.len() * 82);
+        for (new, base) in pairs {
+            input.push_str(&hex(new));
+            if let Some(b) = base {
+                input.push(' ');
+                input.push_str(&hex(b));
+            }
+            input.push('\n');
+        }
+        let mut stdin = child.stdin.take().unwrap();
+        let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+        let out = child.wait_with_output()?;
+        writer.join().map_err(|_| anyhow!("stdin writer panicked"))??;
+        if !out.status.success() {
+            bail!("diff-tree failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Ok(out.stdout)
+    }
+
+    fn cmd(&self) -> Command {
+        let mut c = git();
+        c.arg("-C").arg(&self.dir);
+        c
+    }
+
+    /// Fetch commit + every tree of `rev` (branch, tag or sha), no blobs. Returns the commit sha.
+    pub fn fetch_snapshot(&self, rev: &str) -> Result<Oid> {
+        let mut c = self.cmd();
+        c.args(["fetch", "-q", "--depth=1", "--filter=blob:none", "--no-tags", "origin"])
+            .arg(rev);
+        run(c)?;
+        let mut c = self.cmd();
+        c.args(["rev-parse", "FETCH_HEAD^{commit}"]);
+        oid_from_hex(&run(c)?)
+    }
+
+    /// Fetch commit + trees of several revisions in ONE request (trees shared between
+    /// them travel once). Revisions that are full shas are used as-is; names (tags,
+    /// branches) are fetched one by one so FETCH_HEAD can resolve them.
+    /// If the combined fetch fails (e.g. one sha vanished upstream), falls back to
+    /// one fetch per revision so a single bad snapshot cannot sink the batch.
+    pub fn fetch_snapshots(&self, revs: &[String]) -> Result<Vec<Result<Oid>>> {
+        let all_shas = revs.iter().all(|r| r.len() == 40 && r.bytes().all(|b| b.is_ascii_hexdigit()));
+        if revs.len() > 1 && all_shas {
+            let mut c = self.cmd();
+            c.args(["fetch", "-q", "--depth=1", "--filter=blob:none", "--no-tags", "origin"]).args(revs);
+            if run(c).is_ok() {
+                return Ok(revs.iter().map(|r| oid_from_hex(r)).collect());
+            }
+        }
+        Ok(revs.iter().map(|r| self.fetch_snapshot(r)).collect())
+    }
+
+    /// Fetch exactly these blobs in one request (same mechanism git uses for lazy fetch,
+    /// but batched).
+    pub fn fetch_blobs(&self, oids: &[Oid]) -> Result<()> {
+        if oids.is_empty() {
+            return Ok(());
+        }
+        let mut c = self.cmd();
+        c.args([
+            "-c", "fetch.negotiationAlgorithm=noop",
+            // always keep the batch as one pack (never explode into loose objects),
+            // so it can be deleted as a unit after counting
+            "-c", "fetch.unpackLimit=1", "-c", "transfer.unpackLimit=1",
+            "fetch", "-q", "origin", "--no-tags", "--no-write-fetch-head",
+            "--recurse-submodules=no", "--filter=blob:none", "--stdin",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+        let mut child = c.spawn()?;
+        {
+            let mut stdin = child.stdin.take().unwrap();
+            let mut buf = String::with_capacity(oids.len() * 41);
+            for o in oids {
+                buf.push_str(&hex(o));
+                buf.push('\n');
+            }
+            stdin.write_all(buf.as_bytes())?;
+        }
+        let out = child.wait_with_output()?;
+        if !out.status.success() {
+            bail!("blob fetch failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Ok(())
+    }
+
+    pub fn pack_files(&self) -> std::collections::HashSet<PathBuf> {
+        std::fs::read_dir(self.dir.join("objects/pack"))
+            .map(|rd| rd.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Delete packs written after `before` (the blob batches we already counted).
+    pub fn remove_new_packs(&self, before: &std::collections::HashSet<PathBuf>) -> Result<()> {
+        for p in self.pack_files() {
+            if !before.contains(&p) {
+                std::fs::remove_file(&p)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn cat_file(&self) -> Result<CatFile> {
+        CatFile::spawn(&self.dir)
+    }
+
+    pub fn disk_bytes(&self) -> u64 {
+        dir_size(&self.dir)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+pub fn dir_size(p: &Path) -> u64 {
+    let mut total = 0;
+    if let Ok(rd) = std::fs::read_dir(p) {
+        for e in rd.flatten() {
+            match e.metadata() {
+                Ok(m) if m.is_dir() => total += dir_size(&e.path()),
+                Ok(m) => total += m.len(),
+                Err(_) => {}
+            }
+        }
+    }
+    total
+}
+
+/// Long-lived `git cat-file --batch`.
+pub struct CatFile {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+pub struct Object {
+    pub kind: String,
+    pub data: Vec<u8>,
+}
+
+impl CatFile {
+    fn spawn(dir: &Path) -> Result<Self> {
+        let mut c = git();
+        c.arg("-C").arg(dir).args(["cat-file", "--batch"]);
+        c.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut child = c.spawn()?;
+        let stdin = child.stdin.take().unwrap();
+        let stdout = BufReader::with_capacity(1 << 20, child.stdout.take().unwrap());
+        Ok(CatFile { child, stdin, stdout })
+    }
+
+    /// Returns None when the object is not present locally.
+    pub fn get(&mut self, oid: &Oid) -> Result<Option<Object>> {
+        writeln!(self.stdin, "{}", hex(oid))?;
+        self.stdin.flush()?;
+        let mut header = String::new();
+        self.stdout.read_line(&mut header)?;
+        let parts: Vec<&str> = header.trim_end().split(' ').collect();
+        if parts.len() == 2 && parts[1] == "missing" {
+            return Ok(None);
+        }
+        if parts.len() != 3 {
+            bail!("unexpected cat-file header {header:?}");
+        }
+        let size: usize = parts[2].parse()?;
+        let mut data = vec![0u8; size + 1]; // + trailing LF
+        self.stdout.read_exact(&mut data)?;
+        data.truncate(size);
+        Ok(Some(Object { kind: parts[1].to_string(), data }))
+    }
+
+    pub fn must(&mut self, oid: &Oid) -> Result<Object> {
+        self.get(oid)?.ok_or_else(|| anyhow!("object {} missing", hex(oid)))
+    }
+}
+
+impl Drop for CatFile {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EntryKind {
+    Blob,
+    Tree,
+    Other, // symlink, submodule
+}
+
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub name: String,
+    pub kind: EntryKind,
+    pub oid: Oid,
+}
+
+pub fn parse_tree(data: &[u8]) -> Result<Vec<Entry>> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < data.len() {
+        let sp = data[i..].iter().position(|&b| b == b' ').ok_or_else(|| anyhow!("bad tree"))? + i;
+        let mode = &data[i..sp];
+        let nul = data[sp..].iter().position(|&b| b == 0).ok_or_else(|| anyhow!("bad tree"))? + sp;
+        let name = String::from_utf8_lossy(&data[sp + 1..nul]).into_owned();
+        let oid: Oid = data
+            .get(nul + 1..nul + 21)
+            .ok_or_else(|| anyhow!("truncated tree"))?
+            .try_into()?;
+        let kind = match mode {
+            b"40000" | b"040000" => EntryKind::Tree,
+            b"100644" | b"100755" | b"100664" => EntryKind::Blob,
+            _ => EntryKind::Other,
+        };
+        out.push(Entry { name, kind, oid });
+        i = nul + 21;
+    }
+    Ok(out)
+}
+
+pub struct CommitInfo {
+    pub tree: Oid,
+    pub committed_at: i64,
+}
+
+pub fn parse_commit(data: &[u8]) -> Result<CommitInfo> {
+    let text = String::from_utf8_lossy(data);
+    let mut tree = None;
+    let mut ts = 0;
+    for line in text.lines() {
+        if line.is_empty() {
+            break;
+        }
+        if let Some(t) = line.strip_prefix("tree ") {
+            tree = Some(oid_from_hex(t)?);
+        } else if let Some(c) = line.strip_prefix("committer ") {
+            // "... <email> 1700000000 +0100"
+            let mut it = c.rsplitn(3, ' ');
+            let _tz = it.next();
+            ts = it.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        }
+    }
+    Ok(CommitInfo { tree: tree.ok_or_else(|| anyhow!("commit without tree"))?, committed_at: ts })
+}
+
+/// Commit-only (treeless) mirror of one branch, kept on disk for daily sampling.
+/// Small: commits only, no trees, no blobs.
+pub fn update_meta_repo(dir: &Path, url: &str, branch: &str) -> Result<()> {
+    if !dir.join("HEAD").exists() {
+        if let Some(parent) = dir.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut c = git();
+        c.args(["clone", "-q", "--bare", "--filter=tree:0", "--single-branch", "--no-tags", "--branch"])
+            .arg(branch)
+            .arg(url)
+            .arg(dir);
+        run(c)?;
+    } else {
+        let mut c = git();
+        c.arg("-C").arg(dir).args(["fetch", "-q", "--no-tags", "origin"])
+            .arg(format!("+refs/heads/{branch}:refs/heads/{branch}"));
+        run(c)?;
+    }
+    Ok(())
+}
+
+/// (sha, unix commit time) on the first-parent chain, newest first.
+pub fn first_parent_log(dir: &Path, branch: &str) -> Result<Vec<(Oid, i64)>> {
+    let mut c = git();
+    c.arg("-C").arg(dir).args(["log", "--first-parent", "--format=%H %ct"]).arg(branch);
+    let out = run(c)?;
+    let mut v = Vec::new();
+    for line in out.lines() {
+        if let Some((h, t)) = line.split_once(' ') {
+            v.push((oid_from_hex(h)?, t.parse().unwrap_or(0)));
+        }
+    }
+    Ok(v)
+}
+
+pub struct CommitAuthor {
+    pub sha: Oid,
+    pub name: String,
+    pub email: String,
+    pub coauthors: Vec<(String, String)>,
+}
+
+/// "Jane Doe <jane@example.com>" -> (name, email)
+pub fn parse_person(s: &str) -> Option<(String, String)> {
+    let s = s.trim();
+    let (name, rest) = s.split_once('<')?;
+    let email = rest.split_once('>')?.0.trim();
+    if email.is_empty() {
+        return None;
+    }
+    Some((name.trim().to_string(), email.to_string()))
+}
+
+/// Automation accounts; hidden from contributor rankings by default.
+pub fn is_bot(name: &str, email: &str) -> bool {
+    let (n, e) = (name.to_lowercase(), email.to_lowercase());
+    n.contains("[bot]")
+        || e.contains("[bot]")
+        || n.ends_with(" bot")
+        || n.ends_with("-bot")
+        || n == "bot"
+        || ["dependabot", "github-actions", "renovate", "styleci", "greenkeeper", "imgbot", "snyk-bot", "allcontributors", "semantic-release"]
+            .iter()
+            .any(|b| n.contains(b) || e.contains(b))
+}
+
+pub struct CommitLine {
+    pub sha: Oid,
+    pub parent: Option<Oid>, // first parent
+    pub parents: usize,
+    pub ts: i64,
+}
+
+/// AI coding agents (Amp, Claude, Copilot, Cursor, ...): real contributors on GitHub's
+/// pages, but labelled so they can be told apart from people.
+pub fn is_ai(name: &str, email: &str) -> bool {
+    let (n, e) = (name.trim().to_lowercase(), email.trim().to_lowercase());
+    let domain = e.rsplit('@').next().unwrap_or("");
+    ["ampcode.com", "anthropic.com", "cursor.com", "cursor.sh", "all-hands.dev", "openai.com", "sweep.dev", "factory.ai"]
+        .iter()
+        .any(|d| domain == *d || domain.ends_with(&format!(".{d}")))
+        || e.ends_with("+copilot@users.noreply.github.com")
+        || n == "copilot"
+        || n == "amp"
+        || n == "claude"
+        || n.starts_with("claude ")
+        || n == "cursor agent"
+        || n == "codex"
+        || n == "openhands"
+        || n.ends_with("(aider)")
+}
+
+/// "<sha> <parents...> <unix time>"; a root commit has no parent ("<sha>  <time>").
+pub fn parse_commit_line(line: &str) -> Result<Option<CommitLine>> {
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    if parts.len() < 2 {
+        return Ok(None);
+    }
+    let ts = parts[parts.len() - 1].parse().unwrap_or(0);
+    let parent = if parts.len() >= 3 { Some(oid_from_hex(parts[1])?) } else { None };
+    Ok(Some(CommitLine { sha: oid_from_hex(parts[0])?, parent, parents: parts.len() - 2, ts }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn people_and_bots() {
+        assert_eq!(parse_person(" Taylor Otwell <taylor@laravel.com> "), Some(("Taylor Otwell".into(), "taylor@laravel.com".into())));
+        assert_eq!(parse_person("no email"), None);
+        assert!(is_bot("dependabot[bot]", "49699333+dependabot[bot]@users.noreply.github.com"));
+        assert!(is_bot("StyleCI Bot", "bot@styleci.io"));
+        assert!(!is_bot("Taylor Otwell", "taylorotwell@gmail.com"));
+        assert!(!is_bot("Abbott", "abbott@example.com"));
+        assert!(is_ai("Amp", "amp@ampcode.com"));
+        assert!(is_ai("Claude Opus 5.5", "noreply@anthropic.com"));
+        assert!(is_ai("Copilot", "198982749+Copilot@users.noreply.github.com"));
+        assert!(is_ai("Paul Gauthier (aider)", "paul@example.com"));
+        assert!(!is_ai("Taylor Otwell", "taylor@laravel.com"));
+        assert!(!is_ai("Ampère Dupont", "ampere@example.com"));
+    }
+
+    #[test]
+    fn commit_lines_with_and_without_parents() {
+        let a = "1111111111111111111111111111111111111111";
+        let b = "2222222222222222222222222222222222222222";
+        let c = "3333333333333333333333333333333333333333";
+        let l = parse_commit_line(&format!("{a}  1700000000")).unwrap().unwrap();
+        assert_eq!((l.parent, l.parents, l.ts), (None, 0, 1700000000));
+        let l = parse_commit_line(&format!("{a} {b} 1700000000")).unwrap().unwrap();
+        assert_eq!((l.parent, l.parents), (Some(oid_from_hex(b).unwrap()), 1));
+        let l = parse_commit_line(&format!("{a} {b} {c} 1700000000")).unwrap().unwrap(); // merge
+        assert_eq!((l.parent, l.parents), (Some(oid_from_hex(b).unwrap()), 2));
+    }
+}

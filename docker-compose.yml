@@ -1,0 +1,82 @@
+# Sized for a 2 vCPU / 4 GB / 60 GB VPS.
+#   docker compose up -d --build                 -> http://localhost:8080
+#   docker compose --profile tls up -d --build   -> also Caddy with automatic HTTPS for $DOMAIN
+name: histoloc
+
+x-hardening: &hardening
+  restart: unless-stopped
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: ["ALL"]
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: histoloc
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-histoloc}
+      POSTGRES_DB: histoloc
+    command: >
+      postgres -c shared_buffers=512MB -c effective_cache_size=1536MB -c work_mem=8MB
+               -c maintenance_work_mem=128MB -c max_connections=40 -c wal_compression=on
+    volumes: ["pg:/var/lib/postgresql/data"]
+    mem_limit: 1g
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U histoloc -d histoloc"]
+      interval: 5s
+      retries: 20
+
+  api:
+    <<: *hardening
+    build: { context: ., dockerfile: api/Dockerfile }
+    read_only: true
+    environment:
+      DATABASE_URL: postgres://histoloc:${POSTGRES_PASSWORD:-histoloc}@postgres:5432/histoloc
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}          # raises GitHub API limit for submit checks
+      MAX_REPO_SIZE_MB: ${MAX_REPO_SIZE_MB:-2048}
+      SUBMIT_PER_HOUR: ${SUBMIT_PER_HOUR:-5}
+      REFRESH_COOLDOWN: ${REFRESH_COOLDOWN:-10m}
+      CURATED_SYNC_INTERVAL: ${CURATED_SYNC_INTERVAL:-6h}
+    ports: ["${API_PORT:-8080}:8080"]
+    depends_on: { postgres: { condition: service_healthy } }
+    mem_limit: 128m
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8080/api/health"]
+      interval: 10s
+      retries: 10
+
+  scanner:
+    <<: *hardening
+    build: ./scanner
+    read_only: true
+    tmpfs: ["/tmp"]
+    environment:
+      DATABASE_URL: postgres://histoloc:${POSTGRES_PASSWORD:-histoloc}@postgres:5432/histoloc
+      THREADS: ${SCANNER_THREADS:-2}
+      CONCURRENCY: ${SCANNER_CONCURRENCY:-2}           # parallel batches (network-bound)
+      BATCH_TREE_BUDGET: ${BATCH_TREE_BUDGET:-100000}  # per worker; Laravel -> 100/batch, Chromium -> 2
+      BATCH_MAX: ${BATCH_MAX:-100}
+      FETCH_BATCH: ${FETCH_BATCH:-20000}
+      MAX_BLOB_MB: ${MAX_BLOB_MB:-5}
+      WORKER_ID: scanner-1
+    volumes: ["scanner-data:/data"]
+    depends_on: { api: { condition: service_healthy } }   # api runs the migrations
+    mem_limit: 1536m
+    cpus: 1.5          # leave headroom so the API stays responsive during big scans
+
+  caddy:
+    profiles: ["tls"]
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    environment: { DOMAIN: "${DOMAIN:-localhost}" }
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy:/data
+    depends_on: [api]
+    mem_limit: 64m
+
+volumes:
+  pg:
+  scanner-data:
+  caddy:

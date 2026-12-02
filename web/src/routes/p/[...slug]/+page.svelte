@@ -1,0 +1,440 @@
+<script>
+  import Delta from '$lib/Delta.svelte';
+  import { page } from '$app/state';
+  import { api } from '$lib/api.js';
+  import { KINDS, num, day, sumKinds } from '$lib/fmt.js';
+  import LocChart from '$lib/LocChart.svelte';
+  import ChurnChart from '$lib/ChurnChart.svelte';
+  import BarChart from '$lib/BarChart.svelte';
+
+  let pid = $state(null);
+  let project = $state(null);
+  let points = $state([]);
+  let jobs = $state(null);
+  let error = $state('');
+  let notice = $state('');
+
+  let metric = $state('code');
+  let visible = $state(new Set(['src', 'tests']));
+  let view = $state('chart');
+
+  // churn per commit
+  let churn = $state(null);
+  let bucket = $state(null); // chosen automatically from the time span until the user picks one
+  let churnSeries = $state('all');
+  let churnView = $state('chart');
+
+  // contributors, activity, hotspots
+  let period = $state('all');
+  let peopleSort = $state('commits');
+  // remembered in the browser across reloads and projects
+  const saved = (k, def) => {
+    try {
+      const v = localStorage.getItem(`histoloc.${k}`);
+      return v === null ? def : v === '1';
+    } catch {
+      return def;
+    }
+  };
+  let bots = $state(saved('bots', false));
+  let ai = $state(saved('ai', true)); // AI agents count like on GitHub until hidden
+  $effect(() => {
+    try {
+      localStorage.setItem('histoloc.bots', bots ? '1' : '0');
+      localStorage.setItem('histoloc.ai', ai ? '1' : '0');
+    } catch {}
+  });
+  let people = $state(null);
+  let activity = $state([]);
+  let hotspots = $state([]);
+
+  async function load() {
+    try {
+      const [p, s] = await Promise.all([api.project(pid), api.series(pid)]);
+      project = p;
+      points = s;
+    } catch (e) {
+      error = e.message;
+    }
+    loadChurn();
+  }
+
+  function autoBucket() {
+    const ts = points.filter((p) => p.at).map((p) => +new Date(p.at));
+    const days = ts.length ? (Math.max(...ts) - Math.min(...ts)) / 864e5 : 0;
+    return days < 150 ? 'week' : days < 4 * 365 ? 'month' : 'quarter';
+  }
+
+  async function loadChurn() {
+    if (!pid) return;
+    const b = bucket ?? autoBucket();
+    try {
+      churn = await api.churn(pid, b, [...visible].join(','));
+    } catch (e) {
+      churn = null;
+    }
+  }
+
+  let peopleSeq = 0; // only the latest request may update the tables
+  async function loadPeople() {
+    if (!pid) return;
+    const seq = ++peopleSeq;
+    const series = churnSeries === 'all' ? '' : churnSeries;
+    const kinds = [...visible].join(',');
+    const b = bucket ?? autoBucket();
+    try {
+      const [c, a, h] = await Promise.all([
+        api.contributors(pid, { period, series, kinds, bots: bots ? 1 : 0, ai: ai ? 1 : 0, sort: peopleSort, limit: 25 }),
+        api.activity(pid, { bucket: b === 'day' ? 'week' : b, series, bots: bots ? 1 : 0, ai: ai ? 1 : 0 }),
+        api.hotspots(pid, { period, series, kinds, bots: bots ? 1 : 0, ai: ai ? 1 : 0, limit: 25 })
+      ]);
+      if (seq !== peopleSeq) return; // a newer filter choice is already on its way
+      people = c;
+      activity = a;
+      hotspots = h;
+    } catch (e) {
+      if (seq === peopleSeq) people = null;
+    }
+  }
+
+  $effect(() => {
+    period; peopleSort; bots; ai; churnSeries; visible; bucket;
+    if (pid && points.length) loadPeople();
+  });
+
+  const yr = (d) => new Date(d).getUTCFullYear();
+  let commitBars = $derived(activity.map((a) => ({ at: a.at, value: a.commits })));
+  let authorBars = $derived(activity.map((a) => ({
+    at: a.at, value: a.authors, extra: a.new_authors ? `${num(a.new_authors)} first-time contributors` : ''
+  })));
+
+  // refetch when the bucket or the kind filter changes
+  $effect(() => {
+    bucket;
+    visible;
+    if (pid && points.length) loadChurn();
+  });
+
+  let churnSeriesNames = $derived([...new Set((churn?.buckets ?? []).map((b) => b.series))]);
+  // sum the chosen series per bucket
+  let churnBuckets = $derived.by(() => {
+    const m = new Map();
+    for (const b of churn?.buckets ?? []) {
+      if (churnSeries !== 'all' && b.series !== churnSeries) continue;
+      const k = b.at;
+      const t = m.get(k) ?? { at: k, commits: 0, added: 0, removed: 0, net_code: 0 };
+      t.commits += b.commits; t.added += b.added; t.removed += b.removed; t.net_code += b.net_code;
+      m.set(k, t);
+    }
+    return [...m.values()].sort((a, b) => +new Date(a.at) - +new Date(b.at));
+  });
+  let churnTotals = $derived(churnBuckets.reduce((t, b) => ({
+    commits: t.commits + b.commits, added: t.added + b.added, removed: t.removed + b.removed
+  }), { commits: 0, added: 0, removed: 0 }));
+
+  $effect(() => {
+    const slug = page.params.slug;
+    error = '';
+    api.resolve(slug).then((r) => { pid = r.id; }).catch((e) => (error = e.message));
+  });
+
+  // live job progress; reload data whenever the amount of pending work changes
+  $effect(() => {
+    if (!pid) return;
+    load();
+    const es = api.events(pid);
+    let lastPending = -1;
+    es.addEventListener('jobs', (ev) => {
+      jobs = JSON.parse(ev.data);
+      const pending = jobs.queued + jobs.running;
+      if (lastPending !== -1 && pending !== lastPending) load();
+      lastPending = pending;
+    });
+    return () => es.close();
+  });
+
+  async function refresh() {
+    notice = '';
+    try {
+      const r = await api.refresh(pid);
+      notice = r.queued ? `Checking ${r.queued} source(s) for new commits and tags…` : r.message;
+    } catch (e) {
+      notice = e.message;
+    }
+  }
+
+  function toggle(k) {
+    const s = new Set(visible);
+    s.has(k) ? s.delete(k) : s.add(k);
+    visible = s;
+  }
+
+  let releases = $derived(
+    points.filter((p) => p.kind !== 'daily').slice().reverse()
+  );
+  let latest = $derived(
+    points.filter((p) => p.kind === 'head').at(-1) ?? points.at(-1)
+  );
+</script>
+
+<svelte:head><title>{project?.name ?? 'Project'} · histoloc</title></svelte:head>
+
+{#if error}
+  <p class="card err">{error}</p>
+{:else if project}
+  <div class="head">
+    <div>
+      <h1>{project.name}</h1>
+      <div class="muted">{project.description || project.slug}</div>
+    </div>
+    <button onclick={refresh}>Refresh</button>
+  </div>
+  {#if notice}<p class="muted">{notice}</p>{/if}
+
+  {#if jobs && (jobs.queued || jobs.running)}
+    <div class="card progress">
+      <b>Scanning</b> · {num(jobs.running)} running, {num(jobs.queued)} queued
+      {#if jobs.queue_position}· {num(jobs.queue_position)} jobs ahead in the global queue{/if}
+      {#if jobs.progress}<div class="muted">{jobs.progress.message}</div>{/if}
+    </div>
+  {/if}
+
+  {#if latest}
+    <div class="tiles">
+      <div class="card tile"><div class="muted">Code today</div><div class="big">{num(sumKinds(latest.by_kind, 'code'))}</div></div>
+      <div class="card tile"><div class="muted">Comments</div><div class="big">{num(sumKinds(latest.by_kind, 'comment'))}</div></div>
+      <div class="card tile"><div class="muted">Files</div><div class="big">{num(sumKinds(latest.by_kind, 'files'))}</div></div>
+      <div class="card tile"><div class="muted">Snapshots</div><div class="big">{num(points.length)}</div></div>
+    </div>
+  {/if}
+
+  <div class="card">
+    <div class="controls">
+      <div class="seg" role="group" aria-label="metric">
+        {#each [['code', 'Code'], ['comment', 'Comments'], ['blank', 'Blank'], ['files', 'Files']] as [m, l]}
+          <button class:on={metric === m} onclick={() => (metric = m)}>{l}</button>
+        {/each}
+      </div>
+      <div class="seg" role="group" aria-label="kinds">
+        {#each KINDS as k}
+          <button class:on={visible.has(k)} onclick={() => toggle(k)}>{k}</button>
+        {/each}
+      </div>
+      <div class="seg" role="group" aria-label="view">
+        <button class:on={view === 'chart'} onclick={() => (view = 'chart')}>Chart</button>
+        <button class:on={view === 'table'} onclick={() => (view = 'table')}>Table</button>
+      </div>
+    </div>
+
+    {#if view === 'chart'}
+      <LocChart {points} {metric} {visible} />
+    {:else}
+      <div class="scroll">
+        <table>
+          <thead><tr><th>Date</th><th>Series</th><th>Ref</th>{#each KINDS.filter((k) => visible.has(k)) as k}<th class="num">{k}</th>{/each}</tr></thead>
+          <tbody>
+            {#each points.slice().reverse() as p}
+              <tr>
+                <td>{day(p.at)}</td><td>{p.series}</td><td><a href="/s/{p.id}">{p.ref}</a></td>
+                {#each KINDS.filter((k) => visible.has(k)) as k}<td class="num">{num(sumKinds(p.by_kind, metric, new Set([k])))}</td>{/each}
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+      </div>
+    {/if}
+  </div>
+
+  <h2>Code churn per commit</h2>
+  <div class="card">
+    <div class="controls">
+      <div class="seg" role="group" aria-label="bucket">
+        {#each [['week', 'Week'], ['month', 'Month'], ['quarter', 'Quarter'], ['year', 'Year']] as [b, l]}
+          <button class:on={(bucket ?? autoBucket()) === b} onclick={() => (bucket = b)}>{l}</button>
+        {/each}
+      </div>
+      {#if churnSeriesNames.length > 1}
+        <div class="seg" role="group" aria-label="series">
+          {#each ['all', ...churnSeriesNames] as sname}
+            <button class:on={churnSeries === sname} onclick={() => (churnSeries = sname)}>{sname}</button>
+          {/each}
+        </div>
+      {/if}
+      <div class="seg" role="group" aria-label="view">
+        <button class:on={churnView === 'chart'} onclick={() => (churnView = 'chart')}>Chart</button>
+        <button class:on={churnView === 'table'} onclick={() => (churnView = 'table')}>Table</button>
+      </div>
+    </div>
+    <p class="muted small churn-sum">
+      {num(churnTotals.commits)} commits · <Delta v={churnTotals.added} kind="add" /> / <Delta v={churnTotals.removed} kind="del" /> lines
+      ({[...visible].join(', ')}){#if churn?.pending} · analysing: {num(churn.done)} of {num(churn.done + churn.pending)} commits done{/if}
+    </p>
+    {#if churnView === 'chart'}
+      <ChurnChart buckets={churnBuckets} bucket={bucket ?? autoBucket()} />
+    {:else}
+      <div class="scroll">
+        <table>
+          <thead><tr><th>Period</th><th class="num">Commits</th><th class="num">Added</th><th class="num">Removed</th><th class="num">Net code</th></tr></thead>
+          <tbody>
+            {#each churnBuckets.slice().reverse() as b}
+              <tr>
+                <td>{day(b.at)}</td><td class="num">{num(b.commits)}</td>
+                <td class="num"><Delta v={b.added} kind="add" /></td><td class="num"><Delta v={b.removed} kind="del" /></td>
+                <td class="num"><Delta v={b.net_code} kind="net" /></td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+      </div>
+    {/if}
+  </div>
+
+  <h2>Contributors</h2>
+  <div class="card">
+    <div class="controls">
+      <div class="seg" role="group" aria-label="period">
+        {#each [['all', 'All time'], ['5y', '5 years'], ['1y', '12 months'], ['90d', '90 days']] as [v, l]}
+          <button class:on={period === v} onclick={() => (period = v)}>{l}</button>
+        {/each}
+      </div>
+      <div class="seg" role="group" aria-label="sort">
+        <button class:on={peopleSort === 'commits'} onclick={() => (peopleSort = 'commits')}>By commits</button>
+        <button class:on={peopleSort === 'lines'} onclick={() => (peopleSort = 'lines')}>By lines</button>
+      </div>
+      <label class="check"><input type="checkbox" bind:checked={ai} /> include AI agents</label>
+      <label class="check"><input type="checkbox" bind:checked={bots} /> include bots</label>
+    </div>
+    {#if people}
+      <p class="muted small churn-sum">
+        {num(people.total)} people · {num(people.commits)} commits{churnSeries !== 'all' ? ` · ${churnSeries}` : ''} · lines count {[...visible].join(', ')}
+        · a commit counts for its author and every co-author (like GitHub); lines are credited to the author
+        · every non-merge commit, including those inside merged pull requests
+      </p>
+      <div class="scroll">
+        <table>
+          <thead><tr><th class="num">#</th><th>Name</th><th class="num">Commits</th><th class="num">As author</th><th class="num">Co-authored</th><th class="num">Added</th><th class="num">Removed</th><th class="num">Net code</th><th>Active</th><th>Mostly in</th></tr></thead>
+          <tbody>
+            {#each people.people as p, i}
+              <tr>
+                <td class="num muted">{i + 1}</td>
+                <td>{p.name}{#if p.ai} <span class="tagbot" title="AI coding agent">AI</span>{/if}{#if p.bot} <span class="tagbot">bot</span>{/if}</td>
+                <td class="num">{num(p.commits)}</td>
+                <td class="num">{p.as_author ? num(p.as_author) : ''}</td>
+                <td class="num">{p.co_authored ? num(p.co_authored) : ''}</td>
+                <td class="num"><Delta v={p.added} kind="add" /></td>
+                <td class="num"><Delta v={p.removed} kind="del" /></td>
+                <td class="num"><Delta v={p.net_code} kind="net" /></td>
+                <td class="nowrap">{yr(p.first) === yr(p.last) ? yr(p.first) : `${yr(p.first)}–${yr(p.last)}`}</td>
+                <td class="muted small">{p.components.join(', ')}</td>
+              </tr>
+            {:else}
+              <tr><td colspan="10" class="muted">No analysed commits in this period yet.</td></tr>
+            {/each}
+          </tbody>
+        </table>
+      </div>
+    {:else}
+      <p class="muted">Loading…</p>
+    {/if}
+  </div>
+
+  <h2>Activity</h2>
+  <div class="card">
+    <div class="multiples">
+      <BarChart buckets={commitBars} bucket={bucket ?? autoBucket()} title="Commits" unit="commits" />
+      <BarChart buckets={authorBars} bucket={bucket ?? autoBucket()} title="Active contributors" unit="people" />
+    </div>
+  </div>
+
+  <h2>Hotspots</h2>
+  <div class="card scroll">
+    <p class="muted small churn-sum">Files changed by the most commits{period === 'all' ? '' : ' in the selected period'}.</p>
+    <table>
+      <thead><tr><th>File</th><th>Component</th><th class="num">Commits</th><th class="num">People</th><th class="num">Added</th><th class="num">Removed</th><th>Last change</th></tr></thead>
+      <tbody>
+        {#each hotspots as h}
+          <tr>
+            <td class="path">{h.path}{#if !h.exists} <span class="muted">(deleted)</span>{/if}{#if churnSeriesNames.length > 1}<div class="muted small">{h.series}</div>{/if}</td>
+            <td>{h.component}</td>
+            <td class="num">{num(h.commits)}</td>
+            <td class="num">{num(h.authors)}</td>
+            <td class="num"><Delta v={h.added} kind="add" /></td>
+            <td class="num"><Delta v={h.removed} kind="del" /></td>
+            <td>{day(h.last)}</td>
+          </tr>
+        {:else}
+          <tr><td colspan="7" class="muted">No analysed commits yet.</td></tr>
+        {/each}
+      </tbody>
+    </table>
+  </div>
+
+  <h2>Releases</h2>
+  <div class="card scroll">
+    <table>
+      <thead><tr><th>Release</th><th>Series</th><th>Date</th><th class="num">Code</th><th class="num">Comments</th><th class="num">Files</th><th class="num">Lines vs previous</th></tr></thead>
+      <tbody>
+        {#each releases as r}
+          <tr>
+            <td><a href="/s/{r.id}">{r.ref}</a>{#if r.prerelease}<span class="muted"> pre</span>{/if}</td>
+            <td>{r.series}</td>
+            <td>{day(r.at)}</td>
+            <td class="num">{num(sumKinds(r.by_kind, 'code'))}</td>
+            <td class="num">{num(sumKinds(r.by_kind, 'comment'))}</td>
+            <td class="num">{num(sumKinds(r.by_kind, 'files'))}</td>
+            <td class="num" title={r.base_ref ? `vs ${r.base_ref}` : ''}>
+              {#if r.added != null}<Delta v={r.added} kind="add" /> <span class="muted">/</span> <Delta v={r.removed} kind="del" />{:else}<span class="muted">—</span>{/if}
+            </td>
+          </tr>
+        {:else}
+          <tr><td colspan="7" class="muted">No releases scanned yet.</td></tr>
+        {/each}
+      </tbody>
+    </table>
+  </div>
+
+  <h2>Sources</h2>
+  <div class="card">
+    <table>
+      <thead><tr><th>Series</th><th>Repository</th><th>Snapshots</th><th>Last checked</th></tr></thead>
+      <tbody>
+        {#each project.sources as s}
+          <tr>
+            <td>{s.series}</td>
+            <td><a href={s.url.replace(/\.git$/, '')} rel="noopener">{s.url.replace(/^https:\/\/|\.git$/g, '')}</a></td>
+            <td>{Object.entries(s.status).map(([k, v]) => `${v} ${k}`).join(', ') || '—'}</td>
+            <td>{day(s.last_checked_at)}{#if s.last_error}<div class="err small">{s.last_error}</div>{/if}</td>
+          </tr>
+        {/each}
+      </tbody>
+    </table>
+  </div>
+{:else}
+  <p class="muted">Loading…</p>
+{/if}
+
+<style>
+  .head { display: flex; justify-content: space-between; align-items: flex-start; margin: 8px 0 12px; }
+  h1 { margin: 0; font-size: 26px; }
+  h2 { font-size: 16px; margin: 28px 0 10px; }
+  .err { color: var(--danger); }
+  .small { font-size: 12px; }
+  .progress { margin-bottom: 12px; font-size: 14px; }
+  .tiles { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 12px; }
+  .tile { padding: 12px 16px; }
+  .big { font-size: 24px; font-weight: 650; font-variant-numeric: tabular-nums; margin-top: 2px; }
+  .controls { display: flex; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+  .seg { display: inline-flex; }
+  .seg button { border-radius: 0; margin-left: -1px; padding: 5px 11px; font-size: 13px; }
+  .seg button:first-child { border-radius: 7px 0 0 7px; }
+  .seg button:last-child { border-radius: 0 7px 7px 0; }
+  .seg button.on { background: var(--text-primary); color: var(--surface-1); border-color: var(--text-primary); }
+  .scroll { max-height: 460px; overflow: auto; }
+  .churn-sum { margin: -4px 0 8px; }
+  .check { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--text-secondary); }
+  .tagbot { font-size: 11px; color: var(--text-secondary); border: 1px solid var(--border); border-radius: 4px; padding: 0 4px; }
+  .multiples { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+  .path { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; word-break: break-all; }
+  @media (max-width: 800px) { .multiples { grid-template-columns: 1fr; } }
+  @media (max-width: 700px) { .tiles { grid-template-columns: repeat(2, 1fr); } }
+</style>
