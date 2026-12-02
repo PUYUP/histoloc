@@ -28,6 +28,8 @@ fn git() -> Command {
         .env("GIT_NO_LAZY_FETCH", "1") // never fetch objects one by one behind our back
         .args(["-c", "protocol.allow=never", "-c", "protocol.https.allow=always"])
         .args(["-c", "core.hooksPath=/dev/null", "-c", "submodule.recurse=false"])
+        // git waits forever on a connection that died silently; give up after 5 minutes without a byte
+        .args(["-c", "http.lowSpeedLimit=1", "-c", "http.lowSpeedTime=300"])
         .stdin(Stdio::null());
     c
 }
