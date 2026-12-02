@@ -2,7 +2,7 @@
   import Delta from '$lib/Delta.svelte';
   import { page } from '$app/state';
   import { api } from '$lib/api.js';
-  import { num, day } from '$lib/fmt.js';
+  import { metricOf, num, day } from '$lib/fmt.js';
 
   let snap = $state(null);
   let error = $state('');
@@ -21,9 +21,11 @@
       g.files += r.files; g.code += r.code; g.comment += r.comment; g.blank += r.blank;
       m.set(k, g);
     }
-    return [...m.values()].sort((a, b) => b.code - a.code || b.files - a.files);
+    // ranked by all lines: docs are mostly prose, which is not counted as code
+    return [...m.values()].map((g) => ({ ...g, lines: metricOf(g, 'lines') }))
+      .sort((a, b) => b.lines - a.lines || b.files - a.files);
   });
-  let maxCode = $derived(Math.max(1, ...groups.map((g) => g.code)));
+  let maxLines = $derived(Math.max(1, ...groups.map((g) => g.lines)));
 
   // churn sections grouped with the same toggle as the LOC table
   let churnSections = $derived.by(() =>
@@ -44,6 +46,7 @@
     })
   );
   let total = $derived(groups.reduce((t, g) => t + g.code, 0));
+  let totalLines = $derived(groups.reduce((t, g) => t + g.lines, 0));
 </script>
 
 <svelte:head><title>{snap?.ref ?? 'Snapshot'} · histoloc</title></svelte:head>
@@ -53,7 +56,7 @@
 {:else if snap}
   <p><button class="link" onclick={() => history.back()}>← back</button></p>
   <h1>{snap.ref} <span class="muted">· {snap.series}</span></h1>
-  <p class="muted">{day(snap.at)} · commit <code>{snap.commit.slice(0, 12)}</code> · {num(total)} lines of code</p>
+  <p class="muted">{day(snap.at)} · commit <code>{snap.commit.slice(0, 12)}</code> · {num(total)} lines of code · {num(totalLines)} total lines with comments and blanks</p>
 
   <div class="card">
     <div class="seg" role="group" aria-label="group by">
@@ -62,12 +65,13 @@
       {/each}
     </div>
     <table>
-      <thead><tr><th>{groupBy}</th><th class="bar-h">Code</th><th class="num">Code</th><th class="num">Comments</th><th class="num">Blank</th><th class="num">Files</th></tr></thead>
+      <thead><tr><th>{groupBy}</th><th class="bar-h">Total lines</th><th class="num">Total lines</th><th class="num">Code</th><th class="num">Comments</th><th class="num">Blank</th><th class="num">Files</th></tr></thead>
       <tbody>
         {#each groups as g}
           <tr>
             <td>{g.key}</td>
-            <td class="bar-c"><div class="bar" style="width: {(g.code / maxCode) * 100}%"></div></td>
+            <td class="bar-c"><div class="bar" style="width: {(g.lines / maxLines) * 100}%"></div></td>
+            <td class="num">{num(g.lines)}</td>
             <td class="num">{num(g.code)}</td>
             <td class="num">{num(g.comment)}</td>
             <td class="num">{num(g.blank)}</td>

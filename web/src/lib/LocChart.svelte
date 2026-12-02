@@ -1,6 +1,6 @@
 <script>
   import { goto } from '$app/navigation';
-  import { KINDS, kindOf, num, short, day } from './fmt.js';
+  import { KINDS, docsAsLines, kindMetric, num, short, day, sumKinds } from './fmt.js';
 
   /** points: [{id, series, kind, ref, at, major, by_kind: {src: {code,...}}}] */
   let { points = [], metric = 'code', visible = new Set(KINDS) } = $props();
@@ -14,11 +14,8 @@
   const LABEL = { src: 'Source', tests: 'Tests', vendor: 'Vendored', docs: 'Docs', other: 'Other' };
 
   // value of one kind (folding generated/examples/... into "other")
-  function val(p, k) {
-    let t = 0;
-    for (const [kk, v] of Object.entries(p.by_kind)) if (kindOf(kk) === k) t += v[metric];
-    return t;
-  }
+  const val = (p, k) => sumKinds(p.by_kind, kindMetric(k, metric), new Set([k]));
+  const label = (k) => LABEL[k] + (docsAsLines(k, metric) ? ' (all lines)' : '');
 
   // A source with daily samples is drawn as one line (daily + HEAD). Without them,
   // release tags are drawn one line per major version: 12.x patches released after
@@ -53,6 +50,8 @@
   });
 
   let shown = $derived(KINDS.filter((k) => visible.has(k)));
+  // docs in another unit (all lines) must not be added to lines of code
+  let summed = $derived(shown.filter((k) => !docsAsLines(k, metric)));
   let all = $derived(lines.flatMap((l) => l.line));
   let t0 = $derived(Math.min(...all.map((p) => p.t)));
   let t1 = $derived(Math.max(...all.map((p) => p.t)));
@@ -147,7 +146,7 @@
 <div class="chart" bind:clientWidth={W}>
   <div class="legend" aria-label="legend">
     {#each shown as k}
-      <span><i style="background: var(--series-{SLOT[k]})"></i>{LABEL[k]}</span>
+      <span><i style="background: var(--series-{SLOT[k]})"></i>{label(k)}</span>
     {/each}
   </div>
 
@@ -198,9 +197,11 @@
       <div class="tip" style="left: {Math.min(x(hover.t) + 12, W - 210)}px">
         <div class="tip-h">{day(hover.at)} · {hover.series}{hover.kind === 'daily' ? '' : ` · ${hover.ref}`}</div>
         {#each shown as k}
-          <div class="row"><i style="background: var(--series-{SLOT[k]})"></i>{LABEL[k]}<b class="num">{num(val(hover, k))}</b></div>
+          <div class="row"><i style="background: var(--series-{SLOT[k]})"></i>{label(k)}<b class="num">{num(val(hover, k))}</b></div>
         {/each}
-        <div class="row total">Total<b class="num">{num(shown.reduce((s, k) => s + val(hover, k), 0))}</b></div>
+        {#if summed.length}
+          <div class="row total">{summed.length < shown.length ? 'Total without docs' : 'Total'}<b class="num">{num(summed.reduce((s, k) => s + val(hover, k), 0))}</b></div>
+        {/if}
         <div class="muted hint">click for details</div>
       </div>
     {/if}

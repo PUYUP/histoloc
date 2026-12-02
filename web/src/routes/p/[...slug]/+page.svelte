@@ -2,7 +2,7 @@
   import Delta from '$lib/Delta.svelte';
   import { page } from '$app/state';
   import { api } from '$lib/api.js';
-  import { KINDS, num, day, sumKinds } from '$lib/fmt.js';
+  import { KINDS, docsAsLines, kindMetric, num, day, sumKinds } from '$lib/fmt.js';
   import LocChart from '$lib/LocChart.svelte';
   import ChurnChart from '$lib/ChurnChart.svelte';
   import BarChart from '$lib/BarChart.svelte';
@@ -201,8 +201,10 @@
 
   {#if latest}
     <div class="tiles">
-      <div class="card tile"><div class="muted">Code today</div><div class="big">{num(sumKinds(latest.by_kind, 'code'))}</div></div>
-      <div class="card tile"><div class="muted">Comments</div><div class="big">{num(sumKinds(latest.by_kind, 'comment'))}</div></div>
+      <div class="card tile"><div class="muted">Code today</div><div class="big">{num(sumKinds(latest.by_kind, 'code'))}</div><div class="muted small">without comments and blank lines</div></div>
+      <div class="card tile"><div class="muted">Total lines</div><div class="big">{num(sumKinds(latest.by_kind, 'lines'))}</div><div class="muted small">code + comments + blank lines</div></div>
+      <div class="card tile"><div class="muted">Comments</div><div class="big">{num(sumKinds(latest.by_kind, 'comment'))}</div><div class="muted small">including Markdown text</div></div>
+      <div class="card tile"><div class="muted">Docs</div><div class="big">{num(sumKinds(latest.by_kind, 'lines', new Set(['docs'])))}</div><div class="muted small">all lines in docs folders</div></div>
       <div class="card tile"><div class="muted">Files</div><div class="big">{num(sumKinds(latest.by_kind, 'files'))}</div></div>
       <div class="card tile"><div class="muted">Snapshots</div><div class="big">{num(points.length)}</div></div>
     </div>
@@ -211,7 +213,7 @@
   <div class="card">
     <div class="controls">
       <div class="seg" role="group" aria-label="metric">
-        {#each [['code', 'Code'], ['comment', 'Comments'], ['blank', 'Blank'], ['files', 'Files']] as [m, l]}
+        {#each [['code', 'Code'], ['lines', 'Total lines'], ['comment', 'Comments'], ['blank', 'Blank'], ['files', 'Files']] as [m, l]}
           <button class:on={metric === m} onclick={() => (metric = m)}>{l}</button>
         {/each}
       </div>
@@ -231,12 +233,12 @@
     {:else}
       <div class="scroll">
         <table>
-          <thead><tr><th>Date</th><th>Series</th><th>Ref</th>{#each KINDS.filter((k) => visible.has(k)) as k}<th class="num">{k}</th>{/each}</tr></thead>
+          <thead><tr><th>Date</th><th>Series</th><th>Ref</th>{#each KINDS.filter((k) => visible.has(k)) as k}<th class="num">{k}{docsAsLines(k, metric) ? ' (all lines)' : ''}</th>{/each}</tr></thead>
           <tbody>
             {#each points.slice().reverse() as p}
               <tr>
                 <td>{day(p.at)}</td><td>{p.series}</td><td><a href="/s/{p.id}">{p.ref}</a></td>
-                {#each KINDS.filter((k) => visible.has(k)) as k}<td class="num">{num(sumKinds(p.by_kind, metric, new Set([k])))}</td>{/each}
+                {#each KINDS.filter((k) => visible.has(k)) as k}<td class="num">{num(sumKinds(p.by_kind, kindMetric(k, metric), new Set([k])))}</td>{/each}
               </tr>
             {/each}
           </tbody>
@@ -372,7 +374,7 @@
   <h2>Releases</h2>
   <div class="card scroll">
     <table>
-      <thead><tr><th>Release</th><th>Series</th><th>Date</th><th class="num">Code</th><th class="num">Comments</th><th class="num">Files</th><th class="num">Lines vs previous</th></tr></thead>
+      <thead><tr><th>Release</th><th>Series</th><th>Date</th><th class="num">Code</th><th class="num">Total lines</th><th class="num">Comments</th><th class="num">Files</th><th class="num">Lines vs previous</th></tr></thead>
       <tbody>
         {#each releases as r}
           <tr>
@@ -380,6 +382,7 @@
             <td>{r.series}</td>
             <td>{day(r.at)}</td>
             <td class="num">{num(sumKinds(r.by_kind, 'code'))}</td>
+            <td class="num">{num(sumKinds(r.by_kind, 'lines'))}</td>
             <td class="num">{num(sumKinds(r.by_kind, 'comment'))}</td>
             <td class="num">{num(sumKinds(r.by_kind, 'files'))}</td>
             <td class="num" title={r.base_ref ? `vs ${r.base_ref}` : ''}>
@@ -387,7 +390,7 @@
             </td>
           </tr>
         {:else}
-          <tr><td colspan="7" class="muted">No releases scanned yet.</td></tr>
+          <tr><td colspan="8" class="muted">No releases scanned yet.</td></tr>
         {/each}
       </tbody>
     </table>
@@ -420,7 +423,7 @@
   .err { color: var(--danger); }
   .small { font-size: 12px; }
   .progress { margin-bottom: 12px; font-size: 14px; }
-  .tiles { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 12px; }
+  .tiles { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-bottom: 12px; }
   .tile { padding: 12px 16px; }
   .big { font-size: 24px; font-weight: 650; font-variant-numeric: tabular-nums; margin-top: 2px; }
   .controls { display: flex; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }

@@ -1,7 +1,7 @@
 <script>
   import { goto } from '$app/navigation';
   import { api } from '$lib/api.js';
-  import { num, day } from '$lib/fmt.js';
+  import { metricOf, num, day } from '$lib/fmt.js';
 
   let projects = $state([]);
   let error = $state('');
@@ -43,20 +43,21 @@
 <div class="card">
   <table>
     <thead>
-      <tr><th>Project</th><th class="num">Code (latest)</th><th class="num">Comments</th><th class="num">Files</th><th>As of</th><th class="num">Snapshots</th></tr>
+      <tr><th>Project</th><th class="num" title="Without comments and blank lines">Code (latest)</th><th class="num" title="Code + comments + blank lines">Total lines</th><th class="num">Comments</th><th class="num">Files</th><th>As of</th><th class="num">Snapshots</th></tr>
     </thead>
     <tbody>
       {#each projects as p}
         <tr>
           <td><a href="/p/{p.slug}">{p.name}</a><div class="muted small">{p.description}</div></td>
           <td class="num">{num(p.latest.code)}</td>
+          <td class="num">{num(metricOf(p.latest, 'lines'))}</td>
           <td class="num">{num(p.latest.comment)}</td>
           <td class="num">{num(p.latest.files)}</td>
           <td>{day(p.latest_at)}</td>
           <td class="num">{num(p.done)} / {num(p.snapshots)}</td>
         </tr>
       {:else}
-        <tr><td colspan="6" class="muted">No projects yet.</td></tr>
+        <tr><td colspan="7" class="muted">No projects yet.</td></tr>
       {/each}
     </tbody>
   </table>

@@ -9,9 +9,16 @@ export const day = (d) => (d ? new Date(d).toISOString().slice(0, 10) : '—');
 export const KINDS = ['src', 'tests', 'vendor', 'docs', 'other'];
 export const kindOf = (k) => (KINDS.includes(k) ? k : 'other');
 
+/** One metric of a {code, comment, blank, files} row; "lines" is every line of the file. */
+export const metricOf = (v, metric) => (metric === 'lines' ? v.code + v.comment + v.blank : v[metric]);
+
+/** Docs are prose, which tokei counts as comments: in the code view they are measured in all lines. */
+export const docsAsLines = (kind, metric) => kind === 'docs' && metric === 'code';
+export const kindMetric = (kind, metric) => (docsAsLines(kind, metric) ? 'lines' : metric);
+
 export function sumKinds(byKind, metric = 'code', only = null) {
   let t = 0;
-  for (const [k, v] of Object.entries(byKind ?? {})) if (!only || only.has(kindOf(k))) t += v[metric];
+  for (const [k, v] of Object.entries(byKind ?? {})) if (!only || only.has(kindOf(k))) t += metricOf(v, metric);
   return t;
 }
 
