@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,10 +34,11 @@ type Server struct {
 	Cfg    Config
 	Web    fs.FS // built SvelteKit app (adapter-static)
 	limits *rateLimiter
+	cache  *resultCache
 }
 
 func New(st *store.Store, cfg Config, web fs.FS) *Server {
-	return &Server{St: st, Cfg: cfg, Web: web, limits: &rateLimiter{hits: map[string][]time.Time{}}}
+	return &Server{St: st, Cfg: cfg, Web: web, limits: &rateLimiter{hits: map[string][]time.Time{}}, cache: newResultCache(st.ChurnStamp)}
 }
 
 func (s *Server) Router() *gin.Engine {
@@ -146,7 +149,7 @@ func (s *Server) churn(c *gin.Context) {
 		return
 	}
 	kinds := strings.Split(c.DefaultQuery("kinds", "src,tests,vendor,docs,other"), ",")
-	ch, err := s.St.Churn(c, pid, bucket, kinds)
+	ch, err := s.churnResult(c.Request.Context(), pid, bucket, kinds)
 	if err != nil {
 		fail(c, err)
 		return
@@ -154,8 +157,121 @@ func (s *Server) churn(c *gin.Context) {
 	c.JSON(200, ch)
 }
 
+// The four statistics below go through the cache. Keys are built from the parsed parameters;
+// the start of the period is worked out on every (re)computation.
+
+func (s *Server) churnResult(ctx context.Context, pid int64, bucket string, kinds []string) (any, error) {
+	slices.Sort(kinds)
+	key := fmt.Sprintf("churn|%d|%s|%q", pid, bucket, kinds)
+	return s.cache.get(ctx, pid, key, func(ctx context.Context) (any, error) {
+		return s.St.Churn(ctx, pid, bucket, kinds)
+	})
+}
+
+func (s *Server) people(ctx context.Context, what string, pid int64, f store.PeopleFilter, period string,
+	run func(context.Context, store.PeopleFilter) (any, error)) (any, error) {
+	slices.Sort(f.Kinds)
+	key := fmt.Sprintf("%s|%d|%s|%q|%q|%t|%t", what, pid, period, f.Series, f.Kinds, f.Bots, f.HideAI)
+	return s.cache.get(ctx, pid, key, func(ctx context.Context) (any, error) {
+		f := f
+		f.Since, _ = periodStart(period)
+		return run(ctx, f)
+	})
+}
+
+func (s *Server) contributorsResult(ctx context.Context, pid int64, f store.PeopleFilter, period, sort string, limit int) (any, error) {
+	if sort != "lines" {
+		sort = "commits"
+	}
+	return s.people(ctx, fmt.Sprintf("contributors|%s|%d", sort, limit), pid, f, period,
+		func(ctx context.Context, f store.PeopleFilter) (any, error) {
+			return s.St.Contributors(ctx, pid, f, sort, limit)
+		})
+}
+
+func (s *Server) activityResult(ctx context.Context, pid int64, f store.PeopleFilter, bucket string) (any, error) {
+	f.Kinds = nil // counts commits, not lines, and always over the whole history
+	return s.people(ctx, "activity|"+bucket, pid, f, "all",
+		func(ctx context.Context, f store.PeopleFilter) (any, error) {
+			return s.St.Activity(ctx, pid, bucket, f)
+		})
+}
+
+func (s *Server) hotspotsResult(ctx context.Context, pid int64, f store.PeopleFilter, period string, limit int) (any, error) {
+	return s.people(ctx, fmt.Sprintf("hotspots|%d", limit), pid, f, period,
+		func(ctx context.Context, f store.PeopleFilter) (any, error) { return s.St.Hotspots(ctx, pid, f, limit) })
+}
+
+// KeepWarm prepares what the project page asks for by default, for every listed project, and
+// then keeps all cached results up to date until ctx ends.
+func (s *Server) KeepWarm(ctx context.Context) {
+	if ps, err := s.St.ListProjects(ctx); err != nil {
+		log.Printf("cache: %v", err)
+	} else {
+		for _, p := range ps {
+			if err := s.warm(ctx, p.ID); err != nil && ctx.Err() == nil {
+				log.Printf("cache: warm project %d: %v", p.ID, err)
+			}
+		}
+	}
+	t := time.NewTicker(time.Minute)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			s.cache.refresh(ctx)
+		}
+	}
+}
+
+// warm mirrors the defaults of web/src/routes/p/[...slug]/+page.svelte (autoBucket, visible, ...).
+func (s *Server) warm(ctx context.Context, pid int64) error {
+	days, err := s.St.SpanDays(ctx, pid)
+	if err != nil {
+		return err
+	}
+	bucket := "quarter"
+	if days < 150 {
+		bucket = "week"
+	} else if days < 4*365 {
+		bucket = "month"
+	}
+	f := func() store.PeopleFilter { return store.PeopleFilter{Kinds: []string{"src", "tests"}} }
+	if _, err := s.churnResult(ctx, pid, bucket, f().Kinds); err != nil {
+		return err
+	}
+	if _, err := s.contributorsResult(ctx, pid, f(), "all", "commits", 25); err != nil {
+		return err
+	}
+	if _, err := s.activityResult(ctx, pid, f(), bucket); err != nil {
+		return err
+	}
+	_, err = s.hotspotsResult(ctx, pid, f(), "all", 25)
+	return err
+}
+
+// periodStart: nil = all time.
+func periodStart(period string) (*time.Time, bool) {
+	var t time.Time
+	switch now := time.Now(); period {
+	case "all":
+		return nil, true
+	case "5y":
+		t = now.AddDate(-5, 0, 0)
+	case "1y":
+		t = now.AddDate(-1, 0, 0)
+	case "90d":
+		t = now.AddDate(0, 0, -90)
+	default:
+		return nil, false
+	}
+	return &t, true
+}
+
 // peopleFilter reads ?period=all|5y|1y|90d&series=&kinds=&bots=1
-func peopleFilter(c *gin.Context) (store.PeopleFilter, bool) {
+func peopleFilter(c *gin.Context) (store.PeopleFilter, string, bool) {
 	f := store.PeopleFilter{
 		Series: c.Query("series"),
 		Kinds:  strings.Split(c.DefaultQuery("kinds", "src,tests,vendor,docs,other"), ","),
@@ -165,23 +281,12 @@ func peopleFilter(c *gin.Context) (store.PeopleFilter, bool) {
 	if f.Series == "all" {
 		f.Series = ""
 	}
-	now := time.Now()
-	switch c.DefaultQuery("period", "all") {
-	case "all":
-	case "5y":
-		t := now.AddDate(-5, 0, 0)
-		f.Since = &t
-	case "1y":
-		t := now.AddDate(-1, 0, 0)
-		f.Since = &t
-	case "90d":
-		t := now.AddDate(0, 0, -90)
-		f.Since = &t
-	default:
+	period := c.DefaultQuery("period", "all")
+	if _, ok := periodStart(period); !ok {
 		c.JSON(400, gin.H{"error": "period must be all, 5y, 1y or 90d"})
-		return f, false
+		return f, "", false
 	}
-	return f, true
+	return f, period, true
 }
 
 func limitParam(c *gin.Context, def, max int) int {
@@ -200,11 +305,11 @@ func (s *Server) contributors(c *gin.Context) {
 	if !ok {
 		return
 	}
-	f, ok := peopleFilter(c)
+	f, period, ok := peopleFilter(c)
 	if !ok {
 		return
 	}
-	r, err := s.St.Contributors(c, pid, f, c.DefaultQuery("sort", "commits"), limitParam(c, 25, 200))
+	r, err := s.contributorsResult(c.Request.Context(), pid, f, period, c.DefaultQuery("sort", "commits"), limitParam(c, 25, 200))
 	if err != nil {
 		fail(c, err)
 		return
@@ -217,7 +322,7 @@ func (s *Server) activity(c *gin.Context) {
 	if !ok {
 		return
 	}
-	f, ok := peopleFilter(c)
+	f, _, ok := peopleFilter(c)
 	if !ok {
 		return
 	}
@@ -228,7 +333,7 @@ func (s *Server) activity(c *gin.Context) {
 		c.JSON(400, gin.H{"error": "bucket must be week, month, quarter or year"})
 		return
 	}
-	r, err := s.St.Activity(c, pid, bucket, f)
+	r, err := s.activityResult(c.Request.Context(), pid, f, bucket)
 	if err != nil {
 		fail(c, err)
 		return
@@ -241,11 +346,11 @@ func (s *Server) hotspots(c *gin.Context) {
 	if !ok {
 		return
 	}
-	f, ok := peopleFilter(c)
+	f, period, ok := peopleFilter(c)
 	if !ok {
 		return
 	}
-	r, err := s.St.Hotspots(c, pid, f, limitParam(c, 25, 200))
+	r, err := s.hotspotsResult(c.Request.Context(), pid, f, period, limitParam(c, 25, 200))
 	if err != nil {
 		fail(c, err)
 		return

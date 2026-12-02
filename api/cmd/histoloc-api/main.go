@@ -82,6 +82,8 @@ func main() {
 		}
 	}()
 
+	go srv.KeepWarm(ctx)
+
 	hs := &http.Server{Addr: env("LISTEN_ADDR", ":8080"), Handler: srv.Router(), ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		<-ctx.Done()

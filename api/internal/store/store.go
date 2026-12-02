@@ -414,6 +414,23 @@ SELECT count(*) FILTER (WHERE p.status = 'done'), count(*) FILTER (WHERE p.statu
 	return out, err
 }
 
+// ChurnStamp changes whenever a churn job of the project has ended; busy = one is running.
+func (s *Store) ChurnStamp(ctx context.Context, project int64) (stamp string, busy bool, err error) {
+	err = s.DB.QueryRow(ctx, `
+SELECT COALESCE(max(j.finished_at)::text, ''), COALESCE(bool_or(j.status = 'running'), false)
+  FROM sources so JOIN jobs j ON j.dedup_key = 'churn:' || so.id WHERE so.project_id = $1`, project).Scan(&stamp, &busy)
+	return
+}
+
+// SpanDays is the time between the project's oldest and newest scanned snapshot.
+func (s *Store) SpanDays(ctx context.Context, project int64) (days float64, err error) {
+	err = s.DB.QueryRow(ctx, `
+SELECT COALESCE(extract(epoch FROM max(sn.committed_at) - min(sn.committed_at)) / 86400, 0)::float8
+  FROM snapshots sn JOIN sources so ON so.id = sn.source_id
+ WHERE so.project_id = $1 AND sn.status = 'done'`, project).Scan(&days)
+	return
+}
+
 // ---------------------------------------------------------------- submit / refresh
 
 type NewProject struct {
