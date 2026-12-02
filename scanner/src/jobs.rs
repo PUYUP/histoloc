@@ -20,6 +20,8 @@ pub struct Worker {
     pub id: String,
     pub opts: ScanOpts,
     pub batch: BatchCfg,
+    /// churn stops while the disk has less free space than this
+    pub min_free_bytes: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -209,7 +211,7 @@ impl Worker {
         let sid = job.payload["source_id"].as_i64().ok_or_else(|| anyhow!("source_id missing"))?;
         let r = self.main.query_one(
             "SELECT r.url, r.default_branch, s.path_prefixes, s.component_root, s.churn,
-                    s.sample_since, s.sample_until, s.markdown_docs
+                    s.sample_since, s.sample_until, s.markdown_docs, s.churn_since
                FROM sources s JOIN repos r ON r.id = s.repo_id WHERE s.id = $1",
             &[&sid],
         )?;
@@ -220,6 +222,7 @@ impl Worker {
         }
         let since: Option<NaiveDate> = r.get(5);
         let until: Option<NaiveDate> = r.get(6);
+        let churn_since: Option<NaiveDate> = r.get(8);
         let opts = churn::ChurnOpts {
             path_prefixes: r.get(2),
             component_root: r.get(3),
@@ -228,6 +231,7 @@ impl Worker {
             max_blob_bytes: self.opts.max_blob_bytes,
         };
 
+        self.check_disk()?;
         self.progress(job.id, "churn: updating blobless mirror");
         let mirror = Scratch::mirror(&self.data_dir.join("mirror").join(format!("source-{sid}.git")), &url, &branch)?;
 
@@ -235,7 +239,7 @@ impl Worker {
         // every non-merge commit that came in through a merge vs its own parent (people stats)
         let in_range = |ts: i64| {
             let d = Utc.timestamp_opt(ts, 0).single().map(|a| a.date_naive());
-            !d.is_some_and(|d| since.is_some_and(|s| d < s) || until.is_some_and(|u| d > u))
+            !d.is_some_and(|d| since.max(churn_since).is_some_and(|s| d < s) || until.is_some_and(|u| d > u))
         };
         let first = mirror.first_parent_commits(&branch)?;
         let on_chain: std::collections::HashSet<Oid> = first.iter().map(|c| c.sha).collect();
@@ -261,8 +265,11 @@ impl Worker {
             }
         }
         self.progress(job.id, "churn: reading authors");
-        self.update_authors(sid, &mirror, &branch)?;
-        self.register_snapshot_pairs(sid)?;
+        let wanted: std::collections::HashSet<Oid> =
+            first.iter().chain(&side).filter(|c| in_range(c.ts)).map(|c| c.sha).collect();
+        self.update_authors(sid, &mirror, &branch, &wanted)?;
+        drop((first, on_chain, side, wanted)); // large for repositories with millions of commits
+        self.register_snapshot_pairs(sid, churn_since)?;
 
         let total: i64 = self
             .main
@@ -270,6 +277,7 @@ impl Worker {
             .get(0);
         let mut done = 0i64;
         loop {
+            self.check_disk()?;
             // snapshot pairs first (release table), then first-parent commits, then merged-in commits
             let rows = self.main.query(
                 "SELECT id, new_sha, base_sha, kind IN ('commit', 'side') FROM churn_pairs WHERE source_id = $1 AND status = 'pending'
@@ -294,11 +302,16 @@ impl Worker {
                 .collect();
             match self.compute_churn(&mirror, &pairs, &opts, job.id, &commit_ids) {
                 Ok(()) => {}
+                // offline: leave the pairs pending, the job is retried later
+                Err(e) if !git::reachable(&url) => return Err(e.context("remote not reachable")),
                 Err(e) if pairs.len() > 1 => {
                     // isolate the bad pair(s): retry one by one
                     eprintln!("churn chunk failed ({e:#}); retrying pairs one by one");
                     for p in &pairs {
                         if let Err(e) = self.compute_churn(&mirror, std::slice::from_ref(p), &opts, job.id, &commit_ids) {
+                            if !git::reachable(&url) {
+                                return Err(e.context("remote not reachable"));
+                            }
                             self.main.execute(
                                 "UPDATE churn_pairs SET status = 'failed', error = $2 WHERE id = $1",
                                 &[&p.id, &format!("{e:#}")],
@@ -315,6 +328,15 @@ impl Worker {
             }
             done += pairs.len() as i64;
             self.progress(job.id, &format!("churn: {}/{} pairs", done.min(total), total));
+        }
+        Ok(())
+    }
+
+    fn check_disk(&self) -> Result<()> {
+        std::fs::create_dir_all(&self.data_dir)?;
+        let free = git::free_bytes(&self.data_dir)?;
+        if free < self.min_free_bytes {
+            bail!("only {} MB disk space left, churn needs {} MB (MIN_FREE_GB)", free >> 20, self.min_free_bytes >> 20);
         }
         Ok(())
     }
@@ -392,9 +414,10 @@ impl Worker {
         Ok(())
     }
 
-    /// Author (mailmap applied), bot flag and co-authors of every first-parent commit.
-    fn update_authors(&mut self, sid: i64, mirror: &Scratch, branch: &str) -> Result<()> {
-        let authors = mirror.commit_authors(branch)?;
+    /// Author (mailmap applied), bot flag and co-authors of the `wanted` commits. Identities are
+    /// merged over the whole history, so they do not depend on how far churn goes back.
+    fn update_authors(&mut self, sid: i64, mirror: &Scratch, branch: &str, wanted: &std::collections::HashSet<Oid>) -> Result<()> {
+        let mut authors = mirror.commit_authors(branch)?;
         // merge identities over the whole history (bots stay separate)
         // co-authors take part too, so "Claude Opus 5.5" under two emails becomes one person
         let people: Vec<(&str, &str)> = authors
@@ -414,6 +437,7 @@ impl Worker {
                 ids.key(name, email)
             }
         };
+        authors.retain(|a| wanted.contains(&a.sha));
         for chunk in authors.chunks(5000) {
             let shas: Vec<&[u8]> = chunk.iter().map(|a| a.sha.as_slice()).collect();
             let keys: Vec<String> = chunk.iter().map(|a| key(&a.name, &a.email)).collect();
@@ -445,7 +469,8 @@ impl Worker {
 
     /// prev: daily vs previous day, HEAD vs last daily (or newest tag), tag vs previous
     /// version of the same major. major: first stable of each major vs the previous major's.
-    fn register_snapshot_pairs(&mut self, sid: i64) -> Result<()> {
+    /// With `since`, only for snapshots from that day on (their base may be older).
+    fn register_snapshot_pairs(&mut self, sid: i64, since: Option<NaiveDate>) -> Result<()> {
         struct S {
             id: i64,
             kind: String,
@@ -453,16 +478,17 @@ impl Worker {
             sha: Vec<u8>,
             v: (Option<i32>, Option<i32>, Option<i32>),
             pre: bool,
+            at: Option<DateTime<Utc>>,
         }
         let snaps: Vec<S> = self
             .main
             .query(
-                "SELECT id, kind, ref_name, commit_sha, v_major, v_minor, v_patch, prerelease
+                "SELECT id, kind, ref_name, commit_sha, v_major, v_minor, v_patch, prerelease, committed_at
                    FROM snapshots WHERE source_id = $1",
                 &[&sid],
             )?
             .iter()
-            .map(|r| S { id: r.get(0), kind: r.get(1), name: r.get(2), sha: r.get(3), v: (r.get(4), r.get(5), r.get(6)), pre: r.get(7) })
+            .map(|r| S { id: r.get(0), kind: r.get(1), name: r.get(2), sha: r.get(3), v: (r.get(4), r.get(5), r.get(6)), pre: r.get(7), at: r.get(8) })
             .collect();
         let mut out: Vec<(&S, &'static str, &S)> = Vec::new(); // (snapshot, kind, base)
 
@@ -490,6 +516,10 @@ impl Worker {
         let firsts: Vec<&S> = first_stable.into_values().collect();
         for w in firsts.windows(2) {
             out.push((w[1], "major", w[0]));
+        }
+
+        if let Some(since) = since {
+            out.retain(|o| o.0.at.is_some_and(|a| a.date_naive() >= since));
         }
 
         let snap_ids: Vec<i64> = out.iter().map(|o| o.0.id).collect();

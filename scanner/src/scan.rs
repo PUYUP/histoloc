@@ -327,6 +327,8 @@ pub fn scan_batch(
         flush(&mut pending, &mut m)?;
         // blobs are counted; drop their packs so disk stays bounded to trees + one batch
         scratch.remove_new_packs(&packs_before)?;
+        // the old process still holds the deleted packs open, which keeps their disk space in use
+        cat = scratch.cat_file()?;
         progress(format!(
             "blobs fetched {}/{} ({} MB)",
             ((i + 1) * opts.fetch_batch).min(total_missing),

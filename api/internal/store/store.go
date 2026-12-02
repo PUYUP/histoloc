@@ -139,6 +139,7 @@ type Source struct {
 	ComponentRoot string     `json:"component_root"`
 	LastCheckedAt *time.Time `json:"last_checked_at"`
 	LastError     *string    `json:"last_error"`
+	ChurnSince    *string    `json:"churn_since"` // YYYY-MM-DD, null = all history
 	Status        StatusMap  `json:"status"`
 }
 
@@ -170,6 +171,7 @@ func (s *Store) GetProject(ctx context.Context, id int64) (*Project, error) {
 	}
 	rows, err := s.DB.Query(ctx, `
 SELECT s.id, s.series, r.url, s.component_root, s.last_checked_at, s.last_error,
+       CASE WHEN s.churn THEN s.churn_since::text END,
        COALESCE((SELECT jsonb_object_agg(status, n) FROM
                  (SELECT status, count(*) n FROM snapshots WHERE source_id = s.id GROUP BY status) x), '{}')
   FROM sources s JOIN repos r ON r.id = s.repo_id
@@ -180,7 +182,7 @@ SELECT s.id, s.series, r.url, s.component_root, s.last_checked_at, s.last_error,
 	p.Sources, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (Source, error) {
 		var src Source
 		var st []byte
-		err := r.Scan(&src.ID, &src.Series, &src.URL, &src.ComponentRoot, &src.LastCheckedAt, &src.LastError, &st)
+		err := r.Scan(&src.ID, &src.Series, &src.URL, &src.ComponentRoot, &src.LastCheckedAt, &src.LastError, &src.ChurnSince, &st)
 		if err == nil {
 			err = json.Unmarshal(st, &src.Status)
 		}

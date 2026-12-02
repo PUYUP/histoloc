@@ -58,6 +58,7 @@ services:
       BATCH_MAX: ${BATCH_MAX:-100}
       FETCH_BATCH: ${FETCH_BATCH:-20000}
       MAX_BLOB_MB: ${MAX_BLOB_MB:-5}
+      MIN_FREE_GB: ${MIN_FREE_GB:-10}                  # churn pauses below this much free disk
       WORKER_ID: scanner-1
     volumes: ["scanner-data:/data"]
     depends_on: { api: { condition: service_healthy } }   # api runs the migrations

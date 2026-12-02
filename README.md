@@ -42,7 +42,7 @@ Pengembangan lokal (4 terminal): `make dev-db`, `make dev-api`, `make dev-scanne
 
 Memo bersifat global lintas repo (fork dan kode vendored ikut berbagi). `classify::VER` dinaikkan bila engine hitung atau aturan klasifikasi berubah.
 
-Kind: `src`, `tests`, `vendor`, `docs`, `examples`, `generated`. Aturan direktori terluar menang (`vendor/x/tests/a.php` → vendor). File `.md`/`.mdx` di luar direktori khusus = `docs` (README, changelog, halaman situs dokumentasi); kode di sekitarnya tetap `src`. Aturan ini diterapkan saat hasil dilaporkan, bukan di memo, jadi bisa diatur per source (`sources.markdown_docs`) tanpa menaikkan `VER`. Chromium masih `false`; cara mengaktifkannya ada di `006_markdown_docs.sql`. Konfigurasi per source: `path_prefixes`, `component_root`, `tag_pattern`, `tag_select` (`all|first_per_major|last_per_major`), `sample_daily`, `sample_since/until`, `max_tags`, `priority`, `markdown_docs`.
+Kind: `src`, `tests`, `vendor`, `docs`, `examples`, `generated`. Aturan direktori terluar menang (`vendor/x/tests/a.php` → vendor). File `.md`/`.mdx` di luar direktori khusus = `docs` (README, changelog, halaman situs dokumentasi); kode di sekitarnya tetap `src`. Aturan ini diterapkan saat hasil dilaporkan, bukan di memo, jadi bisa diatur per source (`sources.markdown_docs`) tanpa menaikkan `VER`. Chromium masih `false`; cara mengaktifkannya ada di `006_markdown_docs.sql`. Konfigurasi per source: `path_prefixes`, `component_root`, `tag_pattern`, `tag_select` (`all|first_per_major|last_per_major`), `sample_daily`, `sample_since/until`, `max_tags`, `priority`, `markdown_docs`, `churn_since`.
 
 ## Churn (baris ditambahkan / dibuang)
 
@@ -58,6 +58,8 @@ Untuk setiap source (kecuali Chromium, `sources.churn = false`) disimpan **mirro
 - **+/− baris** dari diff histogram (sama dengan `git diff --numstat --diff-algorithm=histogram`). **Net code/comment/blank** eksak dari tokei (baru − lama).
 - File yang dipindah dengan isi **dan bahasa** sama = moved (0 baris). Net-nya pindah dari komponen lama ke komponen baru.
 - Memo `blob_diff (old_sha, new_sha)` dipakai bersama lintas commit, rilis, dan repo.
+- **Bertahap:** `sources.churn_since` membatasi churn mulai tanggal tertentu. Memundurkannya hanya menambah commit yang belum dihitung (lihat `007_churn_since.sql`).
+- **Disk:** unduhan blob dihapus di akhir tiap putaran, juga saat putaran gagal; sisa proses yang mati dibersihkan saat job berikutnya mulai. Churn berhenti kalau sisa disk di bawah `MIN_FREE_GB` (10).
 
 Verifikasi:
 - `histoloc-scanner verify-diff`: 500/500 file yang berubah di sejarah Laravel identik dengan `git diff --numstat`.
@@ -87,6 +89,9 @@ Verifikasi:
 | Worker end-to-end (386 snapshot) | 0 gagal, rata-rata **2,2 dtk/snapshot**, DB 32 MB |
 | Chromium `ls-remote` | 40.175 tag dalam 1,9 dtk; `^\d+\.0\.\d+\.0$` = 7.706; `first_per_major` = **158 milestone** |
 | **Chromium HEAD, scan dingin** | 521.439 file, **44,3 juta baris kode**; tree 18 MB (9 dtk); 374.042 blob = 2,43 GB dalam 7,5 mnt (~5,4 MB/dtk); hitung 16,7 dtk CPU; total **8 mnt 18 dtk**; **disk puncak 52 MB; RAM puncak 633 MB** |
+| **Chromium, mirror blobless penuh** (HP 8470p i5-3320M, Wi-Fi ±2 MB/dtk) | `main`: 16,4 juta objek, 4,7 GB, 33 mnt 50 dtk; + 40.178 tag: total **5,4 GB**, +10 mnt 41 dtk; RSS puncak satu proses git **1,6 GiB** |
+| Chromium, `diff-tree` di mirror | 19.983 commit tersebar di seluruh sejarah dalam 7 dtk (151.912 file berubah); 1.698.514 commit first-parent |
+| Chromium, 365 hari terakhir | 207.419 commit first-parent, 1,89 juta perubahan file, 1,65 juta blob unik |
 | Docker idle | scanner 28 MB, API 9 MB, Postgres 54 MB |
 | **Batch + paralel** (2 worker, batch adaptif) | 2.788 snapshot dalam 2 menit (**±23/dtk**, sebelumnya ±0,55/dtk, ±40×). RAM scanner 366 MB |
 | **Churn semua source** (20.014 pasangan, 99 ribu diff unik) | ±4–6 menit, 0 gagal; mirror total 70 MB |
@@ -99,7 +104,7 @@ Kesimpulan: Chromium muat di VPS 2 vCPU / 4 GB / 60 GB. Bottleneck-nya bandwidth
 1. Mode "repo hangat" (blobless clone permanen per source) untuk repo kecil belum dibuat. Setelah batching, kebutuhannya kecil.
 2. **Biaya inkremental antar milestone Chromium belum diukur**: `make poc-chromium-two`.
 3. `tree_entries` berkedalaman terbatas (untuk treemap/diff antar tag) belum ada.
-4. Churn Chromium (perlu mirror blobless ±1,3 juta commit, tidak muat di disk target). Kontributor dan hotspot belum ada.
+4. Churn Chromium belum aktif (`sources.churn = false`). Mirror-nya muat (5,4 GB) dan `diff-tree` cepat; yang mahal adalah mengunduh isi file yang berubah: perkiraan kasar ±80 GB untuk seluruh sejarah, ±12 GB untuk satu tahun. Batas RAM scanner perlu di atas 1,5 GB saat mirror dibuat.
 5. Belum ada login (GitHub OAuth). Rate limit submit masih per IP di memori.
 6. Repo privat belum didukung (fase 2).
 7. File di atas 5 MB tetap terunduh tapi dihitung 0 baris. File tanpa ekstensi yang bergantung pada shebang tidak terdeteksi bahasanya.

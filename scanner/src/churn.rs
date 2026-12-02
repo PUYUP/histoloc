@@ -21,6 +21,10 @@ use std::collections::{HashMap, HashSet};
 /// Bump when the line-diff algorithm changes.
 pub const DIFF_VER: i32 = 1;
 
+/// Diffs (two blobs each) per download round. All blobs of a round are in memory at once, and
+/// files that change often are much larger than average.
+const MAX_ROUND: usize = 2500;
+
 pub trait DiffMemo {
     fn known_diffs(&mut self, keys: &[(Oid, Oid)]) -> Result<HashMap<(Oid, Oid), (i64, i64)>>;
     fn put_diffs(&mut self, rows: &[((Oid, Oid), (i64, i64))]) -> Result<()>;
@@ -301,12 +305,12 @@ pub fn compute(
             missing_stats.len()
         ));
     }
-    let mut cat = repo.cat_file()?;
     let lang_types = &lang_types;
-    let per_round = (opts.fetch_batch / 2).max(1);
+    let per_round = (opts.fetch_batch / 2).clamp(1, MAX_ROUND);
     for (round, chunk) in items.chunks(per_round).enumerate() {
         let oids: Vec<Oid> = chunk.iter().flatten().copied().collect::<HashSet<_>>().into_iter().collect();
-        let packs_before = repo.pack_files();
+        let _temp = repo.temp_packs()?;
+        let mut cat = repo.cat_file()?; // dropped before _temp, which then frees the space
         // objects may already be local (e.g. fetched for an earlier round of this job)
         let absent: Vec<Oid> = {
             let mut v = Vec::new();
@@ -352,7 +356,6 @@ pub fn compute(
             stats.insert((r.oid, r.lang), r.counts);
         }
         diffs.extend(new_diffs);
-        repo.remove_new_packs(&packs_before)?;
         if total_items > per_round {
             progress(format!("churn: computed {}/{}", ((round + 1) * per_round).min(total_items), total_items));
         }

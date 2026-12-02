@@ -102,10 +102,14 @@
     if (pid && points.length) loadPeople();
   });
 
+  // set when only part of the history has been analysed for churn, people and hotspots
+  let churnSince = $derived((project?.sources ?? []).map((s) => s.churn_since).filter(Boolean).sort().at(-1) ?? null);
+  let allLabel = $derived(churnSince ? `Since ${churnSince}` : 'All time');
+
   const yr = (d) => new Date(d).getUTCFullYear();
   let commitBars = $derived(activity.map((a) => ({ at: a.at, value: a.commits })));
   let authorBars = $derived(activity.map((a) => ({
-    at: a.at, value: a.authors, extra: a.new_authors ? `${num(a.new_authors)} first-time contributors` : ''
+    at: a.at, value: a.authors, extra: a.new_authors && !churnSince ? `${num(a.new_authors)} first-time contributors` : ''
   })));
 
   // refetch when the bucket or the kind filter changes
@@ -248,6 +252,9 @@
   </div>
 
   <h2>Code churn per commit</h2>
+  {#if churnSince}
+    <p class="muted small since">Churn, contributors, activity and hotspots cover commits since {churnSince}, not the whole history.</p>
+  {/if}
   <div class="card">
     <div class="controls">
       <div class="seg" role="group" aria-label="bucket">
@@ -295,7 +302,7 @@
   <div class="card">
     <div class="controls">
       <div class="seg" role="group" aria-label="period">
-        {#each [['all', 'All time'], ['5y', '5 years'], ['1y', '12 months'], ['90d', '90 days']] as [v, l]}
+        {#each [['all', allLabel], ['5y', '5 years'], ['1y', '12 months'], ['90d', '90 days']] as [v, l]}
           <button class:on={period === v} onclick={() => (period = v)}>{l}</button>
         {/each}
       </div>
@@ -433,6 +440,7 @@
   .seg button:last-child { border-radius: 0 7px 7px 0; }
   .seg button.on { background: var(--text-primary); color: var(--surface-1); border-color: var(--text-primary); }
   .scroll { max-height: 460px; overflow: auto; }
+  .since { margin: -4px 0 10px; }
   .churn-sum { margin: -4px 0 8px; }
   .check { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--text-secondary); }
   .tagbot { font-size: 11px; color: var(--text-secondary); border: 1px solid var(--border); border-radius: 4px; padding: 0 4px; }

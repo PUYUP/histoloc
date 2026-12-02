@@ -53,6 +53,9 @@ enum Cmd {
         /// Upper bound of snapshots per batch
         #[arg(long, env = "BATCH_MAX", default_value_t = 100)]
         batch_max: i64,
+        /// Churn pauses while the data disk has less free space than this
+        #[arg(long, env = "MIN_FREE_GB", default_value_t = 10)]
+        min_free_gb: u64,
     },
     /// PoC: scan one or more revisions without a database (in-memory memo) and print metrics
     Measure {
@@ -127,13 +130,15 @@ fn init_threads(n: usize) {
 
 fn main() -> Result<()> {
     match Cli::parse().cmd {
-        Cmd::Worker { common, database_url, worker_id, concurrency, batch_tree_budget, batch_max } => {
+        Cmd::Worker { common, database_url, worker_id, concurrency, batch_tree_budget, batch_max, min_free_gb } => {
             init_threads(common.threads);
             std::fs::create_dir_all(&common.data_dir)?;
             let n = db::recover(&mut db::connect(&database_url)?, &worker_id)?;
             if n > 0 {
                 eprintln!("requeued {n} interrupted job(s)");
             }
+            // snapshots that were being scanned when the process was killed
+            let _ = std::fs::remove_dir_all(common.data_dir.join("scratch"));
             let batch = jobs::BatchCfg { tree_budget: batch_tree_budget, max: batch_max.max(1) };
             // any worker stopping (lost DB connection, panic ...) stops the process; docker restarts it
             let (tx, rx) = std::sync::mpsc::channel::<String>();
@@ -148,6 +153,7 @@ fn main() -> Result<()> {
                             id: id.clone(),
                             opts: opts(&common),
                             batch,
+                            min_free_bytes: min_free_gb << 30,
                         };
                         w.run()
                     }));

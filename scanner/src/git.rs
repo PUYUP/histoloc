@@ -143,6 +143,7 @@ impl Scratch {
             run(c)?;
         }
         let s = Scratch { dir: dir.to_path_buf(), keep: true };
+        s.clean_interrupted()?;
         let mut c = s.cmd();
         c.args(["fetch", "-q", "--filter=blob:none", "--no-tags", "origin"])
             .arg(format!("+refs/heads/{branch}:refs/heads/{branch}"))
@@ -331,6 +332,45 @@ impl Scratch {
         Ok(())
     }
 
+    /// Start a round of temporary blob packs: everything fetched until the guard is dropped is
+    /// deleted again, also when the round fails. A marker with the packs to keep is left on disk
+    /// meanwhile, so `clean_interrupted` can finish the job after a crash or power cut.
+    pub fn temp_packs(&self) -> Result<TempPacks<'_>> {
+        let before = self.pack_files();
+        let mut text = String::new();
+        for p in &before {
+            text.push_str(&p.file_name().unwrap_or_default().to_string_lossy());
+            text.push('\n');
+        }
+        text.push_str(ROUND_END);
+        // synced and renamed: a half-written list would make us delete packs we need
+        let tmp = self.dir.join("histoloc-blob-round.tmp");
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, self.dir.join(ROUND_MARKER))?;
+        Ok(TempPacks { repo: self, before })
+    }
+
+    /// Delete what a killed process left behind: blob packs of an unfinished round and
+    /// half-received packs. Only call while nothing else uses this repository.
+    fn clean_interrupted(&self) -> Result<()> {
+        let marker = self.dir.join(ROUND_MARKER);
+        if let Ok(text) = std::fs::read_to_string(&marker) {
+            if let Some(list) = text.strip_suffix(ROUND_END) {
+                let keep = list.lines().map(|n| self.dir.join("objects/pack").join(n)).collect();
+                self.remove_new_packs(&keep)?;
+            }
+            std::fs::remove_file(&marker)?;
+        }
+        for p in self.pack_files() {
+            if p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("tmp_")) {
+                std::fs::remove_file(&p)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn cat_file(&self) -> Result<CatFile> {
         CatFile::spawn(&self.dir)
     }
@@ -338,6 +378,48 @@ impl Scratch {
     pub fn disk_bytes(&self) -> u64 {
         dir_size(&self.dir)
     }
+}
+
+const ROUND_MARKER: &str = "histoloc-blob-round";
+const ROUND_END: &str = "-- end --\n";
+
+/// See `Scratch::temp_packs`. Drop every `CatFile` first: an open one keeps the disk space of
+/// deleted packs in use.
+pub struct TempPacks<'a> {
+    repo: &'a Scratch,
+    before: std::collections::HashSet<PathBuf>,
+}
+
+impl Drop for TempPacks<'_> {
+    fn drop(&mut self) {
+        match self.repo.remove_new_packs(&self.before) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(self.repo.dir.join(ROUND_MARKER));
+            }
+            // the marker stays, so the next job tries again
+            Err(e) => eprintln!("could not delete temporary packs: {e:#}"),
+        }
+    }
+}
+
+/// Free bytes on the filesystem holding `dir`.
+pub fn free_bytes(dir: &Path) -> Result<u64> {
+    let mut c = Command::new("df");
+    c.arg("-Pk").arg(dir);
+    let out = run(c)?;
+    out.lines()
+        .last()
+        .and_then(|l| l.split_whitespace().nth(3))
+        .and_then(|kb| kb.parse::<u64>().ok())
+        .map(|kb| kb * 1024)
+        .ok_or_else(|| anyhow!("unexpected df output: {out}"))
+}
+
+/// Does the remote answer? Tells a broken connection from a broken commit.
+pub fn reachable(url: &str) -> bool {
+    let mut c = git();
+    c.args(["ls-remote", url, "HEAD"]);
+    run(c).is_ok()
 }
 
 impl Drop for Scratch {
@@ -586,6 +668,45 @@ pub fn parse_commit_line(line: &str) -> Result<Option<CommitLine>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temporary_packs_never_outlive_their_round() {
+        let dir = std::env::temp_dir().join(format!("histoloc-packs-{}", std::process::id()));
+        let packs = dir.join("objects/pack");
+        std::fs::create_dir_all(&packs).unwrap();
+        let s = Scratch { dir: dir.clone(), keep: false }; // removes the directory at the end
+        let put = |n: &str| std::fs::write(packs.join(n), b"x").unwrap();
+        let names = || {
+            let mut v: Vec<String> =
+                s.pack_files().iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+            v.sort();
+            v
+        };
+        put("pack-trees.pack");
+
+        // a round that ends early, as `?` does
+        let round = s.temp_packs().unwrap();
+        put("pack-blobs.pack");
+        drop(round);
+        assert_eq!(names(), ["pack-trees.pack"]);
+        assert!(!dir.join(ROUND_MARKER).exists());
+
+        // a killed process: no destructor runs
+        std::mem::forget(s.temp_packs().unwrap());
+        put("pack-blobs.pack");
+        put("tmp_pack_abc");
+        s.clean_interrupted().unwrap();
+        assert_eq!(names(), ["pack-trees.pack"]);
+
+        // packs fetched outside a round are kept, and a damaged marker deletes nothing
+        put("pack-more-trees.pack");
+        s.clean_interrupted().unwrap();
+        std::fs::write(dir.join(ROUND_MARKER), "").unwrap();
+        s.clean_interrupted().unwrap();
+        assert_eq!(names(), ["pack-more-trees.pack", "pack-trees.pack"]);
+
+        assert!(free_bytes(&dir).unwrap() > 0);
+    }
 
     #[test]
     fn people_and_bots() {
