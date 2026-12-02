@@ -20,6 +20,8 @@ fn oid(v: &[u8]) -> Oid {
     v.try_into().unwrap_or([0; 20])
 }
 
+// The memo tables are shared by all workers. Every INSERT below is ordered by primary key so
+// that two workers saving overlapping rows wait for each other instead of deadlocking.
 impl Memo for PgMemo<'_> {
     fn known_trees(&mut self, oids: &[Oid]) -> Result<HashMap<Oid, Agg>> {
         let shas: Vec<&[u8]> = oids.iter().map(|o| o.as_slice()).collect();
@@ -71,6 +73,7 @@ impl Memo for PgMemo<'_> {
                  SELECT s, l, $7, c, cm, b, by
                    FROM unnest($1::bytea[], $2::text[], $3::int8[], $4::int8[], $5::int8[], $6::int8[])
                         AS t(s, l, c, cm, b, by)
+                  ORDER BY s, l
                  ON CONFLICT DO NOTHING",
                 &[&shas, &langs, &code, &comment, &blank, &bytes, &VER],
             )?;
@@ -84,6 +87,7 @@ impl Memo for PgMemo<'_> {
         self.c.execute(
             "INSERT INTO tree_stats (sha, ver, stats)
              SELECT s, $3, j FROM unnest($1::bytea[], $2::jsonb[]) AS t(s, j)
+              ORDER BY s
              ON CONFLICT DO NOTHING",
             &[&shas, &stats, &VER],
         )?;
@@ -119,6 +123,7 @@ impl crate::churn::DiffMemo for PgMemo<'_> {
             self.c.execute(
                 "INSERT INTO blob_diff (old_sha, new_sha, ver, added, removed)
                  SELECT o, n, $5, a, r FROM unnest($1::bytea[], $2::bytea[], $3::int8[], $4::int8[]) AS t(o, n, a, r)
+                  ORDER BY o, n
                  ON CONFLICT DO NOTHING",
                 &[&olds, &news, &added, &removed, &crate::churn::DIFF_VER],
             )?;
@@ -211,4 +216,62 @@ pub fn recover(c: &mut Client, base: &str) -> Result<u64> {
           WHERE status = 'running' AND (locked_by = $1 OR locked_by LIKE $1 || '-%')",
         &[&base],
     )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::churn::DiffMemo;
+    use std::sync::{Arc, Barrier};
+
+    /// Two workers saving the same keys in opposite order must not deadlock.
+    /// Needs a throw-away database with the migrations applied (`make test-db`).
+    #[test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    fn concurrent_memo_writes_do_not_deadlock() {
+        let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL");
+        const ROUNDS: u32 = 15;
+        const N: u32 = 5000;
+        let barrier = Arc::new(Barrier::new(2));
+        let workers: Vec<_> = [false, true]
+            .into_iter()
+            .map(|reverse| {
+                let (url, barrier) = (url.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    let mut c = connect(&url).unwrap();
+                    let mut errors = Vec::new();
+                    for round in 0..ROUNDS {
+                        let mut oids: Vec<Oid> = (0..N)
+                            .map(|i| {
+                                let mut o = [0u8; 20];
+                                o[..4].copy_from_slice(&i.wrapping_mul(2_654_435_761).to_be_bytes());
+                                o[4..8].copy_from_slice(&round.to_be_bytes());
+                                o
+                            })
+                            .collect();
+                        if reverse {
+                            oids.reverse();
+                        }
+                        let trees: Vec<_> = oids.iter().map(|o| (*o, Agg::default())).collect();
+                        let blobs: Vec<_> = oids
+                            .iter()
+                            .map(|o| BlobRow { oid: *o, lang: "Rust".into(), counts: Counts::default(), bytes: 0 })
+                            .collect();
+                        let diffs: Vec<_> = oids.iter().map(|o| ((*o, *o), (1, 1))).collect();
+                        let mut memo = PgMemo { c: &mut c };
+                        // collect errors instead of panicking, or the other thread hangs on the barrier
+                        barrier.wait();
+                        errors.extend(memo.put_trees(&trees).err().map(|e| format!("trees: {e:#}")));
+                        barrier.wait();
+                        errors.extend(memo.put_blobs(&blobs).err().map(|e| format!("blobs: {e:#}")));
+                        barrier.wait();
+                        errors.extend(memo.put_diffs(&diffs).err().map(|e| format!("diffs: {e:#}")));
+                    }
+                    errors
+                })
+            })
+            .collect();
+        let errors: Vec<String> = workers.into_iter().flat_map(|w| w.join().unwrap()).collect();
+        assert!(errors.is_empty(), "{} failed writes, e.g. {}", errors.len(), errors[0]);
+    }
 }

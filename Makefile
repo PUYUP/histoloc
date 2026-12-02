@@ -1,6 +1,6 @@
 DB ?= postgres://histoloc:histoloc@localhost:5432/histoloc
 
-.PHONY: all web api scanner test up down dev-db dev-api dev-scanner dev-web poc-laravel poc-chromium-refs poc-chromium-head
+.PHONY: all web api scanner test test-db up down dev-db dev-api dev-scanner dev-web poc-laravel poc-chromium-refs poc-chromium-head
 
 all: web api scanner
 
@@ -18,6 +18,13 @@ scanner:
 test:
 	cd scanner && cargo test --release
 	cd api && go vet ./... && go test ./...
+
+test-db:                 ## tests that need Postgres, in a throw-away container
+	docker run -d --rm --name histoloc-test-pg -e POSTGRES_PASSWORD=test -p 127.0.0.1:55432:5432 postgres:17-alpine
+	trap 'docker stop histoloc-test-pg >/dev/null' EXIT; \
+	  until docker exec histoloc-test-pg psql -h 127.0.0.1 -U postgres -qc 'select 1' >/dev/null 2>&1; do sleep 1; done; \
+	  cat db/migrations/*.sql | docker exec -i histoloc-test-pg psql -U postgres -q -v ON_ERROR_STOP=1 && \
+	  cd scanner && TEST_DATABASE_URL=postgres://postgres:test@127.0.0.1:55432/postgres cargo test --release -- --ignored
 
 up:                      ## whole stack in docker -> http://localhost:8080
 	docker compose up -d --build
