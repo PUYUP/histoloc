@@ -74,6 +74,8 @@ impl Memo for MemMemo {
 pub struct ScanOpts {
     pub path_prefixes: Vec<String>,
     pub component_root: String,
+    /// report .md/.mdx outside special directories as docs (sources.markdown_docs)
+    pub markdown_docs: bool,
     pub fetch_batch: usize,
     pub max_blob_bytes: usize,
     pub read_batch_bytes: usize,
@@ -84,6 +86,7 @@ impl Default for ScanOpts {
         ScanOpts {
             path_prefixes: vec![String::new()],
             component_root: String::new(),
+            markdown_docs: true,
             fetch_batch: 20_000,
             max_blob_bytes: 5 << 20,
             read_batch_bytes: 64 << 20,
@@ -350,7 +353,7 @@ pub fn scan_batch(
     m.total_ms = t_start.elapsed().as_millis();
 
     // 5. per snapshot, each from its own root
-    let ctx = AggCtx { comp_segs: &comp_segs, entries: &entries, known: &known, computed: &computed, blobs: &blob_known };
+    let ctx = AggCtx { comp_segs: &comp_segs, markdown_docs: opts.markdown_docs, entries: &entries, known: &known, computed: &computed, blobs: &blob_known };
     let mut out = Vec::with_capacity(snaps.len());
     for s in snaps {
         out.push(s.and_then(|s| {
@@ -413,6 +416,7 @@ fn tree_agg(
 
 struct AggCtx<'a> {
     comp_segs: &'a [String],
+    markdown_docs: bool,
     entries: &'a HashMap<Oid, Vec<Entry>>,
     known: &'a HashMap<Oid, Agg>,
     computed: &'a HashMap<Oid, Agg>,
@@ -427,7 +431,8 @@ fn aggregate(ctx: &AggCtx, cat: &mut CatFile, start: Oid) -> Result<HashMap<Stat
     let mut stats: HashMap<StatKey, Counts> = HashMap::new();
     let add_agg = |stats: &mut HashMap<StatKey, Counts>, comp: &str, a: &Agg, ov: Option<&str>| {
         for ((l, k), c) in &a.0 {
-            stats.entry((comp.to_string(), ov.unwrap_or(k).to_string(), l.clone())).or_default().add(c);
+            let kind = classify::report_kind(ov.unwrap_or(k), l, ctx.markdown_docs);
+            stats.entry((comp.to_string(), kind.to_string(), l.clone())).or_default().add(c);
         }
     };
     let segs = ctx.comp_segs;
@@ -451,6 +456,7 @@ fn aggregate(ctx: &AggCtx, cat: &mut CatFile, start: Oid) -> Result<HashMap<Stat
                     };
                     let kind = inherited.or(classify::file_kind(&e.name)).unwrap_or("src");
                     let (l, c) = blob_counts(e, ctx.blobs)?;
+                    let kind = classify::report_kind(kind, &l, ctx.markdown_docs);
                     stats.entry((comp, kind.to_string(), l)).or_default().add(&c);
                 }
                 EntryKind::Tree => {

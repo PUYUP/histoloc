@@ -209,7 +209,7 @@ impl Worker {
         let sid = job.payload["source_id"].as_i64().ok_or_else(|| anyhow!("source_id missing"))?;
         let r = self.main.query_one(
             "SELECT r.url, r.default_branch, s.path_prefixes, s.component_root, s.churn,
-                    s.sample_since, s.sample_until
+                    s.sample_since, s.sample_until, s.markdown_docs
                FROM sources s JOIN repos r ON r.id = s.repo_id WHERE s.id = $1",
             &[&sid],
         )?;
@@ -223,6 +223,7 @@ impl Worker {
         let opts = churn::ChurnOpts {
             path_prefixes: r.get(2),
             component_root: r.get(3),
+            markdown_docs: r.get(7),
             fetch_batch: self.opts.fetch_batch,
             max_blob_bytes: self.opts.max_blob_bytes,
         };
@@ -626,7 +627,7 @@ impl Worker {
     /// Err = the group as a whole failed; per-snapshot failures are recorded here.
     fn scan_group(&mut self, todo: &[Todo]) -> Result<()> {
         let r = self.main.query_one(
-            "SELECT s.path_prefixes, s.component_root, r.url
+            "SELECT s.path_prefixes, s.component_root, r.url, s.markdown_docs
                FROM snapshots sn JOIN sources s ON s.id = sn.source_id JOIN repos r ON r.id = s.repo_id
               WHERE sn.id = $1",
             &[&todo[0].snap],
@@ -634,6 +635,7 @@ impl Worker {
         let mut opts = self.opts.clone();
         opts.path_prefixes = r.get(0);
         opts.component_root = r.get(1);
+        opts.markdown_docs = r.get(3);
         let url: String = r.get(2);
 
         let dir = self.data_dir.join("scratch").join(format!("batch-{}", todo[0].snap));

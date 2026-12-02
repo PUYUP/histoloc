@@ -78,6 +78,7 @@ pub struct FileChurn {
 pub struct ChurnOpts {
     pub path_prefixes: Vec<String>,
     pub component_root: String,
+    pub markdown_docs: bool,
     pub fetch_batch: usize,
     pub max_blob_bytes: usize,
 }
@@ -368,6 +369,7 @@ pub fn compute(
             let (comp, kind) = classify_path(&c.rel, &comp_segs);
             let lang = lang_of(&c.rel);
             let l = lang.as_ref().map(|x| x.1.clone()).unwrap_or_else(|| UNKNOWN_LANG.to_string());
+            let kind = classify::report_kind(kind, &l, opts.markdown_docs);
             let get = |o: &Oid| -> Result<Counts> {
                 match &lang {
                     Some((_, l)) => stats.get(&(*o, l.clone())).copied().ok_or_else(|| anyhow!("blob {} not counted", git::hex(o))),
@@ -417,9 +419,11 @@ pub fn compute(
                 None => Counts::default(),
             };
             let (oc, ok) = classify_path(old_rel, &comp_segs);
+            let ok = classify::report_kind(ok, &l, opts.markdown_docs);
             let from = agg.entry((oc, ok.to_string(), l.clone())).or_default();
             (from.net_code, from.net_comment, from.net_blank) = (from.net_code - n.code, from.net_comment - n.comment, from.net_blank - n.blank);
             let (nc, nk) = classify_path(new_rel, &comp_segs);
+            let nk = classify::report_kind(nk, &l, opts.markdown_docs);
             files.push(FileChurn {
                 path: new_rel.clone(),
                 component: nc.clone(),

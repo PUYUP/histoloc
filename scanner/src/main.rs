@@ -292,12 +292,13 @@ fn report(rev: &str, r: &scan::ScanResult, json: bool) {
 fn verify(common: &Common, database_url: &str, source_id: i64, limit: i64, batch: usize) -> Result<()> {
     let mut c = db::connect(database_url)?;
     let src = c.query_one(
-        "SELECT s.path_prefixes, s.component_root, r.url FROM sources s JOIN repos r ON r.id = s.repo_id WHERE s.id = $1",
+        "SELECT s.path_prefixes, s.component_root, r.url, s.markdown_docs FROM sources s JOIN repos r ON r.id = s.repo_id WHERE s.id = $1",
         &[&source_id],
     )?;
     let mut o = opts(common);
     o.path_prefixes = src.get(0);
     o.component_root = src.get(1);
+    o.markdown_docs = src.get(3);
     let url: String = src.get(2);
     // baseline = snapshots scanned one at a time (no batch_size in metrics), not copies
     let snaps = c.query(

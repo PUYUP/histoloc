@@ -204,7 +204,7 @@
       <div class="card tile"><div class="muted">Code today</div><div class="big">{num(sumKinds(latest.by_kind, 'code'))}</div><div class="muted small">without comments and blank lines</div></div>
       <div class="card tile"><div class="muted">Total lines</div><div class="big">{num(sumKinds(latest.by_kind, 'lines'))}</div><div class="muted small">code + comments + blank lines</div></div>
       <div class="card tile"><div class="muted">Comments</div><div class="big">{num(sumKinds(latest.by_kind, 'comment'))}</div><div class="muted small">including Markdown text</div></div>
-      <div class="card tile"><div class="muted">Docs</div><div class="big">{num(sumKinds(latest.by_kind, 'lines', new Set(['docs'])))}</div><div class="muted small">all lines in docs folders</div></div>
+      <div class="card tile"><div class="muted">Docs</div><div class="big">{num(sumKinds(latest.by_kind, 'lines', new Set(['docs'])))}</div><div class="muted small">all lines, including Markdown files</div></div>
       <div class="card tile"><div class="muted">Files</div><div class="big">{num(sumKinds(latest.by_kind, 'files'))}</div></div>
       <div class="card tile"><div class="muted">Snapshots</div><div class="big">{num(points.length)}</div></div>
     </div>

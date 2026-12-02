@@ -123,6 +123,18 @@ impl Agg {
     }
 }
 
+/// Kind a (language, kind) bucket is reported under: Markdown and MDX outside any special
+/// directory are docs, not source. Applied when stats leave the memo, never inside it, so the
+/// memo stays valid for sources with the rule off (`sources.markdown_docs`) and VER is unchanged.
+/// `move_markdown_to_docs` in db/migrations/006_markdown_docs.sql is the same rule in SQL.
+pub fn report_kind<'a>(kind: &'a str, lang: &str, markdown_docs: bool) -> &'a str {
+    if markdown_docs && kind == "src" && matches!(lang, "Markdown" | "MDX") {
+        "docs"
+    } else {
+        kind
+    }
+}
+
 /// Count lines of one blob. Returns (code, comment, blank).
 pub fn count(lang: LanguageType, data: &[u8]) -> (i64, i64, i64) {
     let s = lang.parse_from_slice(data, &Config::default()).summarise();
@@ -146,6 +158,18 @@ mod tests {
         let php = b"<?php\n/*\n$a = 1;\n$b = 2;\n*/\n$c = 3;\n\n";
         let (code, comment, blank) = count(LanguageType::Php, php);
         assert_eq!((code, comment, blank), (2, 4, 1));
+    }
+
+    #[test]
+    fn markdown_outside_special_directories_is_docs() {
+        for name in ["README.md", "cost.mdx"] {
+            let l = language(name).unwrap().name();
+            assert_eq!(report_kind("src", l, true), "docs");
+            assert_eq!(report_kind("src", l, false), "src");
+            assert_eq!(report_kind("vendor", l, true), "vendor");
+            assert_eq!(report_kind("tests", l, true), "tests");
+        }
+        assert_eq!(report_kind("src", "TypeScript", true), "src");
     }
 
     #[test]
