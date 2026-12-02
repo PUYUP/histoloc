@@ -19,15 +19,23 @@
 
   // A source with daily samples is drawn as one line (daily + HEAD). Without them,
   // release tags are drawn one line per major version: 12.x patches released after
-  // 13.0 would otherwise zig-zag between the two branches.
+  // 13.0 would otherwise zig-zag between the two branches. With a single release per major
+  // (Chromium milestones) there are no such branches, and all releases form one line.
   let lines = $derived.by(() => {
     const daily = new Set(points.filter((p) => p.kind === 'daily').map((p) => p.series));
+    const perMajor = new Map(); // "series:major" -> number of releases
+    for (const p of points) {
+      if (p.kind === 'tag' && p.at) perMajor.set(`${p.series}:${p.major}`, (perMajor.get(`${p.series}:${p.major}`) ?? 0) + 1);
+    }
+    const branched = new Set([...perMajor].filter(([, n]) => n > 1).map(([k]) => k.slice(0, k.lastIndexOf(':'))));
     const groups = new Map();
     for (const p of points) {
       if (!p.at) continue;
       let key;
       if (daily.has(p.series)) {
         if (p.kind === 'tag') continue;
+        key = p.series;
+      } else if (!branched.has(p.series)) {
         key = p.series;
       } else {
         key = p.kind === 'head' ? `${p.series}:head` : `${p.series}:${p.major}`;
@@ -163,15 +171,19 @@
       {/each}
 
       {#each majors as m}
-        <line x1={x(m.t)} x2={x(m.t)} y1={M.top} y2={M.top + ih} class="major" />
         {#if m.show}
+          <line x1={x(m.t)} x2={x(m.t)} y1={M.top} y2={M.top + ih} class="major" />
           <text x={x(m.t) + 3} y={M.top + 10} class="axis small">{m.label}</text>
         {/if}
       {/each}
 
       {#each lines as l}
         {#each shown as k}
-          <path d={path(l.line, k)} class="line" style="stroke: var(--series-{SLOT[k]})" />
+          {#if l.line.length === 1}
+            <circle cx={x(l.line[0].t)} cy={y(val(l.line[0], k))} r="2.5" style="fill: var(--series-{SLOT[k]})" />
+          {:else}
+            <path d={path(l.line, k)} class="line" style="stroke: var(--series-{SLOT[k]})" />
+          {/if}
         {/each}
       {/each}
 
