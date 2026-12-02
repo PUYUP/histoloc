@@ -46,6 +46,41 @@ fn run(mut cmd: Command) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// Some requests to GitHub are accepted and then never answered (seen: about 1 in 24), so small
+/// requests give up after this many seconds without a byte and are sent again.
+const STALL_SECS: &str = "30";
+const ATTEMPTS: u32 = 5;
+
+/// Errors worth another try, unlike a missing repository or commit.
+fn is_transient(msg: &str) -> bool {
+    ["Operation too slow", "unable to access", "RPC failed", "early EOF", "hung up", "unexpected disconnect", "timed out"]
+        .iter()
+        .any(|m| msg.contains(m))
+}
+
+fn with_retry<T>(mut f: impl FnMut() -> Result<T>) -> Result<T> {
+    let mut attempt = 1;
+    loop {
+        match f() {
+            Err(e) if attempt < ATTEMPTS && is_transient(&format!("{e:#}")) => {
+                eprintln!("git request failed, trying again ({attempt}/{ATTEMPTS}): {}", format!("{e:#}").lines().last().unwrap_or_default());
+                std::thread::sleep(std::time::Duration::from_secs(2 * attempt as u64));
+                attempt += 1;
+            }
+            r => return r,
+        }
+    }
+}
+
+/// Run a small network request: short stall limit, retried.
+fn run_net(mut make: impl FnMut() -> Command) -> Result<String> {
+    with_retry(|| {
+        let mut c = make();
+        c.env("GIT_HTTP_LOW_SPEED_TIME", STALL_SECS);
+        run(c)
+    })
+}
+
 pub struct RemoteRefs {
     pub head_branch: Option<String>,
     pub head_sha: Option<Oid>,
@@ -54,9 +89,11 @@ pub struct RemoteRefs {
 }
 
 pub fn ls_remote(url: &str) -> Result<RemoteRefs> {
-    let mut c = git();
-    c.args(["ls-remote", "--symref", url, "HEAD", "refs/tags/*"]);
-    let out = run(c)?;
+    let out = run_net(|| {
+        let mut c = git();
+        c.args(["ls-remote", "--symref", url, "HEAD", "refs/tags/*"]);
+        c
+    })?;
     let mut head_branch = None;
     let mut head_sha = None;
     let mut tags: std::collections::BTreeMap<String, Oid> = Default::default();
@@ -146,11 +183,13 @@ impl Scratch {
         }
         let s = Scratch { dir: dir.to_path_buf(), keep: true };
         s.clean_interrupted()?;
-        let mut c = s.cmd();
-        c.args(["fetch", "-q", "--filter=blob:none", "--no-tags", "origin"])
-            .arg(format!("+refs/heads/{branch}:refs/heads/{branch}"))
-            .arg("+refs/tags/*:refs/tags/*");
-        run(c)?;
+        with_retry(|| {
+            let mut c = s.cmd();
+            c.args(["fetch", "-q", "--filter=blob:none", "--no-tags", "origin"])
+                .arg(format!("+refs/heads/{branch}:refs/heads/{branch}"))
+                .arg("+refs/tags/*:refs/tags/*");
+            run(c)
+        })?;
         Ok(s)
     }
 
@@ -257,10 +296,11 @@ impl Scratch {
 
     /// Fetch commit + every tree of `rev` (branch, tag or sha), no blobs. Returns the commit sha.
     pub fn fetch_snapshot(&self, rev: &str) -> Result<Oid> {
-        let mut c = self.cmd();
-        c.args(["fetch", "-q", "--depth=1", "--filter=blob:none", "--no-tags", "origin"])
-            .arg(rev);
-        run(c)?;
+        with_retry(|| {
+            let mut c = self.cmd();
+            c.args(["fetch", "-q", "--depth=1", "--filter=blob:none", "--no-tags", "origin"]).arg(rev);
+            run(c)
+        })?;
         let mut c = self.cmd();
         c.args(["rev-parse", "FETCH_HEAD^{commit}"]);
         oid_from_hex(&run(c)?)
@@ -274,9 +314,12 @@ impl Scratch {
     pub fn fetch_snapshots(&self, revs: &[String]) -> Result<Vec<Result<Oid>>> {
         let all_shas = revs.iter().all(|r| r.len() == 40 && r.bytes().all(|b| b.is_ascii_hexdigit()));
         if revs.len() > 1 && all_shas {
-            let mut c = self.cmd();
-            c.args(["fetch", "-q", "--depth=1", "--filter=blob:none", "--no-tags", "origin"]).args(revs);
-            if run(c).is_ok() {
+            let fetched = with_retry(|| {
+                let mut c = self.cmd();
+                c.args(["fetch", "-q", "--depth=1", "--filter=blob:none", "--no-tags", "origin"]).args(revs);
+                run(c)
+            });
+            if fetched.is_ok() {
                 return Ok(revs.iter().map(|r| oid_from_hex(r)).collect());
             }
         }
@@ -289,7 +332,12 @@ impl Scratch {
         if oids.is_empty() {
             return Ok(());
         }
+        with_retry(|| self.fetch_blobs_once(oids))
+    }
+
+    fn fetch_blobs_once(&self, oids: &[Oid]) -> Result<()> {
         let mut c = self.cmd();
+        c.env("GIT_HTTP_LOW_SPEED_TIME", STALL_SECS);
         c.args([
             "-c", "fetch.negotiationAlgorithm=noop",
             // always keep the batch as one pack (never explode into loose objects),
@@ -309,7 +357,8 @@ impl Scratch {
                 buf.push_str(&hex(o));
                 buf.push('\n');
             }
-            stdin.write_all(buf.as_bytes())?;
+            // when git has already given up this is a broken pipe; its own message says why
+            let _ = stdin.write_all(buf.as_bytes());
         }
         let out = child.wait_with_output()?;
         if !out.status.success() {
@@ -419,9 +468,12 @@ pub fn free_bytes(dir: &Path) -> Result<u64> {
 
 /// Does the remote answer? Tells a broken connection from a broken commit.
 pub fn reachable(url: &str) -> bool {
-    let mut c = git();
-    c.args(["ls-remote", url, "HEAD"]);
-    run(c).is_ok()
+    run_net(|| {
+        let mut c = git();
+        c.args(["ls-remote", url, "HEAD"]);
+        c
+    })
+    .is_ok()
 }
 
 impl Drop for Scratch {
@@ -670,6 +722,23 @@ pub fn parse_commit_line(line: &str) -> Result<Option<CommitLine>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_transient_errors_are_retried() {
+        let mut n = 0;
+        let r = with_retry(|| {
+            n += 1;
+            if n == 1 { bail!("fatal: unable to access 'x': Operation too slow.") }
+            Ok(n)
+        });
+        assert_eq!(r.unwrap(), 2);
+        let mut n = 0;
+        let r: Result<()> = with_retry(|| {
+            n += 1;
+            bail!("remote: Repository not found.")
+        });
+        assert!(r.is_err() && n == 1);
+    }
 
     #[test]
     fn temporary_packs_never_outlive_their_round() {
