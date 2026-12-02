@@ -7,3 +7,4 @@ web/.svelte-kit/
 web/build/
 api/web/dist/*
 !api/web/dist/index.html
+.DS_Store
