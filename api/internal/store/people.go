@@ -213,6 +213,15 @@ type Hotspot struct {
 	MovedURL string     `json:"moved_url,omitempty"` // current version there
 }
 
+// movedRule decides whether the new file m took over the content of l.path, in the change "big"
+// that removed most of it (the old file may live on as a stub for a while): same file name and
+// similar size. Names like mod.rs or index.ts say nothing, so there the directory must match too.
+const movedRule = `regexp_replace(m.path, '^.*/', '') = regexp_replace(l.path, '^.*/', '')
+              AND m.lines_added BETWEEN big.lines_removed * 0.65 AND big.lines_removed * 1.5
+              AND (l.path !~* '(^|/)(mod|lib|main|index|state|types?|utils?|helpers?|config|constants?|errors?|common|__init__|readme|package|build|makefile|cmakelists)(\.[^/]*)?$'
+                   OR (substring(m.path from '([^/]+)/[^/]+$') = substring(l.path from '([^/]+)/[^/]+$')
+                       AND substring(l.path from '([^/]+)/[^/]+$') NOT IN ('src', 'lib', 'app', 'include')))`
+
 func (s *Store) Hotspots(ctx context.Context, project int64, f PeopleFilter, limit int) ([]Hotspot, error) {
 	rows, err := s.DB.Query(ctx, `WITH `+commitsCTE+partCTE(f)+`,
 files AS (
@@ -239,17 +248,20 @@ latest AS (  -- the last change on the main line by anyone, whatever the filter:
      WHERE so.project_id = $1 AND p.kind = 'commit' AND p.status = 'done'
        AND (so.series, cf.path) IN (SELECT series, path FROM files)
      ORDER BY so.series, cf.path, p.committed_at DESC, p.id),
-moved AS (  -- deleted while exactly one file of the same name and similar size appeared elsewhere
-    SELECT l.series, l.path, mv.path to_path,
+moved AS (  -- where the content of a deleted file went: see movedRule
+    SELECT l.series, l.path, mv.path to_path, big.committed_at moved_at,
            (SELECT CASE WHEN cf.status = 'D' THEN p.base_sha ELSE p.new_sha END
               FROM churn_files cf JOIN churn_pairs p ON p.id = cf.pair_id
              WHERE cf.path = mv.path AND p.source_id = l.source_id AND p.kind = 'commit' AND p.status = 'done'
              ORDER BY p.committed_at DESC, p.id LIMIT 1) to_sha
-      FROM latest l CROSS JOIN LATERAL (
-           SELECT min(m.path) path FROM churn_files d JOIN churn_files m ON m.pair_id = d.pair_id
-            WHERE d.pair_id = l.pair_id AND d.path = l.path AND m.status = 'A'
-              AND regexp_replace(m.path, '^.*/', '') = regexp_replace(d.path, '^.*/', '')
-              AND m.lines_added BETWEEN d.lines_removed / 2 AND d.lines_removed * 2
+      FROM latest l
+     CROSS JOIN LATERAL (
+           SELECT d.pair_id, d.lines_removed, p.committed_at FROM churn_files d JOIN churn_pairs p ON p.id = d.pair_id
+            WHERE d.path = l.path AND p.source_id = l.source_id AND p.kind = 'commit' AND p.status = 'done'
+            ORDER BY d.lines_removed DESC, p.committed_at DESC LIMIT 1) big
+     CROSS JOIN LATERAL (
+           SELECT min(m.path) path FROM churn_files m
+            WHERE m.pair_id = big.pair_id AND m.status = 'A' AND `+movedRule+`
            HAVING count(*) = 1) mv
      WHERE l.status = 'D')
 SELECT f.series, f.path, f.component, f.commits, COALESCE(pe.n, 0), f.added, f.removed, f.last,
@@ -261,7 +273,7 @@ SELECT f.series, f.path, f.component, f.commits, COALESCE(pe.n, 0), f.added, f.r
                AND sn.committed_at >= l.committed_at ORDER BY sn.committed_at LIMIT 1),
            (SELECT sn.metrics->>'prefix' FROM snapshots sn WHERE sn.source_id = l.source_id AND sn.metrics->>'prefix' IS NOT NULL
                AND sn.committed_at < l.committed_at ORDER BY sn.committed_at DESC LIMIT 1)) END, ''),
-       CASE WHEN l.status = 'D' THEN l.committed_at END, COALESCE(m.to_path, ''), m.to_sha
+       CASE WHEN l.status = 'D' THEN COALESCE(m.moved_at, l.committed_at) END, COALESCE(m.to_path, ''), m.to_sha
   FROM files f LEFT JOIN people pe USING (series, path) LEFT JOIN latest l USING (series, path) LEFT JOIN moved m USING (series, path)
  ORDER BY f.commits DESC, f.added + f.removed DESC`,
 		project, f.Since, f.Series, f.Bots, f.Kinds, limit)
