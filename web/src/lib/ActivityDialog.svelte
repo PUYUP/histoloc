@@ -68,7 +68,7 @@
           {#each rows as p}
             <li>
               <svelte:element this={p.login ? 'a' : 'div'} class="row person" href={p.login ? `https://github.com/${p.login}` : undefined} target={p.login ? '_blank' : undefined} rel={p.login ? 'noopener noreferrer' : undefined}>
-                <span><span class="title">{p.name}</span>{#if p.login} <span class="muted small">@{p.login}</span>{/if}{#if p.ai} <span class="tag" title="AI coding agent">AI</span>{/if}{#if p.bot} <span class="tag">bot</span>{/if}</span>
+                <span class="who"><span class="title">{p.name}</span>{#if p.login}<span class="muted small">@{p.login}</span>{/if}{#if p.ai}<span class="tag" title="AI coding agent">AI</span>{/if}{#if p.bot}<span class="tag">bot</span>{/if}</span>
                 <span class="muted small num">{num(p.commits)} {p.commits === 1 ? 'commit' : 'commits'}</span>
               </svelte:element>
             </li>
@@ -102,6 +102,7 @@
   li { border-bottom: 1px solid var(--border); }
   .row { display: flex; flex-direction: column; gap: 2px; padding: 9px 20px; font-size: 14px; color: inherit; }
   .person { flex-direction: row; justify-content: space-between; align-items: baseline; gap: 12px; }
+  .who { display: inline-flex; flex-wrap: wrap; align-items: baseline; column-gap: 6px; }
   .title { overflow-wrap: anywhere; }
   a.row .title { color: var(--accent); }
   a.row:hover { background: var(--surface-0); text-decoration: none; }
