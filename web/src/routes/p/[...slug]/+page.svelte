@@ -178,6 +178,8 @@
     visible = s;
   }
 
+  let allKinds = $derived(KINDS.every((k) => visible.has(k)));
+
   let releases = $derived(
     points.filter((p) => p.kind !== 'daily').slice().reverse()
   );
@@ -185,6 +187,16 @@
     points.filter((p) => p.kind === 'head').at(-1) ?? points.at(-1)
   );
 </script>
+
+<!-- one choice for the whole page, offered at both charts -->
+{#snippet kindButtons()}
+  <div class="seg" role="group" aria-label="kinds">
+    <button class:on={allKinds} onclick={() => (visible = new Set(allKinds ? ['src', 'tests'] : KINDS))}>All</button>
+    {#each KINDS as k}
+      <button class:on={visible.has(k)} onclick={() => toggle(k)}>{k}</button>
+    {/each}
+  </div>
+{/snippet}
 
 <svelte:head><title>{project?.name ?? 'Project'} · histoloc</title></svelte:head>
 
@@ -226,11 +238,7 @@
           <button class:on={metric === m} onclick={() => (metric = m)}>{l}</button>
         {/each}
       </div>
-      <div class="seg" role="group" aria-label="kinds">
-        {#each KINDS as k}
-          <button class:on={visible.has(k)} onclick={() => toggle(k)}>{k}</button>
-        {/each}
-      </div>
+      {@render kindButtons()}
       <div class="seg" role="group" aria-label="view">
         <button class:on={view === 'chart'} onclick={() => (view = 'chart')}>Chart</button>
         <button class:on={view === 'table'} onclick={() => (view = 'table')}>Table</button>
@@ -271,6 +279,7 @@
         <button class:on={churnCount === 'pr'} onclick={() => (churnCount = 'pr')}>Per PR</button>
         <button class:on={churnCount === 'commit'} onclick={() => (churnCount = 'commit')}>Per commit</button>
       </div>
+      {@render kindButtons()}
       {#if churnSeriesNames.length > 1}
         <div class="seg" role="group" aria-label="series">
           {#each ['all', ...churnSeriesNames] as sname}
@@ -313,8 +322,8 @@
     {:else}
       Every commit counts, including those inside merged pull requests, as in GitHub's code frequency.
     {/if}
-    Only the kinds selected above are included ({[...visible].join(', ')}).
-    Weeks start on Sunday, in UTC. To compare with GitHub, choose Per commit and all kinds: small differences remain, because GitHub
+    {#if !allKinds}<b>Only {[...visible].join(', ') || 'nothing'} is included; GitHub counts all files.</b>{/if}
+    Weeks start on Sunday, in UTC. To compare with GitHub, choose Per commit and All: small differences remain, because GitHub
     also counts files without a known language and compares versions with another diff algorithm.
   </p>
 
