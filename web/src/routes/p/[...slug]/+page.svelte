@@ -334,7 +334,7 @@
         Moving a file without changing it counts as 0 lines, files without a known language are left out, and days are in UTC.
         {#if !project.myers}Myers is offered for whole repositories with fewer than 10,000 commits, as on GitHub.{/if}
       {/if}
-      Applies to code churn, contributors, activity and hotspots.{#if churnSince} They cover commits since {churnSince}, not the whole history.{/if}
+      Applies to code churn, contributors, activity and hotspots.{#if churnSince}{' '}They cover commits since {churnSince}, not the whole history.{/if}
     </p>
   </div>
 
@@ -360,7 +360,7 @@
     <div class:stale={churnLoading} aria-busy={churnLoading}>
     <p class="muted small churn-sum">
       {num(churnTotals.commits)} commits · <Delta v={churnTotals.added} kind="add" /> / <Delta v={churnTotals.removed} kind="del" /> lines
-      ({kindsText}){#if churn?.pending} · analysing: {num(churn.done)} of {num(churn.done + churn.pending)} commits done{/if}{#if churnLoading} · <b>updating…</b>{/if}
+      ({kindsText}){#if churn?.pending}{' '}· analysing: {num(churn.done)} of {num(churn.done + churn.pending)} commits done{/if}{#if churnLoading}{' '}· <b>updating…</b>{/if}
     </p>
     {#if churnView === 'chart'}
       <ChurnChart buckets={churnBuckets} bucket={bucket ?? autoBucket()} {netLabel} />
