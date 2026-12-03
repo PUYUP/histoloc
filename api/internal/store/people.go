@@ -338,14 +338,21 @@ type UnknownAccount struct {
 	Commits [][]byte // up to three of their commits: newest, middle, oldest
 }
 
+type ProjectStamp struct {
+	ID    int64
+	Stamp string // changes whenever a churn job of the project has ended, see ChurnStamp
+}
+
 // GitHubProjects lists projects with at least one repository on github.com.
-func (s *Store) GitHubProjects(ctx context.Context) ([]int64, error) {
+func (s *Store) GitHubProjects(ctx context.Context) ([]ProjectStamp, error) {
 	rows, err := s.DB.Query(ctx, `
-SELECT DISTINCT so.project_id FROM sources so JOIN repos r ON r.id = so.repo_id WHERE r.host = 'github.com' ORDER BY 1`)
+SELECT so.project_id, COALESCE(max(j.finished_at)::text, '')
+  FROM sources so JOIN repos r ON r.id = so.repo_id LEFT JOIN jobs j ON j.dedup_key = 'churn:' || so.id
+ GROUP BY 1 HAVING bool_or(r.host = 'github.com') ORDER BY 1`)
 	if err != nil {
 		return nil, err
 	}
-	return pgx.CollectRows(rows, pgx.RowTo[int64])
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[ProjectStamp])
 }
 
 // UnknownAccounts returns people to look up, grouped by repository, most active first. Known

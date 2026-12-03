@@ -23,7 +23,8 @@ import (
 
 const (
 	batchPeople = 30 // x 3 commits per request
-	sweepEvery  = 10 * time.Minute
+	sweepEvery  = time.Minute // costs one small query while nothing has changed
+	retryAfter  = 10 * time.Minute
 	fullSweep   = 24 * time.Hour // also without new commits: accounts are checked again after a while
 )
 
@@ -54,6 +55,7 @@ func (r *Resolver) Run(ctx context.Context) {
 		wait := sweepEvery
 		if err := r.sweepAll(ctx); err != nil && ctx.Err() == nil {
 			log.Printf("accounts: %v", err)
+			wait = retryAfter // rate limit, GitHub or network trouble
 			var he *httpError
 			if errors.As(err, &he) && he.status == http.StatusUnauthorized {
 				wait = time.Hour // the token is wrong or expired
@@ -68,15 +70,12 @@ func (r *Resolver) Run(ctx context.Context) {
 }
 
 func (r *Resolver) sweepAll(ctx context.Context) error {
-	ids, err := r.St.GitHubProjects(ctx)
+	projects, err := r.St.GitHubProjects(ctx)
 	if err != nil {
 		return err
 	}
-	for _, id := range ids {
-		stamp, _, err := r.St.ChurnStamp(ctx, id)
-		if err != nil {
-			return err
-		}
+	for _, p := range projects {
+		id, stamp := p.ID, p.Stamp
 		if s, ok := r.swept[id]; ok && s.stamp == stamp && time.Since(s.at) < fullSweep {
 			continue
 		}
