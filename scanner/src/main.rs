@@ -4,6 +4,7 @@ mod db;
 mod git;
 mod identity;
 mod jobs;
+mod life;
 mod scan;
 
 use anyhow::Result;
@@ -104,6 +105,15 @@ enum Cmd {
         #[arg(long, default_value_t = 300)]
         limit: usize,
     },
+    /// Golden test for the life of lines: replay a local full clone and compare with `git blame`
+    VerifyLife {
+        #[arg(long)]
+        repo: PathBuf,
+        #[arg(long)]
+        branch: String,
+        #[arg(long, default_value_t = 150)]
+        files: usize,
+    },
     /// PoC: list remote refs and count tags matching a pattern (no download)
     Refs {
         #[arg(long)]
@@ -191,6 +201,28 @@ fn main() -> Result<()> {
             verify(&common, &database_url, source_id, limit, batch)
         }
         Cmd::VerifyDiff { common, url, branch, limit } => verify_diff(&common, &url, &branch, limit),
+        Cmd::VerifyLife { repo, branch, files } => {
+            let t = std::time::Instant::now();
+            let repo = git::Scratch::open(&repo);
+            let commits = repo.all_commits(&branch)?;
+            let mut e: HashMap<(git::Oid, i16), Vec<life::FileEdit>> = HashMap::new();
+            let todo: Vec<usize> = (0..commits.len()).collect();
+            life::compute_edits(&repo, &commits, &todo, false, 5 << 20, &mut |_| Ok(()), &mut |v| {
+                e.extend(v.into_iter().map(|(s, k, f)| ((s, k), f)));
+                Ok(())
+            })?;
+            let t_edits = t.elapsed().as_secs_f32();
+            let bytes: usize = e.values().map(|f| serde_json::to_string(f).map(|s| s.len()).unwrap_or(0)).sum();
+            let t = std::time::Instant::now();
+            let l = life::replay(&commits, &|i, k| Ok(std::borrow::Cow::Borrowed(&e[&(commits[i].sha, k as i16)][..])), &life::is_code)?;
+            println!(
+                "{} commits, edits {t_edits:.1}s ({} MB as JSON), replay {:.1}s, {} lines born, {} died",
+                commits.len(), bytes >> 20, t.elapsed().as_secs_f32(), l.births.values().sum::<i64>(), l.deaths.values().sum::<i64>()
+            );
+            let (same, total) = life::verify(&repo, &branch, &commits, &l, files)?;
+            println!("{same} of {total} lines as git blame = {:.2}%", 100.0 * same as f64 / total.max(1) as f64);
+            Ok(())
+        }
         Cmd::Refs { url, patterns, show } => {
             let t = std::time::Instant::now();
             let refs = git::ls_remote(&url)?;

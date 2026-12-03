@@ -19,6 +19,7 @@ export const api = {
   snapshot: (id) => req(`/api/snapshots/${id}`),
   contributors: (id, q) => req(`/api/projects/${id}/contributors?${new URLSearchParams(q)}`),
   activity: (id, q) => req(`/api/projects/${id}/activity?${new URLSearchParams(q)}`),
+  life: (id) => req(`/api/projects/${id}/life`),
   risk: (id) => req(`/api/projects/${id}/risk`),
   ai: (id, q) => req(`/api/projects/${id}/ai?${new URLSearchParams(q)}`),
   hotspots: (id, q) => req(`/api/projects/${id}/hotspots?${new URLSearchParams(q)}`),

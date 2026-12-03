@@ -3,6 +3,7 @@
 use crate::churn;
 use crate::db::{self, Job, PgMemo};
 use crate::git::{self, Oid, Scratch};
+use crate::life;
 use crate::scan::{self, ScanOpts};
 use anyhow::{anyhow, bail, Result};
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
@@ -329,7 +330,119 @@ impl Worker {
             done += pairs.len() as i64;
             self.progress(job.id, &format!("churn: {}/{} pairs", done.min(total), total));
         }
-        self.myers_source(job, sid, &mirror, &branch, &opts, since.max(churn_since), until)
+        self.myers_source(job, sid, &mirror, &branch, &opts, since.max(churn_since), until)?;
+        if opts.path_prefixes.iter().all(|p| p.is_empty()) && churn_since.is_none() {
+            self.life_source(job, sid, &mirror, &branch)?;
+        }
+        Ok(())
+    }
+
+    /// Fill line_births and line_deaths (db/migrations/014_code_life.sql). Only commits not seen
+    /// before are downloaded; the replay itself takes seconds and always covers everything.
+    fn life_source(&mut self, job: &Job, sid: i64, mirror: &Scratch, branch: &str) -> Result<()> {
+        const MAX_COMMITS: u64 = 100_000;
+        if mirror.commit_count(branch)? > MAX_COMMITS {
+            return Ok(());
+        }
+        let commits = mirror.all_commits(branch)?;
+        let Some(head) = commits.last() else { return Ok(()) };
+        let r = self.main.query_one("SELECT life_head, life_ver FROM sources WHERE id = $1", &[&sid])?;
+        let (done_head, ver): (Option<Vec<u8>>, i32) = (r.get(0), r.get(1));
+        if ver != life::VER {
+            self.main.execute("DELETE FROM commit_edits WHERE source_id = $1", &[&sid])?;
+        } else if done_head.as_deref() == Some(head.sha.as_slice()) {
+            return Ok(());
+        }
+        // set at once, so that an interrupted first run keeps what it has
+        self.main.execute("UPDATE sources SET life_ver = $2 WHERE id = $1 AND life_ver <> $2", &[&sid, &life::VER])?;
+
+        // a commit is complete when its last parent is there; all its rows are written together
+        let known: std::collections::HashSet<Vec<u8>> =
+            self.main.query("SELECT DISTINCT sha FROM commit_edits WHERE source_id = $1", &[&sid])?.iter().map(|r| r.get(0)).collect();
+        let todo: Vec<usize> = (0..commits.len()).filter(|&i| !known.contains(commits[i].sha.as_slice())).collect();
+        let (total, mut count) = (todo.len(), 0);
+        let max_blob = self.opts.max_blob_bytes;
+        let min_free = self.min_free_bytes;
+        let dir = self.data_dir.clone();
+        let (main, side) = (&mut self.main, &mut self.side);
+        life::compute_edits(
+            mirror,
+            &commits,
+            &todo,
+            true,
+            max_blob,
+            &mut |n| {
+                let free = git::free_bytes(&dir)?;
+                if free < min_free {
+                    bail!("only {} MB disk space left, need {} MB (MIN_FREE_GB)", free >> 20, min_free >> 20);
+                }
+                count += n;
+                let _ = db::progress(side, job.id, &format!("life of lines: {count}/{total} commits"));
+                Ok(())
+            },
+            &mut |rows| {
+                let mut tx = main.transaction()?;
+                for part in rows.chunks(1000) {
+                    let edits = part.iter().map(|r| serde_json::to_string(&r.2).map(|s| s.replace("\\u0000", ""))).collect::<Result<Vec<_>, _>>()?;
+                    tx.execute(
+                        "INSERT INTO commit_edits (source_id, sha, parent, edits)
+                         SELECT $1, s, p, e FROM unnest($2::bytea[], $3::int2[], $4::text[]) AS t(s, p, e) ON CONFLICT DO NOTHING",
+                        &[&sid, &part.iter().map(|r| r.0.as_slice()).collect::<Vec<_>>(), &part.iter().map(|r| r.1).collect::<Vec<_>>(), &edits],
+                    )?;
+                }
+                tx.commit()?;
+                Ok(())
+            },
+        )?;
+
+        self.progress(job.id, "life of lines: replaying");
+        let mut edits: std::collections::HashMap<(Oid, i16), String> = Default::default();
+        let mut rows = self.main.query_raw("SELECT sha, parent, edits FROM commit_edits WHERE source_id = $1", &[&sid])?;
+        while let Some(r) = rows.next()? {
+            let sha: Vec<u8> = r.get(0);
+            edits.insert((sha.as_slice().try_into()?, r.get(1)), r.get(2));
+        }
+        drop(rows);
+        let life = life::replay(
+            &commits,
+            &|i, k| {
+                let e = edits.get(&(commits[i].sha, k as i16)).ok_or_else(|| anyhow!("edits of {} missing", git::hex(&commits[i].sha)))?;
+                Ok(std::borrow::Cow::Owned(serde_json::from_str(e)?))
+            },
+            &life::is_code,
+        )?;
+        drop(edits);
+
+        let day = |t: i64| DateTime::from_timestamp(t, 0).map(|d| d.date_naive()).ok_or_else(|| anyhow!("commit date out of range"));
+        let births: Vec<(u32, i64)> = life.births.iter().map(|(c, n)| (*c, *n)).collect();
+        let deaths: Vec<(u32, i32, i64)> = life.deaths.iter().map(|((c, a), n)| (*c, *a, *n)).collect();
+        let mut tx = self.main.transaction()?;
+        tx.execute("DELETE FROM line_births WHERE source_id = $1", &[&sid])?; // and the deaths with them
+        for part in births.chunks(20_000) {
+            tx.execute(
+                "INSERT INTO line_births (source_id, sha, day, lines) SELECT $1, s, d, n FROM unnest($2::bytea[], $3::date[], $4::int8[]) AS t(s, d, n)",
+                &[
+                    &sid,
+                    &part.iter().map(|b| commits[b.0 as usize].sha.as_slice()).collect::<Vec<_>>(),
+                    &part.iter().map(|b| day(commits[b.0 as usize].time)).collect::<Result<Vec<_>>>()?,
+                    &part.iter().map(|b| b.1).collect::<Vec<_>>(),
+                ],
+            )?;
+        }
+        for part in deaths.chunks(20_000) {
+            tx.execute(
+                "INSERT INTO line_deaths (source_id, sha, age, lines) SELECT $1, s, a, n FROM unnest($2::bytea[], $3::int4[], $4::int8[]) AS t(s, a, n)",
+                &[
+                    &sid,
+                    &part.iter().map(|d| commits[d.0 as usize].sha.as_slice()).collect::<Vec<_>>(),
+                    &part.iter().map(|d| d.1).collect::<Vec<_>>(),
+                    &part.iter().map(|d| d.2).collect::<Vec<_>>(),
+                ],
+            )?;
+        }
+        tx.execute("UPDATE sources SET life_head = $2, life_day = $3 WHERE id = $1", &[&sid, &head.sha.as_slice(), &day(head.time)?])?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Fill commit_lines and commit_files (see db/migrations/009 and 010). GitHub offers these numbers for

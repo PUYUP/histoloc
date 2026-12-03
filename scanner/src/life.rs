@@ -1,0 +1,481 @@
+//! Life of every line on the main branch: which commit wrote it, and when it disappeared.
+//!
+//! All commits are replayed from the first to the last. For every file the state holds, line by
+//! line, the commit that wrote it (what `git blame` answers), kept for each branch of history that
+//! is still needed. Comparing the main line before and after each of its commits gives births and
+//! deaths. Renames, also with changes, keep the origin of their lines; lines moved between files
+//! do not, so a move is a death and a birth.
+//!
+//! 1. `compute_edits`: per commit the changed line ranges, from blobs fetched for the purpose
+//! 2. `replay`: pure computation on those, no content needed
+
+use crate::churn;
+use crate::git::{self, CatFile, Oid, Scratch};
+use anyhow::{anyhow, bail, Result};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+/// Bump when edits or the rules for what counts change.
+pub const VER: i32 = 1;
+
+/// (first line replaced, 0-based; lines removed; lines inserted)
+pub type Hunk = (u32, u32, u32);
+
+/// One changed file. hunks None = not text (any more), it has no lines from here on.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct FileEdit {
+    #[serde(rename = "o", skip_serializing_if = "Option::is_none", default)]
+    pub old: Option<String>,
+    #[serde(rename = "n", skip_serializing_if = "Option::is_none", default)]
+    pub new: Option<String>,
+    #[serde(rename = "h", skip_serializing_if = "Option::is_none", default)]
+    pub hunks: Option<Vec<Hunk>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Commit {
+    pub sha: Oid,
+    pub time: i64,
+    /// positions in the list of commits, which is in topological order, oldest first
+    pub parents: Vec<usize>,
+}
+
+/// Is this a line people write as code? Data and documentation are not.
+pub fn is_code(path: &str) -> bool {
+    let (_, kind, lang) = churn::bucket_of(path, &[], true);
+    matches!(kind.as_str(), "src" | "tests")
+        && !matches!(
+            lang.as_str(),
+            crate::classify::UNKNOWN_LANG | "JSON" | "YAML" | "TOML" | "XML" | "SVG" | "Plain Text" | "Text" | "Markdown" | "MDX" | "INI"
+        )
+}
+
+// ---------------------------------------------------------------- edits
+
+struct Raw {
+    old: Option<(String, Oid)>,
+    new: Option<(String, Oid)>,
+}
+
+const ZERO: Oid = [0; 20];
+
+/// `diff-tree --stdin -z --raw`, with or without renames; regular files only.
+fn parse_raw(out: &[u8]) -> Result<HashMap<Oid, Vec<Raw>>> {
+    let mut map: HashMap<Oid, Vec<Raw>> = HashMap::new();
+    let mut cur: Option<Oid> = None;
+    let mut it = out.split(|&b| b == 0);
+    while let Some(tok) = it.next() {
+        let tok = tok.strip_prefix(b"\n").unwrap_or(tok);
+        if tok.is_empty() {
+            continue;
+        }
+        if tok[0] != b':' {
+            cur = Some(git::oid_from_hex(std::str::from_utf8(tok)?)?);
+            continue;
+        }
+        let meta: Vec<&[u8]> = tok[1..].split(|&b| b == b' ').collect();
+        let mut path = || -> Result<String> {
+            Ok(String::from_utf8_lossy(it.next().ok_or_else(|| anyhow!("raw entry without path"))?).into_owned())
+        };
+        let first = path()?;
+        let second = if matches!(meta.get(4).and_then(|s| s.first()), Some(b'R' | b'C')) { path()? } else { first.clone() };
+        let (Some(c), true) = (cur, meta.len() >= 5) else { bail!("unexpected raw entry") };
+        let side = |mode: &[u8], sha: &[u8], path: String| -> Result<Option<(String, Oid)>> {
+            let oid = git::oid_from_hex(std::str::from_utf8(sha)?)?;
+            Ok((churn::is_regular(mode) && oid != ZERO).then_some((path, oid)))
+        };
+        let r = Raw { old: side(meta[0], meta[2], first)?, new: side(meta[1], meta[3], second)? };
+        if r.old.is_some() || r.new.is_some() {
+            map.entry(c).or_default().push(r);
+        }
+    }
+    Ok(map)
+}
+
+/// git's own rule: a NUL byte near the start means binary.
+fn is_text(d: &[u8], max: usize) -> bool {
+    d.len() <= max && !d[..d.len().min(8000)].contains(&0)
+}
+
+pub fn hunks(old: &[u8], new: &[u8]) -> Vec<Hunk> {
+    use imara_diff::{sources::byte_lines, Algorithm, Diff, InternedInput};
+    let input = InternedInput::new(byte_lines(old), byte_lines(new));
+    let mut diff = Diff::compute(Algorithm::Histogram, &input);
+    // where a changed block can slide up or down, choose its place as git does
+    diff.postprocess_lines(&input);
+    diff.hunks()
+        .map(|h| (h.before.start, h.before.end - h.before.start, h.after.end - h.after.start))
+        .collect()
+}
+
+/// Edits of `todo` (all parents), for whoever stores them: (commit, parent number, edits).
+/// Blobs are fetched per round and dropped again unless the repository has them anyway.
+pub fn compute_edits(
+    repo: &Scratch,
+    commits: &[Commit],
+    todo: &[usize],
+    fetch: bool,
+    max_blob: usize,
+    before_round: &mut dyn FnMut(usize) -> Result<()>,
+    done: &mut dyn FnMut(Vec<(Oid, i16, Vec<FileEdit>)>) -> Result<()>,
+) -> Result<()> {
+    const ROUND_BLOBS: usize = 5000;
+    for group in todo.chunks(300) {
+        // what changed, without content; k = parent number
+        let mut plain: Vec<HashMap<Oid, Vec<Raw>>> = Vec::new();
+        for k in 0.. {
+            let pairs: Vec<(Oid, Option<Oid>)> = group
+                .iter()
+                .filter(|&&i| k == 0 || commits[i].parents.len() > k)
+                .map(|&i| (commits[i].sha, commits[i].parents.get(k).map(|&p| commits[p].sha)))
+                .collect();
+            if pairs.is_empty() {
+                break;
+            }
+            plain.push(parse_raw(&repo.diff_tree(&pairs)?)?);
+        }
+        let touched = |i: usize| -> HashSet<&str> {
+            plain[0].get(&commits[i].sha).into_iter().flatten().filter_map(|r| r.new.as_ref().map(|n| n.0.as_str())).collect()
+        };
+        let blobs_of = |i: usize| -> Vec<Oid> {
+            let sha = &commits[i].sha;
+            let mut v: Vec<Oid> =
+                plain[0].get(sha).into_iter().flatten().flat_map(|r| r.old.iter().chain(&r.new).map(|x| x.1)).collect();
+            let t = touched(i);
+            for p in plain.iter().skip(1) {
+                let rs = p.get(sha).into_iter().flatten().filter(|r| r.new.as_ref().is_some_and(|n| t.contains(n.0.as_str())));
+                v.extend(rs.flat_map(|r| r.old.iter().chain(&r.new).map(|x| x.1)));
+            }
+            v
+        };
+        let mut rest = group;
+        while !rest.is_empty() {
+            // as many commits as fit in one round, at least one
+            let (mut need, mut n) = (HashSet::new(), 0);
+            while n < rest.len() {
+                let b = blobs_of(rest[n]);
+                if n > 0 && need.len() + b.len() > ROUND_BLOBS {
+                    break;
+                }
+                need.extend(b);
+                n += 1;
+            }
+            let round = &rest[..n];
+            before_round(n)?;
+            let _temp = if fetch { Some(repo.temp_packs()?) } else { None };
+            if fetch {
+                let need: Vec<Oid> = need.into_iter().collect();
+                for part in need.chunks(ROUND_BLOBS) {
+                    repo.fetch_blobs(part)?;
+                }
+            }
+            let mut cat = repo.cat_file()?; // dropped before _temp
+            let pairs: Vec<(Oid, Option<Oid>)> =
+                round.iter().map(|&i| (commits[i].sha, commits[i].parents.first().map(|&p| commits[p].sha))).collect();
+            let mut renamed = parse_raw(&repo.diff_tree_renames(&pairs)?)?;
+            let mut out = Vec::new();
+            for &i in round {
+                let c = &commits[i];
+                let first = renamed.remove(&c.sha).unwrap_or_default();
+                let t = touched(i);
+                out.push((c.sha, 0, edits_of(&mut cat, first, max_blob)?));
+                for (k, p) in plain.iter().enumerate().skip(1).take(c.parents.len().saturating_sub(1)) {
+                    let rs = p.get(&c.sha).into_iter().flatten().filter(|r| r.new.as_ref().is_some_and(|n| t.contains(n.0.as_str())));
+                    let rs = rs.map(|r| Raw { old: r.old.clone(), new: r.new.clone() }).collect();
+                    out.push((c.sha, k as i16, edits_of(&mut cat, rs, max_blob)?));
+                }
+            }
+            drop(cat);
+            done(out)?;
+            rest = &rest[n..];
+        }
+    }
+    Ok(())
+}
+
+fn edits_of(cat: &mut CatFile, raws: Vec<Raw>, max_blob: usize) -> Result<Vec<FileEdit>> {
+    let mut out = Vec::with_capacity(raws.len());
+    for part in raws.chunks(500) {
+        let mut data = Vec::with_capacity(part.len());
+        for r in part {
+            let same = matches!((&r.old, &r.new), (Some(o), Some(n)) if o.1 == n.1);
+            let mut get = |x: &Option<(String, Oid)>| -> Result<Vec<u8>> {
+                match x {
+                    Some((_, oid)) if !same => Ok(cat.must(oid)?.data),
+                    _ => Ok(Vec::new()),
+                }
+            };
+            // a deleted file needs no content
+            data.push(if r.new.is_none() { (Vec::new(), Vec::new()) } else { (get(&r.old)?, get(&r.new)?) });
+        }
+        out.par_extend(part.par_iter().zip(data).map(|(r, (o, n))| {
+            // from binary to text: the old state has no lines either
+            let text = is_text(&n, max_blob);
+            let old: &[u8] = if is_text(&o, max_blob) { &o } else { &[] };
+            FileEdit {
+                old: r.old.as_ref().map(|x| x.0.clone()),
+                new: r.new.as_ref().map(|x| x.0.clone()),
+                hunks: (r.new.is_some() && text).then(|| hunks(old, &n)),
+            }
+        }));
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------- replay
+
+type Lines = Arc<Vec<u32>>;
+type State = HashMap<String, Lines>;
+
+#[derive(Default)]
+pub struct Life {
+    /// commit -> lines it brought to the main line
+    pub births: HashMap<u32, i64>,
+    /// (commit, age in days) -> lines of it that disappeared then
+    pub deaths: HashMap<(u32, i32), i64>,
+    pub head: State,
+}
+
+/// A line of a merge whose origin is still open.
+const OPEN: u32 = u32::MAX;
+
+fn apply(old: &[u32], hunks: &[Hunk], origin: u32) -> Result<Vec<u32>> {
+    let mut v = Vec::with_capacity(old.len());
+    let mut pos = 0usize;
+    for &(start, removed, added) in hunks {
+        let (s, e) = (start as usize, start as usize + removed as usize);
+        if s < pos || e > old.len() {
+            bail!("edit does not fit its file");
+        }
+        v.extend_from_slice(&old[pos..s]);
+        v.resize(v.len() + added as usize, origin);
+        pos = e;
+    }
+    v.extend_from_slice(&old[pos..]);
+    Ok(v)
+}
+
+pub fn replay<'a>(
+    commits: &[Commit],
+    edits: &dyn Fn(usize, usize) -> Result<std::borrow::Cow<'a, [FileEdit]>>,
+    counts: &dyn Fn(&str) -> bool,
+) -> Result<Life> {
+    let mut life = Life::default();
+    if commits.is_empty() {
+        return Ok(life);
+    }
+    let mut on_main = vec![false; commits.len()];
+    let mut i = commits.len() - 1;
+    loop {
+        on_main[i] = true;
+        match commits[i].parents.first() {
+            Some(&p) => i = p,
+            None => break,
+        }
+    }
+    let mut needed = vec![0u32; commits.len()];
+    for p in commits.iter().flat_map(|c| &c.parents) {
+        needed[*p] += 1;
+    }
+    let mut counted: HashMap<String, bool> = HashMap::new();
+    let mut is_counted = |p: &str| *counted.entry(p.to_string()).or_insert_with(|| counts(p));
+    let empty: Lines = Arc::new(Vec::new());
+    let mut states: HashMap<usize, State> = HashMap::new();
+
+    for (i, c) in commits.iter().enumerate() {
+        let me = i as u32;
+        let merge = c.parents.len() > 1;
+        let files = edits(i, 0)?;
+        // the parent's state is taken over when nobody else needs it
+        let mut st = match c.parents.first() {
+            None => State::new(),
+            Some(p) if needed[*p] == 1 => states.remove(p).ok_or_else(|| anyhow!("state of a parent is missing"))?,
+            Some(p) => states.get(p).ok_or_else(|| anyhow!("state of a parent is missing"))?.clone(),
+        };
+        // read everything before writing: a file may move to a path another one leaves
+        let mut changed: Vec<(Lines, Option<(&str, Vec<u32>)>, bool)> = Vec::with_capacity(files.len());
+        for f in files.iter() {
+            let old = f.old.as_ref().and_then(|p| st.get(p)).unwrap_or(&empty).clone();
+            let new = match (&f.new, &f.hunks) {
+                (Some(n), Some(h)) => Some((n.as_str(), apply(&old, h, if merge { OPEN } else { me })?)),
+                (Some(n), None) => Some((n.as_str(), Vec::new())),
+                _ => None,
+            };
+            let old_counts = f.old.as_deref().is_some_and(&mut is_counted);
+            changed.push((old, new, old_counts));
+        }
+        if merge {
+            // lines new to the first parent come from another one, or were written in the merge
+            for k in 1..c.parents.len() {
+                let other = states.get(&c.parents[k]).ok_or_else(|| anyhow!("state of a parent is missing"))?;
+                let differs = edits(i, k)?;
+                let by_path: HashMap<&str, &FileEdit> = differs.iter().filter_map(|f| f.new.as_deref().map(|n| (n, f))).collect();
+                for (path, lines) in changed.iter_mut().filter_map(|x| x.1.as_mut()) {
+                    if !lines.contains(&OPEN) {
+                        continue;
+                    }
+                    let theirs = other.get(*path).unwrap_or(&empty);
+                    let alt = match by_path.get(*path) {
+                        None => theirs.to_vec(),
+                        Some(FileEdit { old: Some(_), hunks: Some(h), .. }) => apply(theirs, h, OPEN)?,
+                        Some(_) => continue,
+                    };
+                    if alt.len() == lines.len() {
+                        lines.iter_mut().zip(alt).filter(|(x, _)| **x == OPEN).for_each(|(x, a)| *x = a);
+                    }
+                }
+            }
+            for x in changed.iter_mut().filter_map(|x| x.1.as_mut()).flat_map(|x| x.1.iter_mut()).filter(|x| **x == OPEN) {
+                *x = me;
+            }
+        }
+        if on_main[i] {
+            let mut delta: HashMap<u32, i64> = HashMap::new();
+            for (old, new, old_counts) in &changed {
+                if *old_counts {
+                    old.iter().for_each(|o| *delta.entry(*o).or_default() -= 1);
+                }
+                if let Some((path, lines)) = new {
+                    if is_counted(path) {
+                        lines.iter().for_each(|o| *delta.entry(*o).or_default() += 1);
+                    }
+                }
+            }
+            let day = c.time.div_euclid(86400);
+            for (o, n) in delta {
+                if n > 0 {
+                    *life.births.entry(o).or_default() += n;
+                } else if n < 0 {
+                    let age = (day - commits[o as usize].time.div_euclid(86400)).max(0) as i32;
+                    *life.deaths.entry((o, age)).or_default() -= n;
+                }
+            }
+        }
+        for f in files.iter() {
+            if let Some(o) = &f.old {
+                st.remove(o);
+            }
+        }
+        for (path, lines) in changed.into_iter().filter_map(|x| x.1) {
+            st.insert(path.to_string(), Arc::new(lines));
+        }
+        for p in &c.parents {
+            needed[*p] -= 1;
+            if needed[*p] == 0 {
+                states.remove(p);
+            }
+        }
+        states.insert(i, st);
+    }
+    life.head = states.remove(&(commits.len() - 1)).unwrap_or_default();
+    Ok(life)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use std::process::Command;
+
+    fn g(dir: &Path, args: &[&str], day: i64) -> String {
+        let date = format!("{} +0000", 1_700_000_000 + day * 86400);
+        let o = Command::new("git").arg("-C").arg(dir)
+            .args(["-c", "user.name=A", "-c", "user.email=a@example.com", "-c", "commit.gpgsign=false", "-c", "merge.conflictStyle=merge"])
+            .args(args).env("GIT_AUTHOR_DATE", &date).env("GIT_COMMITTER_DATE", &date).env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output().unwrap();
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    }
+
+    /// Everything that makes this hard, and `git blame` as the judge.
+    #[test]
+    fn origins_match_git_blame() {
+        let dir = std::env::temp_dir().join(format!("histoloc-life-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let put = |n: &str, s: &str| std::fs::write(dir.join(n), s).unwrap();
+        let body = |from: u32, to: u32| (from..=to).map(|i| format!("let v{i} = {i};\n")).collect::<String>();
+        let commit = |day: i64, msg: &str| { g(&dir, &["add", "-A"], day); g(&dir, &["commit", "-qm", msg], day); };
+        g(&dir, &["init", "-q", "-b", "main"], 0);
+        put("a.rs", &body(1, 30));
+        put("b.rs", &body(100, 110));
+        put("note.md", "text\n");
+        commit(0, "root");
+        g(&dir, &["checkout", "-qb", "topic"], 0);
+        put("a.rs", &body(1, 30).replace("let v5 = 5;", "let v5 = 50;\nlet extra = 1;"));
+        put("new.rs", &body(200, 205));
+        commit(1, "topic 1");
+        g(&dir, &["checkout", "-q", "main"], 0);
+        put("a.rs", &body(1, 30).replace("let v25 = 25;\n", ""));
+        commit(2, "main deletes a line");
+        g(&dir, &["merge", "-q", "--no-ff", "-m", "clean merge", "topic"], 3);
+        // two files swap content by rename, one of them also edited; a file turns binary and back
+        g(&dir, &["mv", "b.rs", "c.rs"], 4);
+        put("c.rs", &(body(100, 110) + "let last = 0;\n"));
+        put("bin.rs", "x\0y\n");
+        commit(4, "rename with edit");
+        put("bin.rs", "fn now_text() {}\n");
+        commit(5, "binary to text");
+        // conflicting change, resolved with a line of its own
+        g(&dir, &["checkout", "-qb", "other"], 5);
+        put("c.rs", &body(100, 110).replace("= 105;", "= 1;"));
+        commit(6, "other side");
+        g(&dir, &["checkout", "-q", "main"], 5);
+        put("c.rs", &(body(100, 110).replace("= 105;", "= 2;") + "let last = 0;\n"));
+        commit(7, "main side");
+        g(&dir, &["merge", "-q", "-m", "x", "other"], 8);
+        put("c.rs", &(body(100, 110).replace("= 105;", "= 3; // resolved") + "let last = 0;\n"));
+        commit(8, "merge with conflict");
+        std::fs::remove_file(dir.join("new.rs")).unwrap();
+        commit(20, "delete a file");
+
+        let repo = Scratch::open(&dir);
+        let commits = repo.all_commits("main").unwrap();
+        assert!(commits.iter().filter(|c| c.parents.len() == 2).count() == 2, "test setup: merges missing");
+        let mut e: HashMap<(Oid, usize), Vec<FileEdit>> = HashMap::new();
+        let todo: Vec<usize> = (0..commits.len()).collect();
+        compute_edits(&repo, &commits, &todo, false, 1 << 20, &mut |_| Ok(()), &mut |v| {
+            for (s, k, f) in v {
+                // what is stored must come back the same
+                let j = serde_json::to_string(&f)?;
+                assert_eq!(serde_json::from_str::<Vec<FileEdit>>(&j)?, f);
+                e.insert((s, k as usize), f);
+            }
+            Ok(())
+        }).unwrap();
+        let life = replay(&commits, &|i, k| Ok(std::borrow::Cow::Borrowed(&e[&(commits[i].sha, k)][..])), &is_code).unwrap();
+        let same = verify(&repo, "main", &commits, &life, 100).unwrap();
+        assert_eq!(same.0, same.1, "lines as git blame");
+        assert!(same.1 > 40);
+
+        let alive: i64 = life.head.iter().filter(|(p, _)| is_code(p)).map(|(_, l)| l.len() as i64).sum();
+        assert_eq!(life.births.values().sum::<i64>() - life.deaths.values().sum::<i64>(), alive);
+        let root = 0u32;
+        // of the root's 41 lines: v25 gone on day 2, v5 on day 3 (merged), v105 on day 7; note.md never counted
+        assert_eq!(life.births[&root], 41);
+        assert_eq!((life.deaths[&(root, 2)], life.deaths[&(root, 3)], life.deaths[&(root, 7)]), (1, 1, 1));
+        // the topic's new file lived from day 1 to day 20
+        let topic = commits.iter().position(|c| c.time == 1_700_000_000 + 86400).unwrap() as u32;
+        assert_eq!(life.deaths[&(topic, 19)], 6);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Compare with `git blame` at the head on up to `files` files: (lines that agree, lines compared).
+pub fn verify(repo: &Scratch, branch: &str, commits: &[Commit], life: &Life, files: usize) -> Result<(usize, usize)> {
+    let index: HashMap<Oid, u32> = commits.iter().enumerate().map(|(i, c)| (c.sha, i as u32)).collect();
+    let mut paths: Vec<&String> = life.head.iter().filter(|(_, l)| !l.is_empty()).map(|(p, _)| p).collect();
+    paths.sort();
+    let step = (paths.len() / files.max(1)).max(1);
+    let (mut same, mut total) = (0, 0);
+    for p in paths.into_iter().step_by(step).take(files) {
+        let blame = repo.blame(branch, p)?;
+        let ours = &life.head[p];
+        if blame.len() != ours.len() {
+            bail!("{p}: {} lines, git blame says {}", ours.len(), blame.len());
+        }
+        total += blame.len();
+        same += blame.iter().zip(ours.iter()).filter(|(b, o)| index.get(*b) == Some(*o)).count();
+    }
+    Ok((same, total))
+}

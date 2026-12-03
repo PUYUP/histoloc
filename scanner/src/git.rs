@@ -333,6 +333,51 @@ impl Scratch {
             .collect()
     }
 
+    /// Like `diff_tree`, with renames (also of changed files). Needs the blobs.
+    pub fn diff_tree_renames(&self, pairs: &[(Oid, Option<Oid>)]) -> Result<Vec<u8>> {
+        self.diff_tree_with(&["-z", "--raw", "--no-abbrev", "-M", "-l2000"], pairs)
+    }
+
+    /// Every commit of the branch, oldest first, parents before children.
+    pub fn all_commits(&self, branch: &str) -> Result<Vec<crate::life::Commit>> {
+        let mut c = self.cmd();
+        c.args(["log", "--reverse", "--topo-order", "--format=%H %ct %P"]).arg(format!("refs/heads/{branch}"));
+        let out = run(c)?;
+        let mut index: std::collections::HashMap<Oid, usize> = Default::default();
+        let mut v = Vec::new();
+        for line in out.lines() {
+            let mut f = line.split(' ').filter(|s| !s.is_empty());
+            let sha = oid_from_hex(f.next().ok_or_else(|| anyhow!("empty log line"))?)?;
+            let time = f.next().ok_or_else(|| anyhow!("log line without time"))?.parse()?;
+            let parents = f
+                .map(|p| index.get(&oid_from_hex(p)?).copied().ok_or_else(|| anyhow!("parent {p} comes after its child")))
+                .collect::<Result<_>>()?;
+            index.insert(sha, v.len());
+            v.push(crate::life::Commit { sha, time, parents });
+        }
+        Ok(v)
+    }
+
+    /// The commit that wrote each line of a file at the head of the branch, says git.
+    pub fn blame(&self, branch: &str, path: &str) -> Result<Vec<Oid>> {
+        let mut c = self.cmd();
+        c.args(["-c", "diff.algorithm=histogram", "blame", "--porcelain"]).arg(format!("refs/heads/{branch}")).arg("--").arg(path);
+        let out = run(c)?;
+        out.lines()
+            .filter(|l| {
+                let mut f = l.split(' ');
+                f.next().is_some_and(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                    && f.next().is_some_and(|n| n.parse::<u32>().is_ok())
+            })
+            .map(|l| oid_from_hex(&l[..40]))
+            .collect()
+    }
+
+    /// An existing repository, left alone afterwards.
+    pub fn open(dir: &Path) -> Self {
+        Scratch { dir: dir.to_path_buf(), keep: true }
+    }
+
     /// Number of commits reachable from the branch, merges included.
     pub fn commit_count(&self, branch: &str) -> Result<u64> {
         let mut c = self.cmd();

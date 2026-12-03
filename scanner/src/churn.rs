@@ -144,7 +144,7 @@ struct Change {
 
 const ZERO: Oid = [0; 20];
 
-fn is_regular(mode: &[u8]) -> bool {
+pub fn is_regular(mode: &[u8]) -> bool {
     matches!(mode, b"100644" | b"100755" | b"100664")
 }
 

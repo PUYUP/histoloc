@@ -9,6 +9,7 @@
   import Share from '$lib/Share.svelte';
   import AIShare from '$lib/AIShare.svelte';
   import TeamRisk from '$lib/TeamRisk.svelte';
+  import CodeLife from '$lib/CodeLife.svelte';
 
   let pid = $state(null);
   let project = $state(null);
@@ -88,6 +89,7 @@
   let hotspots = $state([]);
   let aiReport = $state(null);
   let riskReport = $state(null);
+  let lifeReport = $state(null);
 
   async function load() {
     try {
@@ -95,6 +97,7 @@
       project = p;
       points = s;
       api.risk(pid).then((r) => (riskReport = r)).catch(() => {});
+      api.life(pid).then((r) => (lifeReport = r)).catch(() => {});
     } catch (e) {
       error = e.message;
     }
@@ -483,6 +486,9 @@
       </tbody>
     </table>
   </div>
+
+  <h2 class="part">Life of code</h2>
+  <div class="card"><CodeLife report={lifeReport} multi={project.sources.length > 1} /></div>
 
   <h2 class="part">Team risk</h2>
   <div class="card"><TeamRisk report={riskReport} multi={project.sources.length > 1} /></div>
