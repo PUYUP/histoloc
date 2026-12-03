@@ -78,6 +78,10 @@ Verifikasi:
 - **Commits = author atau co-author** (`Co-authored-by`), dihitung sekali per commit, sama seperti halaman contributors GitHub. Kolom "As author" dan "Co-authored" memberi rinciannya. Baris kode dikreditkan ke author utama (Histogram), atau ke semua co-author juga seperti di GitHub (Myers). Cocok dengan GitHub: laravel/rust-framework Taylor Otwell 1.979 vs 1.978 dan Amp 1.726 vs 1.725 (selisih 1 commit karena waktu sinkronisasi).
 - **Hotspot:** file yang paling sering diubah (jumlah commit, jumlah orang, +/−), dari tabel `churn_files`.
 
+## Cache statistik
+
+Hasil kueri statistik yang butuh 1 detik atau lebih (kontributor, aktivitas, hotspot, churn, garis waktu di project besar) disimpan di memori API dan di tabel `cached_results`, jadi tetap ada setelah restart. Hasil lama langsung ditampilkan, lalu dihitung ulang di latar belakang dalam sekitar semenit kalau churn baru selesai atau programnya berganti versi. Tabelnya boleh dikosongkan kapan saja.
+
 ## Berbagi
 
 - **Badge README:** `/badge/<slug>.svg`, dengan `?metric=lines` (total baris) atau `?metric=growth` (30 hari). Markdown siap salin ada di bagian bawah halaman project.

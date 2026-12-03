@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"strings"
 	"time"
 
@@ -109,6 +110,26 @@ type Contributors struct {
 	People  []Contributor `json:"people"`
 	Total   int64         `json:"total"`   // distinct people in the period
 	Commits int64         `json:"commits"` // commits in the period
+}
+
+// Keys are the identity keys of the people, in order. They are derived from names and must not
+// leave the server.
+func (c *Contributors) Keys() []string {
+	keys := make([]string, len(c.People))
+	for i, p := range c.People {
+		keys[i] = p.key
+	}
+	return keys
+}
+
+func (c *Contributors) SetKeys(keys []string) error {
+	if len(keys) != len(c.People) {
+		return fmt.Errorf("%d keys for %d people", len(keys), len(c.People))
+	}
+	for i := range c.People {
+		c.People[i].key = keys[i]
+	}
+	return nil
 }
 
 func (s *Store) Contributors(ctx context.Context, project int64, f PeopleFilter, sortBy string, limit int) (*Contributors, error) {

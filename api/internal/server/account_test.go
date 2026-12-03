@@ -348,3 +348,30 @@ func TestSharing(t *testing.T) {
 		t.Error("picture for an unknown project")
 	}
 }
+
+func TestSavedResultsInTheDatabase(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	if r, err := st.LoadResult(ctx, "nope"); r != nil || err != nil {
+		t.Fatal(r, err)
+	}
+	for i := range 5 {
+		r := store.SavedResult{Key: fmt.Sprint("k", i), Project: 1, Type: "hotspots", Body: []byte("[]"), Stamp: "s", Build: "b", ComputedAt: time.Now().Add(-time.Duration(i) * 24 * time.Hour)}
+		if err := st.SaveResult(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.SaveResult(ctx, store.SavedResult{Key: "k0", Project: 1, Type: "hotspots", Body: []byte("[1]"), Stamp: "s2", Build: "b", ComputedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := st.LoadResult(ctx, "k0"); err != nil || r.Stamp != "s2" || string(r.Body) != "[1]" {
+		t.Fatal(r, err)
+	}
+	if err := st.PruneResults(ctx, 84*time.Hour, 2); err != nil { // k4 is too old, then the two newest stay
+		t.Fatal(err)
+	}
+	var left string
+	if err := st.DB.QueryRow(ctx, "SELECT string_agg(key, ',' ORDER BY key) FROM cached_results").Scan(&left); err != nil || left != "k0,k1" {
+		t.Fatal(left, err)
+	}
+}

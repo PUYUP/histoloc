@@ -43,7 +43,7 @@ type Server struct {
 }
 
 func New(st *store.Store, cfg Config, web fs.FS) *Server {
-	return &Server{St: st, Cfg: cfg, Web: web, limits: &rateLimiter{hits: map[string][]time.Time{}}, cache: newResultCache(st.ChurnStamp)}
+	return &Server{St: st, Cfg: cfg, Web: web, limits: &rateLimiter{hits: map[string][]time.Time{}}, cache: newResultCache(st.ChurnStamp, st)}
 }
 
 func (s *Server) Router() *gin.Engine {
@@ -256,6 +256,7 @@ func (s *Server) KeepWarm(ctx context.Context) {
 			}
 		}
 	}
+	var pruned time.Time
 	t := time.NewTicker(time.Minute)
 	defer t.Stop()
 	for {
@@ -264,6 +265,12 @@ func (s *Server) KeepWarm(ctx context.Context) {
 			return
 		case <-t.C:
 			s.cache.refresh(ctx)
+			if time.Since(pruned) > time.Hour {
+				pruned = time.Now()
+				if err := s.St.PruneResults(ctx, cacheKeepUnused, 2000); err != nil {
+					log.Printf("cache: %v", err)
+				}
+			}
 		}
 	}
 }
