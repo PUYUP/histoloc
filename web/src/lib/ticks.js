@@ -1,4 +1,3 @@
-const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const DAY = 86400000;
 
 /** y axis from 0 with at most five round steps */
@@ -9,7 +8,8 @@ export function niceScale(max) {
 }
 
 /** calendar ticks: the finest unit that still leaves ~80px per label */
-export function dateTicks(t0, t1, width) {
+export function dateTicks(t0, t1, width, lang = 'en') {
+  const MON = Array.from({ length: 12 }, (_, m) => new Intl.DateTimeFormat(lang, { month: 'short', timeZone: 'UTC' }).format(Date.UTC(2020, m, 1)));
   if (!isFinite(t0) || t1 <= t0) return [];
   const room = Math.max(2, Math.floor(width / 80));
   const year = (d) => `${d.getUTCFullYear()}`;

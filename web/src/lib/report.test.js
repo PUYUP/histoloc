@@ -1,10 +1,10 @@
 // node --test src/lib
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { findings } from './report.js';
+import { findings, handWritten } from './report.js';
 
 const at = (d) => new Date(Date.UTC(2026, 11, 3) - d * 86400000).toISOString();
-const comp = (component, lines, top, last = 1) => ({ component, lines, last: at(0), top: [{ name: 'A', lines: top, last: at(last) }] });
+const comp = (component, lines, top, last = 1, name = component) => ({ component, lines, last: at(0), top: [{ name: `Dev ${name}`, lines: top, last: at(last) }] });
 const base = () => ({
   now: +new Date(at(0)),
   timeline: { name: 'X', points: [{ at: at(500), code: 1000, src: 900, tests: 100 }, { at: at(1), code: 2000, src: 1400, tests: 600 }] },
@@ -12,19 +12,33 @@ const base = () => ({
   recent: { commits: 1234, total: 5 },
   life: { series: ['main'], ages: [7, 30, 90, 180, 365, 730], alive: [0.9, 0.8, 0.7, null, null, null], today: 60, written: 100 },
   ai: { commits: 1000, ai_commits: 883, tools: [{ tool: 'amp' }, { tool: 'claude' }, { tool: 'other' }] },
-  languages: { today: [{ language: 'TypeScript', lines: 700, year_ago: 300 }, { language: 'JavaScript', lines: 300, year_ago: 700 }] }
+  languages: { today: [{ language: 'TypeScript', lines: 500, year_ago: 200 }, { language: 'TSX', lines: 200, year_ago: 100 }, { language: 'JSON', lines: 9000, year_ago: 1 }, { language: 'JavaScript', lines: 300, year_ago: 700 }] }
 });
 const get = (d, id, lang) => findings(d, lang).find((f) => f.id === id);
 
 test('dependence on one person', () => {
   const d = base();
-  assert.equal(get(d, 'people').level, 'risk'); // exactly half of the code
-  assert.match(get(d, 'people').title, /^50% of the code depends on one person/);
-  d.risk.components.push(comp('c', 1500, 300));
+  // two people, each alone with a part; one part is over 80% and half of the code
+  assert.equal(get(d, 'people').level, 'risk');
+  assert.match(get(d, 'people').title, /^50% of the recent code is in parts that only one person knows well/);
+  // nakama, 3 December 2026: no big part over 80%, yet the same person leads everywhere
+  d.risk = { half: 1, components: [comp('apps', 489300, 362000, 1, 'R'), comp('packages', 145160, 108900, 1, 'R'), comp('scripts', 3251, 2900, 1, 'R')] };
+  assert.equal(get(d, 'people').level, 'risk');
+  assert.match(get(d, 'people').title, /^74% of the recent code was written by one person/);
+  assert.match(get(d, 'people').text, /^Dev R wrote the most, 74% .* it takes 1 person /);
+  // one person with 40%
+  d.risk = { half: 2, components: [comp('a', 1000, 400), comp('b', 1, 0)] };
   assert.equal(get(d, 'people').level, 'watch');
-  d.risk.components = [comp('a', 1000, 300)];
+  // two people wrote half: too few to call it spread
+  d.risk = { half: 2, components: [comp('a', 1000, 300), comp('b', 1000, 300)] };
+  assert.equal(get(d, 'people').level, 'watch');
+  // really spread
+  d.risk = { half: 17, components: [comp('a', 1000, 300), comp('b', 1000, 100)] };
   assert.equal(get(d, 'people').level, 'good');
-  assert.match(get(d, 'people').text, /None of the 1 parts depends/);
+  assert.match(get(d, 'people').text, /No part was written/);
+  // an AI agent without a named person is nobody's knowledge
+  d.risk = { half: 17, components: [{ ...comp('a', 1000, 500), top: [{ name: 'AI agent', lines: 500 }, { name: 'Z', lines: 100, last: at(1) }] }] };
+  assert.match(get(d, 'people').text, /^Z wrote the most, 10%/);
 });
 
 test('a main author who left', () => {
@@ -48,6 +62,7 @@ test('tests, size, languages, life, AI', () => {
   assert.match(get(d, 'tests').title, /^30%/);
   assert.match(get(d, 'size').text, /grew by 100% in the last 12 months/);
   assert.match(get(d, 'languages').text, /from JavaScript to TypeScript: a year ago JavaScript had 70%, now 30%/);
+  assert.deepEqual(['a/bun.lock', 'go.sum', 'package-lock.json', 'src/lock.ts', 'package.json'].map(handWritten), [false, false, false, true, true]);
   assert.match(get(d, 'life').title, /^30% of new code is replaced within 90 days/);
   assert.match(get(d, 'ai').text, /^Mostly Amp and Claude\./);
   d.timeline.points[1] = { at: at(1), code: 2000, src: 1000, tests: 0 };

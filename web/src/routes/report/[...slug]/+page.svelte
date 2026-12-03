@@ -2,7 +2,7 @@
   import { goto } from '$app/navigation';
   import { page } from '$app/state';
   import { api } from '$lib/api.js';
-  import { findings, RULES } from '$lib/report.js';
+  import { findings, handWritten, RULES } from '$lib/report.js';
   import CompareChart from '$lib/CompareChart.svelte';
 
   const L = {
@@ -17,7 +17,7 @@
       limits: 'What this report cannot tell',
       limitsText: ['It is computed from the history of the code alone. Nobody has read the code.', 'It says nothing about quality, security, licences, the product or the people. Use it to decide what to ask, not as a verdict.',
         'Who wrote a part is not who understands it best: reviews, design and advice leave no trace in the code.'],
-      rules: `How points are marked: one person wrote at least ${100 * RULES.onePerson}% of parts that make up half of the recent code (risk) or a fifth of it (look into); the main author of a part has been away for ${RULES.awayDays} days; no change for ${RULES.idleDays} days; less than ${100 * RULES.fewTests}% tests.`,
+      rules: `How points are marked: one person wrote two thirds of the recent code, or at least ${100 * RULES.onePerson}% of parts that make up half of it (risk); one person wrote a third, such parts make up a fifth, or fewer than three people wrote half of it (look into); the main author of a part has been away for ${RULES.awayDays} days; no change for ${RULES.idleDays} days; less than ${100 * RULES.fewTests}% tests.`,
       made: 'Made with'
     },
     id: {
@@ -31,7 +31,7 @@
       limits: 'Yang tidak bisa dijawab laporan ini',
       limitsText: ['Laporan ini dihitung dari sejarah kode saja. Tidak ada yang membaca isi kodenya.', 'Laporan ini tidak menilai kualitas, keamanan, lisensi, produk, atau orangnya. Gunakan untuk menentukan apa yang perlu ditanyakan, bukan sebagai vonis.',
         'Penulis sebuah bagian belum tentu orang yang paling memahaminya, karena ulasan, rancangan, dan saran tidak terekam di kode.'],
-      rules: `Cara menandai: satu orang menulis paling sedikit ${100 * RULES.onePerson}% dari bagian-bagian yang mencakup separuh kode terbaru (risiko) atau seperlimanya (perlu dicek); penulis utama sebuah bagian tidak aktif ${RULES.awayDays} hari; tidak ada perubahan selama ${RULES.idleDays} hari; pengujian kurang dari ${100 * RULES.fewTests}%.`,
+      rules: `Cara menandai: satu orang menulis dua pertiga kode terbaru, atau paling sedikit ${100 * RULES.onePerson}% dari bagian-bagian yang mencakup separuhnya (risiko); satu orang menulis sepertiga, bagian seperti itu mencakup seperlima, atau kurang dari tiga orang menulis separuhnya (perlu dicek); penulis utama sebuah bagian tidak aktif ${RULES.awayDays} hari; tidak ada perubahan selama ${RULES.idleDays} hari; pengujian kurang dari ${100 * RULES.fewTests}%.`,
       made: 'Dibuat dengan'
     }
   };
@@ -56,7 +56,7 @@
       // a part that cannot be had leaves a gap, not an empty page
       const [risk, life, ai, languages, recent, hotspots] = await Promise.all([
         api.risk(timeline.id), api.life(timeline.id), api.ai(timeline.id, { ...q, bucket: 'year' }), api.languages(timeline.id),
-        api.contributors(timeline.id, { ...q, period: '90d', sort: 'commits', limit: 10 }), api.hotspots(timeline.id, { ...q, period: '1y', limit: 10 })
+        api.contributors(timeline.id, { ...q, ai: 0, period: '90d', sort: 'commits', limit: 10 }), api.hotspots(timeline.id, { ...q, period: '1y', limit: 25 })
       ].map((p) => p.catch(() => null)));
       if (page.params.slug === slug) data = { timeline, risk, life, ai, languages, recent, hotspots, now: Date.now() };
     })().catch((e) => { if (page.params.slug === slug) error = e.message; });
@@ -99,7 +99,7 @@
 
     <section class="keep">
       <h2>{t.grown}</h2>
-      <CompareChart timelines={[data.timeline]} height={260} />
+      <CompareChart timelines={[data.timeline]} {lang} height={260} />
       <p class="muted small">{t.grownNote}</p>
     </section>
 
@@ -118,12 +118,12 @@
         <p class="muted small">{t.partsNote}</p>
       {/if}
       {#if data.hotspots?.length}
-        <h3>{t.hot}</h3>
+        <div class="keep"><h3>{t.hot}</h3>
         <table>
           <thead><tr><th>{t.file}</th><th class="num">{t.changes}</th><th class="num">{t.people}</th></tr></thead>
-          <tbody>{#each data.hotspots.slice(0, 8) as h}<tr><td class="path">{h.path}</td><td class="num">{num(h.commits)}</td><td class="num">{num(h.authors)}</td></tr>{/each}</tbody>
+          <tbody>{#each data.hotspots.filter((h) => handWritten(h.path)).slice(0, 7) as h}<tr><td class="path">{h.path}</td><td class="num">{num(h.commits)}</td><td class="num">{num(h.authors)}</td></tr>{/each}</tbody>
         </table>
-        <p class="muted small">{t.hotNote}</p>
+        <p class="muted small">{t.hotNote}</p></div>
       {/if}
     </section>
 

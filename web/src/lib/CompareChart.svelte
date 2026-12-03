@@ -1,13 +1,14 @@
 <script>
-  import { num, short, day } from './fmt.js';
+  import { num, day } from './fmt.js';
   import { ageTicks, dateTicks, niceScale } from './ticks.js';
 
   /** timelines: up to three {name, slug, points: [{at, code, src, tests}]}; metric: 'code' | 'own' (source + tests) */
-  let { timelines = [], metric = 'code', fromStart = false, height = 400 } = $props();
+  let { timelines = [], metric = 'code', fromStart = false, height = 400, lang = 'en' } = $props();
 
   let H = $derived(height);
   const M = { top: 14, right: 150, bottom: 30, left: 56 };
   const DAY = 86400000;
+  const short = (n) => new Intl.NumberFormat(lang, { notation: 'compact', maximumFractionDigits: 1 }).format(n);
   let W = $state(800);
   let hover = $state(null); // position on the x axis
 
@@ -29,7 +30,7 @@
   const x = (t) => M.left + (x1 === x0 ? iw / 2 : ((t - x0) / (x1 - x0)) * iw);
   const y = (v) => M.top + ih - (v / scale.top) * ih;
   let yTicks = $derived(Array.from({ length: Math.round(scale.top / scale.step) + 1 }, (_, i) => i * scale.step));
-  let xTicks = $derived(fromStart ? ageTicks(x1 - x0, iw) : dateTicks(x0, x1, iw));
+  let xTicks = $derived(fromStart ? ageTicks(x1 - x0, iw) : dateTicks(x0, x1, iw, lang));
   const path = (l) => l.pts.map((p, i) => `${i ? 'L' : 'M'}${x(p.x).toFixed(1)},${y(p.v).toFixed(1)}`).join('');
 
   // names beside the line ends, pushed apart where they would overlap

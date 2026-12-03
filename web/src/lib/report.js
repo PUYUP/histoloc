@@ -6,7 +6,7 @@
  * are stated in the report itself.
  */
 const DAY = 86400000;
-export const RULES = { onePerson: 0.8, riskShare: 0.5, watchShare: 0.2, awayDays: 180, idleDays: 90, fewTests: 0.1 };
+export const RULES = { onePerson: 0.8, riskShare: 0.5, watchShare: 0.2, topRisk: 2 / 3, topWatch: 1 / 3, awayDays: 180, idleDays: 90, fewTests: 0.1 };
 
 const T = {
   en: {
@@ -15,9 +15,10 @@ const T = {
     grew: { year: (p, up) => `It ${up ? 'grew' : 'shrank'} by ${p} in the last 12 months.`, since: (from, d) => `It started from ${from} lines on ${d}.`, flat: () => 'It stayed about the same size in the last 12 months.' },
     foreign: (p) => ` About ${p} of it is copied from others, generated or examples, not written for this project.`,
     people: {
-      risk: (v) => [`${v.share} of the code depends on one person`, `${v.one} of ${v.all} parts were written at least 80% by a single person in the last two years. If that person leaves, nobody else knows these parts well.`],
-      watch: (v) => [`Some parts depend on one person`, `${v.one} of ${v.all} parts, ${v.share} of the code, were written at least 80% by a single person in the last two years. The rest is known by more people.`],
-      good: (v) => [`Knowledge is spread over several people`, `${v.one ? `Only ${v.one} of ${v.all} parts depend` : `None of the ${v.all} parts depends`} on a single person, and it took ${v.half} people to write half of the recent code.`]
+      top: (v) => `${v.top} of the recent code was written by one person`,
+      parts: (v) => `${v.share} of the recent code is in parts that only one person knows well`,
+      spread: () => 'Knowledge is spread over several people',
+      text: (v, level) => `${v.name} wrote the most, ${v.top} of what was added in the last two years. ${v.one ? `${v.one} of ${v.all} parts were written at least 80% by a single person` : `No part was written at least 80% by a single person`}, and it takes ${v.half} ${v.half === '1' ? 'person' : 'people'} to make up half of the recent code. ${level === 'good' ? 'Nobody leaving would take most of the knowledge along.' : 'If that knowledge leaves, the others have to work it out from the code.'}`
     },
     peopleAsk: 'Who can take over each part, and when did they last work on it?',
     away: (v) => [`${v.n === 1 ? 'One part has' : `${v.n} parts have`} lost their main author`, `The person who wrote most of ${v.names} has not contributed for at least 180 days. Questions about ${v.n === 1 ? 'it' : 'them'} may have no one to answer.`],
@@ -43,9 +44,10 @@ const T = {
     grew: { year: (p, up) => `Dalam 12 bulan terakhir ${up ? 'bertambah' : 'berkurang'} ${p}.`, since: (from, d) => `Awalnya ${from} baris pada ${d}.`, flat: () => 'Ukurannya hampir tidak berubah dalam 12 bulan terakhir.' },
     foreign: (p) => ` Sekitar ${p} di antaranya salinan kode pihak lain, kode yang dibuat otomatis, atau contoh, bukan ditulis khusus untuk proyek ini.`,
     people: {
-      risk: (v) => [`${v.share} kode bergantung pada satu orang`, `${v.one} dari ${v.all} bagian ditulis paling sedikit 80% oleh satu orang dalam dua tahun terakhir. Kalau orang itu pergi, tidak ada orang lain yang benar-benar memahami bagian tersebut.`],
-      watch: (v) => [`Sebagian kode bergantung pada satu orang`, `${v.one} dari ${v.all} bagian, atau ${v.share} kode, ditulis paling sedikit 80% oleh satu orang dalam dua tahun terakhir. Sisanya dipahami lebih banyak orang.`],
-      good: (v) => [`Pengetahuan tersebar di beberapa orang`, `${v.one ? `Hanya ${v.one} dari ${v.all} bagian yang` : `Tidak ada dari ${v.all} bagian yang`} bergantung pada satu orang, dan separuh kode terbaru ditulis oleh ${v.half} orang.`]
+      top: (v) => `${v.top} kode terbaru ditulis oleh satu orang`,
+      parts: (v) => `${v.share} kode terbaru ada di bagian yang hanya dikuasai satu orang`,
+      spread: () => 'Pengetahuan tersebar di beberapa orang',
+      text: (v, level) => `${v.name} menulis paling banyak, yaitu ${v.top} dari yang ditambahkan dalam dua tahun terakhir. ${v.one ? `${v.one} dari ${v.all} bagian ditulis paling sedikit 80% oleh satu orang` : 'Tidak ada bagian yang ditulis paling sedikit 80% oleh satu orang'}, dan separuh kode terbaru ditulis oleh ${v.half} orang. ${level === 'good' ? 'Siapa pun yang pergi tidak membawa sebagian besar pengetahuannya.' : 'Kalau pengetahuan itu pergi, yang lain harus mempelajarinya dari kode.'}`
     },
     peopleAsk: 'Siapa yang bisa mengambil alih tiap bagian, dan kapan terakhir kali orang itu mengerjakannya?',
     away: (v) => [`${v.n} bagian kehilangan penulis utamanya`, `Orang yang paling banyak menulis ${v.names} sudah paling sedikit 180 hari tidak berkontribusi. Pertanyaan tentang bagian ini mungkin tidak ada yang bisa menjawab.`],
@@ -69,6 +71,23 @@ const T = {
 
 const TOOL = { claude: 'Claude', amp: 'Amp', cursor: 'Cursor', copilot: 'GitHub Copilot', codex: 'Codex', gemini: 'Gemini', devin: 'Devin', jules: 'Jules', openhands: 'OpenHands', aider: 'Aider', droid: 'Droid', sweep: 'Sweep' };
 
+/** Languages as people speak of them: dialects together, data formats left out. */
+function spoken(list) {
+  const SAME = { TSX: 'TypeScript', JSX: 'JavaScript', 'C++ Header': 'C++', 'C Header': list.some((l) => l.language === 'C++') ? 'C++' : 'C', 'C++ Module': 'C++' };
+  const DATA = new Set(['JSON', 'YAML', 'TOML', 'XML', 'SVG', 'Markdown', 'MDX', 'INI', 'Plain Text', 'CSV']);
+  const m = new Map();
+  for (const l of list) {
+    if (DATA.has(l.language)) continue;
+    const k = SAME[l.language] ?? l.language;
+    const o = m.get(k) ?? { language: k, lines: 0, year_ago: 0 };
+    m.set(k, { language: k, lines: o.lines + l.lines, year_ago: o.year_ago === null || l.year_ago === null ? null : o.year_ago + l.year_ago });
+  }
+  return [...m.values()].sort((a, b) => b.lines - a.lines);
+}
+
+/** Files that tools rewrite say nothing about where people work. */
+export const handWritten = (path) => !/(^|\/)(package-lock\.json|pnpm-lock\.yaml|go\.sum|[^/]+\.(lock|lockb))$/.test(path);
+
 /**
  * d: {timeline, risk, life, ai, languages, recent: contributors of the last 90 days, now}
  * returns [{id, level, title, text, ask?}], the most pressing first
@@ -83,7 +102,7 @@ export function findings(d, lang = 'en') {
     return `${num(p)}%`;
   };
   const date = (x) => new Intl.DateTimeFormat(t.locale, { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' }).format(new Date(x));
-  const join = (a) => (a.length < 2 ? a.join('') : a.slice(0, -1).join(', ') + t.and + a.at(-1));
+  const join = (a) => (a.length < 2 ? a.join('') : a.slice(0, -1).join(', ') + (a.length > 2 ? ',' : '') + t.and + a.at(-1));
   const out = [];
   const add = (id, level, [title, text], ask) => out.push({ id, level, title, text, ...(ask && { ask }) });
   const pts = d.timeline?.points ?? [];
@@ -97,8 +116,20 @@ export function findings(d, lang = 'en') {
     const all = comps.reduce((s, c) => s + c.lines, 0);
     const one = comps.filter((c) => c.top[0].lines / c.lines >= RULES.onePerson);
     const share = one.reduce((s, c) => s + c.lines, 0) / all;
-    const level = share >= RULES.riskShare ? 'risk' : share >= RULES.watchShare ? 'watch' : 'good';
-    add('people', level, t.people[level]({ share: pct(share), one: num(one.length) === '0' ? 0 : num(one.length), all: num(comps.length), half: num(d.risk.half) }), level === 'good' ? null : t.peopleAsk);
+    // the person with the most lines overall. Only the top three per part are known, so this can
+    // only be too low, never too high.
+    const by = new Map();
+    for (const p of comps.flatMap((c) => c.top).filter((p) => p.last)) {
+      const k = p.login || p.name;
+      by.set(k, { name: p.name, lines: (by.get(k)?.lines ?? 0) + p.lines });
+    }
+    const first = [...by.values()].sort((a, b) => b.lines - a.lines)[0] ?? { name: '–', lines: 0 };
+    const top = first.lines / all;
+    const level = top >= RULES.topRisk || share >= RULES.riskShare ? 'risk' : top >= RULES.topWatch || share >= RULES.watchShare || d.risk.half < 3 ? 'watch' : 'good';
+    const v = { name: first.name, top: pct(top), share: pct(share), one: one.length && num(one.length), all: num(comps.length), half: num(d.risk.half) };
+    // what is worse goes into the title
+    const title = level === 'good' ? t.people.spread(v) : share > top ? t.people.parts(v) : t.people.top(v);
+    add('people', level, [title, t.people.text(v, level)], level === 'good' ? null : t.peopleAsk);
     const newest = Math.max(...comps.map((c) => +new Date(c.last)));
     const away = comps.filter((c) => c.top[0].last && c.top[0].lines / c.lines >= 0.5 && (newest - +new Date(c.top[0].last)) / DAY > RULES.awayDays);
     if (away.length) add('away', away.reduce((s, c) => s + c.lines, 0) / all >= RULES.watchShare ? 'risk' : 'watch', t.away({ n: away.length, names: join(away.slice(0, 3).map((c) => `"${c.component}"`)) }), t.awayAsk);
@@ -128,7 +159,7 @@ export function findings(d, lang = 'en') {
   add('size', 'info', t.size({ name: d.timeline.name, code: num(last.code), grew, foreign: foreign >= 0.1 ? t.foreign(pct(foreign)) : '' }));
 
   // languages
-  const langs = d.languages?.today ?? [];
+  const langs = spoken(d.languages?.today ?? []);
   if (langs.length) {
     const sum = langs.reduce((s, l) => s + l.lines, 0);
     const main = langs.filter((l) => l.lines / sum >= 0.1).slice(0, 4);
