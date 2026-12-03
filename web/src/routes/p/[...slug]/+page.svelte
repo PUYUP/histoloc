@@ -2,7 +2,7 @@
   import Delta from '$lib/Delta.svelte';
   import { page } from '$app/state';
   import { api } from '$lib/api.js';
-  import { KINDS, docsAsLines, kindMetric, num, day, sumKinds } from '$lib/fmt.js';
+  import { KINDS, addKinds, docsAsLines, kindMetric, num, day, sumKinds } from '$lib/fmt.js';
   import LocChart from '$lib/LocChart.svelte';
   import ChurnChart from '$lib/ChurnChart.svelte';
   import BarChart from '$lib/BarChart.svelte';
@@ -221,9 +221,11 @@
   let releases = $derived(
     points.filter((p) => p.kind !== 'daily').slice().reverse()
   );
-  let latest = $derived(
-    points.filter((p) => p.kind === 'head').at(-1) ?? points.at(-1)
-  );
+  // today = HEAD of every repository of the project, or the newest snapshot when none tracks HEAD
+  let heads = $derived(points.filter((p) => p.kind === 'head'));
+  let today = $derived(heads.length ? heads : points.slice(-1));
+  let latest = $derived(today.length ? { by_kind: addKinds(today) } : null);
+  let todayText = $derived(today.length > 1 ? ` · ${today.map((p) => p.series).sort().join(' + ')}` : '');
 </script>
 
 <svelte:head><title>{project?.name ?? 'Project'} · histoloc</title></svelte:head>
@@ -250,7 +252,7 @@
 
   {#if latest}
     <div class="tiles">
-      <div class="card tile"><div class="muted">Code today</div><div class="big">{num(sumKinds(latest.by_kind, 'code'))}</div><div class="muted small">without comments and blank lines</div></div>
+      <div class="card tile"><div class="muted">Code today</div><div class="big">{num(sumKinds(latest.by_kind, 'code'))}</div><div class="muted small">without comments and blank lines{todayText}</div></div>
       <div class="card tile"><div class="muted">Total lines</div><div class="big">{num(sumKinds(latest.by_kind, 'lines'))}</div><div class="muted small">code + comments + blank lines</div></div>
       <div class="card tile"><div class="muted">Comments</div><div class="big">{num(sumKinds(latest.by_kind, 'comment'))}</div><div class="muted small">including Markdown text</div></div>
       <div class="card tile"><div class="muted">Docs</div><div class="big">{num(sumKinds(latest.by_kind, 'lines', new Set(['docs'])))}</div><div class="muted small">all lines, including Markdown files</div></div>

@@ -100,26 +100,28 @@ type ProjectSummary struct {
 	Latest      Totals     `json:"latest"`
 }
 
-const latestHeadCTE = `
-WITH latest AS (
-    SELECT DISTINCT ON (s.project_id) s.project_id, sn.id, sn.committed_at
+// latestCTE: what a project consists of today: HEAD of every repository it is made of (framework
+// and skeleton), or its newest snapshot when no source tracks HEAD.
+const latestCTE = `
+WITH done AS (
+    SELECT s.project_id, sn.id, sn.committed_at, sn.kind = 'head' AS head,
+           row_number() OVER (PARTITION BY s.project_id ORDER BY (sn.kind = 'head') DESC, sn.committed_at DESC NULLS LAST) rn
       FROM snapshots sn JOIN sources s ON s.id = sn.source_id
-     WHERE sn.status = 'done'
-     ORDER BY s.project_id, (sn.kind = 'head') DESC, sn.committed_at DESC NULLS LAST
-)`
+     WHERE sn.status = 'done'),
+latest AS (SELECT project_id, id, committed_at FROM done WHERE head OR rn = 1)`
 
 func (s *Store) ListProjects(ctx context.Context) ([]ProjectSummary, error) {
-	rows, err := s.DB.Query(ctx, latestHeadCTE+`
+	rows, err := s.DB.Query(ctx, latestCTE+`
 SELECT p.id, p.slug, p.name, p.description, p.curated,
        (SELECT count(*) FROM snapshots sn JOIN sources so ON so.id = sn.source_id WHERE so.project_id = p.id),
        (SELECT count(*) FROM snapshots sn JOIN sources so ON so.id = sn.source_id WHERE so.project_id = p.id AND sn.status = 'done'),
-       l.committed_at,
+       (SELECT max(l.committed_at) FROM latest l WHERE l.project_id = p.id),
        COALESCE(sum(st.files), 0), COALESCE(sum(st.code), 0), COALESCE(sum(st.comment), 0), COALESCE(sum(st.blank), 0)
   FROM projects p
   LEFT JOIN latest l ON l.project_id = p.id
   LEFT JOIN snapshot_stats st ON st.snapshot_id = l.id
  WHERE p.listed
- GROUP BY p.id, l.committed_at
+ GROUP BY p.id
  ORDER BY p.curated DESC, p.name`)
 	if err != nil {
 		return nil, err

@@ -22,6 +22,17 @@ export function sumKinds(byKind, metric = 'code', only = null) {
   return t;
 }
 
+/** by_kind of several snapshots added up, e.g. HEAD of framework and skeleton */
+export function addKinds(points) {
+  const out = {};
+  for (const p of points)
+    for (const [k, v] of Object.entries(p.by_kind)) {
+      const t = (out[k] ??= { files: 0, code: 0, comment: 0, blank: 0 });
+      for (const m of Object.keys(t)) t[m] += v[m];
+    }
+  return out;
+}
+
 /** +1,234 / −1,234 / 0 — signed counts without "+0" or "−0" */
 export const plus = (n) => (n ? '+' + full.format(n) : '0');
 export const minus = (n) => (n ? '−' + full.format(n) : '0');
