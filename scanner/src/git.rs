@@ -238,7 +238,7 @@ impl Scratch {
         Ok(m)
     }
 
-    /// (commit, author name, author email, co-authors) for every commit of the branch, with the
+    /// (commit, author name, author email, co-authors, title) for every commit of the branch, with the
     /// repository's .mailmap applied so one person with several names/emails becomes one.
     pub fn commit_authors(&self, branch: &str) -> Result<Vec<CommitAuthor>> {
         let r = format!("refs/heads/{branch}");
@@ -257,14 +257,14 @@ impl Scratch {
         }
         c.args([
             "log", "--use-mailmap",
-            "--format=%H%x1f%aN%x1f%aE%x1f%(trailers:key=Co-authored-by,valueonly,separator=%x1e)%x00",
+            "--format=%H%x1f%aN%x1f%aE%x1f%(trailers:key=Co-authored-by,valueonly,separator=%x1e)%x1f%s%x00",
         ])
         .arg(&r);
         let out = run(c)?;
         let mut v = Vec::new();
         for rec in out.split('\0') {
             let rec = rec.trim_start_matches('\n');
-            let f: Vec<&str> = rec.split('\x1f').collect();
+            let f: Vec<&str> = rec.splitn(5, '\x1f').collect();
             if f.len() < 3 {
                 continue;
             }
@@ -277,6 +277,7 @@ impl Scratch {
                 name: f[1].trim().to_string(),
                 email: f[2].trim().to_string(),
                 coauthors,
+                title: f.get(4).map(|t| t.trim().chars().take(200).collect()).unwrap_or_default(),
             });
         }
         Ok(v)
@@ -780,6 +781,8 @@ pub struct CommitAuthor {
     pub name: String,
     pub email: String,
     pub coauthors: Vec<(String, String)>,
+    /// first line of the message, at most 200 characters
+    pub title: String,
 }
 
 /// "Jane Doe <jane@example.com>" -> (name, email)

@@ -46,3 +46,18 @@ func TestFileURL(t *testing.T) {
 		}
 	}
 }
+
+func TestCommitURL(t *testing.T) {
+	for repo, want := range map[string]string{
+		"https://github.com/o/r.git":                         "https://github.com/o/r/commit/abc",
+		"https://gitlab.com/g/s/r.git":                       "https://gitlab.com/g/s/r/-/commit/abc",
+		"https://codeberg.org/o/r.git":                       "https://codeberg.org/o/r/commit/abc",
+		"https://bitbucket.org/o/r.git":                      "https://bitbucket.org/o/r/commits/abc",
+		"https://chromium.googlesource.com/chromium/src.git": "https://chromium.googlesource.com/chromium/src/+/abc",
+		"https://example.com/o/r.git":                        "",
+	} {
+		if got := CommitURL(repo, "abc"); got != want {
+			t.Errorf("%s: got %s", repo, got)
+		}
+	}
+}

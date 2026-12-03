@@ -1,0 +1,118 @@
+package store
+
+import (
+	"context"
+	"encoding/hex"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"histoloc/api/internal/repourl"
+)
+
+// What is behind one bar of the activity charts. Both lists use the same commits and people as
+// Activity, so their totals are the numbers on the bars.
+
+type ActivityCommit struct {
+	Series    string    `json:"series"`
+	SHA       string    `json:"sha"`
+	Title     string    `json:"title"` // "" until the scanner has read it
+	At        time.Time `json:"at"`
+	Author    string    `json:"author"`
+	CoAuthors []string  `json:"co_authors,omitempty"`
+	URL       string    `json:"url,omitempty"`
+}
+
+type ActivityCommits struct {
+	Total   int64            `json:"total"`
+	Commits []ActivityCommit `json:"commits"`
+}
+
+type ActivityPerson struct {
+	Name    string `json:"name"`
+	Login   string `json:"login,omitempty"` // GitHub account, when GitHub links their commits to one
+	AI      bool   `json:"ai,omitempty"`
+	Bot     bool   `json:"bot,omitempty"`
+	Commits int64  `json:"commits"`
+}
+
+type ActivityPeople struct {
+	Total  int64            `json:"total"`
+	People []ActivityPerson `json:"people"`
+}
+
+// PeriodEnd is the end of the calendar period that starts at t, as Activity cuts them
+// (weeks from Sunday); false when no such period starts then.
+func PeriodEnd(bucket string, t time.Time) (time.Time, bool) {
+	switch bucket {
+	case "week":
+		return t.AddDate(0, 0, 7), t.Weekday() == time.Sunday
+	case "month":
+		return t.AddDate(0, 1, 0), t.Day() == 1
+	case "quarter":
+		return t.AddDate(0, 3, 0), t.Day() == 1 && t.Month()%3 == 1
+	case "year":
+		return t.AddDate(1, 0, 0), t.YearDay() == 1
+	}
+	return t, false
+}
+
+// ActivityCommits lists the commits of [from, to), newest first.
+func (s *Store) ActivityCommits(ctx context.Context, project int64, f PeopleFilter, from, to time.Time, offset, limit int) (*ActivityCommits, error) {
+	var err error
+	if f.src, err = s.sourceIDs(ctx, project); err != nil {
+		return nil, err
+	}
+	f.from, f.to = &from, &to
+	out := &ActivityCommits{Commits: []ActivityCommit{}}
+	rows, err := s.DB.Query(ctx, `WITH `+commitsCTE(f)+partCTE(f)+`,
+ids AS (SELECT DISTINCT id, committed_at FROM pf),
+page AS (SELECT id, committed_at FROM ids ORDER BY committed_at DESC, id DESC LIMIT $5 OFFSET $6)
+SELECT (SELECT count(*) FROM ids), so.series, p.new_sha, COALESCE(p.title, ''), page.committed_at, p.author_name, r.url,
+       ARRAY(SELECT DISTINCT ON (x.k) x.n FROM unnest(p.coauthor_keys, p.coauthor_names) x(k, n) WHERE x.k <> p.author_key ORDER BY x.k)
+  FROM page JOIN churn_pairs p ON p.id = page.id JOIN sources so ON so.id = p.source_id JOIN repos r ON r.id = so.repo_id
+ ORDER BY page.committed_at DESC, page.id DESC`, project, nil, f.Series, f.Bots, limit, offset)
+	if err != nil {
+		return nil, err
+	}
+	out.Commits, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (ActivityCommit, error) {
+		var c ActivityCommit
+		var sha []byte
+		var repo string
+		err := r.Scan(&out.Total, &c.Series, &sha, &c.Title, &c.At, &c.Author, &repo, &c.CoAuthors)
+		c.SHA = hex.EncodeToString(sha)
+		c.URL = repourl.CommitURL(repo, c.SHA)
+		return c, err
+	})
+	return out, err
+}
+
+// ActivityPeople lists who took part in the commits of [from, to), most commits first.
+func (s *Store) ActivityPeople(ctx context.Context, project int64, f PeopleFilter, from, to time.Time, offset, limit int) (*ActivityPeople, error) {
+	var err error
+	if f.src, err = s.sourceIDs(ctx, project); err != nil {
+		return nil, err
+	}
+	f.from, f.to = &from, &to
+	out := &ActivityPeople{People: []ActivityPerson{}}
+	rows, err := s.DB.Query(ctx, `WITH `+commitsCTE(f)+partCTE(f)+`,
+names AS (  -- the name used most often in the period
+    SELECT DISTINCT ON (k) k, name FROM (
+        SELECT author_key k, author_name name, count(*) n FROM c GROUP BY 1, 2
+        UNION ALL
+        SELECT x.k, x.n, count(*) FROM c, unnest(c.coauthor_keys, c.coauthor_names) x(k, n) GROUP BY 1, 2) y
+     ORDER BY k, n DESC, name),
+agg AS (SELECT k, count(DISTINCT id) n FROM pf GROUP BY 1)
+SELECT count(*) OVER (), names.name, COALESCE(ga.login, ''), agg.k LIKE 'ai:%', agg.k LIKE 'bot:%', agg.n
+  FROM agg JOIN names USING (k) LEFT JOIN github_accounts ga ON ga.project_id = $1 AND ga.author_key = agg.k
+ ORDER BY agg.n DESC, names.name, agg.k LIMIT $5 OFFSET $6`, project, nil, f.Series, f.Bots, limit, offset)
+	if err != nil {
+		return nil, err
+	}
+	out.People, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (ActivityPerson, error) {
+		var p ActivityPerson
+		err := r.Scan(&out.Total, &p.Name, &p.Login, &p.AI, &p.Bot, &p.Commits)
+		return p, err
+	})
+	return out, err
+}

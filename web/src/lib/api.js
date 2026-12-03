@@ -23,6 +23,7 @@ export const api = {
   life: (id) => req(`/api/projects/${id}/life`),
   risk: (id) => req(`/api/projects/${id}/risk`),
   ai: (id, q) => req(`/api/projects/${id}/ai?${new URLSearchParams(q)}`),
+  activityList: (id, what, q) => req(`/api/projects/${id}/activity/${what}?${new URLSearchParams(q)}`),
   hotspots: (id, q) => req(`/api/projects/${id}/hotspots?${new URLSearchParams(q)}`),
   churn: (id, bucket, kinds, count, algo) => req(`/api/projects/${id}/churn?bucket=${bucket}&kinds=${kinds}&count=${count}&algo=${algo}`),
   submit: (url) => req('/api/projects', { method: 'POST', body: JSON.stringify({ url }) }),

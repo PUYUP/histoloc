@@ -22,6 +22,8 @@ type PeopleFilter struct {
 	HideAI bool       // leave out AI coding agents (Amp, Claude, Copilot, ...)
 	Myers  bool       // git's own line counts instead of ours; see ChurnMyers
 	src    string     // ids of the project's sources, see sourceIDs
+	from   *time.Time // only commits of [from, to), see activity.go
+	to     *time.Time
 }
 
 // sourceIDs lists the sources of a project for use in SQL text ("4,5"; numbers from our own
@@ -67,17 +69,23 @@ const authored = `((p.kind = 'commit' AND NOT p.is_merge) OR p.kind = 'side')`
 func commitsCTE(f PeopleFilter) string {
 	at, join := "p.committed_at", ""
 	if f.Myers {
-		at = "COALESCE(cl.day::timestamp AT TIME ZONE 'UTC', p.committed_at) committed_at"
+		at = "COALESCE(cl.day::timestamp AT TIME ZONE 'UTC', p.committed_at)"
 		join = "LEFT JOIN commit_lines cl ON cl.source_id = p.source_id AND cl.sha = p.new_sha"
+	}
+	period := ""
+	if f.from != nil && f.to != nil {
+		const layout = "2006-01-02 15:04:05Z"
+		period = ` AND ` + at + ` >= '` + f.from.UTC().Format(layout) + `' AND ` +
+			at + ` < '` + f.to.UTC().Format(layout) + `'`
 	}
 	return `
 c AS (
-    SELECT p.id, p.author_key, p.author_name, p.author_bot, p.coauthor_keys, p.coauthor_names, p.ai_tools, ` + at + `
+    SELECT p.id, p.author_key, p.author_name, p.author_bot, p.coauthor_keys, p.coauthor_names, p.ai_tools, ` + at + ` committed_at
       FROM churn_pairs p JOIN sources so ON so.id = p.source_id ` + join + `
      WHERE p.source_id IN (` + f.src + `) AND so.project_id = $1 AND ` + authored + ` AND p.status = 'done' AND p.author_key IS NOT NULL
        AND ($2::timestamptz IS NULL OR p.committed_at >= $2)
        AND ($3 = '' OR so.series = $3)
-       AND ($4 OR NOT p.author_bot))`
+       AND ($4 OR NOT p.author_bot)` + period + `)`
 }
 
 // statsTable and filesTable are churn_stats and churn_files, or the same columns from git's own

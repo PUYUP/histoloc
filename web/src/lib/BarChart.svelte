@@ -3,9 +3,10 @@
 
   /**
    * One measure per period. buckets: [{at, value, extra?}]; `extra` is an optional
-   * second line for the tooltip (e.g. "3 new contributors").
+   * second line for the tooltip (e.g. "3 new contributors"). onpick(bucket, label) makes the bars
+   * clickable; with the keyboard: arrows to choose, Enter to open.
    */
-  let { buckets = [], bucket = 'month', title = '', unit = '', percent = false } = $props();
+  let { buckets = [], bucket = 'month', title = '', unit = '', percent = false, onpick = null } = $props();
 
   const H = 180;
   const M = { top: 10, right: 10, bottom: 26, left: 44 };
@@ -52,6 +53,17 @@
     const i = Math.floor((e.clientX - r.left - M.left) / band);
     hover = i >= 0 && i < n ? i : null;
   }
+  const pick = () => {
+    const b = buckets[hover];
+    if (onpick && b?.value) onpick(b, (bucket === 'week' ? 'week of ' : '') + label(b.at, true));
+  };
+  function onKey(e) {
+    const to = { ArrowLeft: (hover ?? n) - 1, ArrowRight: (hover ?? -1) + 1, Home: 0, End: n - 1 }[e.key];
+    if (to !== undefined) hover = Math.max(0, Math.min(n - 1, to));
+    else if (e.key === 'Enter' || e.key === ' ') pick();
+    else return;
+    e.preventDefault();
+  }
 </script>
 
 <div class="chart" bind:clientWidth={W}>
@@ -70,8 +82,17 @@
           <text x={bx(i) + bw / 2} y={H - 8} class="axis" text-anchor="middle">{label(b.at)}</text>
         {/if}
       {/each}
-      <rect x={M.left} y={M.top} width={iw} height={ih} fill="transparent" role="presentation"
-        onmousemove={onMove} onmouseleave={() => (hover = null)} />
+      {#if onpick}
+        <rect x={M.left} y={M.top} width={iw} height={ih} fill="transparent" class="pick" role="slider" tabindex="0"
+          aria-label="{title}: arrow keys choose a period, Enter lists what is in it"
+          aria-valuemin="0" aria-valuemax={n - 1} aria-valuenow={hover ?? n - 1}
+          aria-valuetext={buckets[hover ?? n - 1] && `${label(buckets[hover ?? n - 1].at, true)}: ${num(buckets[hover ?? n - 1].value)} ${unit}`}
+          onmousemove={onMove} onmouseleave={() => (hover = null)} onblur={() => (hover = null)}
+          onclick={(e) => { onMove(e); pick(); }} onkeydown={onKey} />
+      {:else}
+        <rect x={M.left} y={M.top} width={iw} height={ih} fill="transparent" role="presentation"
+          onmousemove={onMove} onmouseleave={() => (hover = null)} />
+      {/if}
     </svg>
     {#if hover !== null}
       {@const b = buckets[hover]}
@@ -79,6 +100,7 @@
         <div class="tip-h">{label(b.at, true)}</div>
         <div><b class="num">{percent ? `${b.value.toFixed(b.value && b.value < 10 ? 1 : 0)}%` : num(b.value)}</b> {unit}</div>
         {#if b.extra}<div class="muted">{b.extra}</div>{/if}
+        {#if onpick && b.value}<div class="muted">Click for the list</div>{/if}
       </div>
     {/if}
   {/if}
@@ -91,6 +113,9 @@
   .zero { stroke: var(--text-secondary); stroke-width: 1; }
   .axis { fill: var(--text-secondary); font-size: 10.5px; font-variant-numeric: tabular-nums; }
   .bar { fill: var(--series-1); }
+  .pick { cursor: pointer; }
+  .pick:focus { outline: none; }
+  .pick:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .empty { padding: 40px 0; text-align: center; }
   .tip {
     position: absolute; top: 28px; width: 160px; pointer-events: none;

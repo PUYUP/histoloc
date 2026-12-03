@@ -7,6 +7,7 @@
   import LocChart from '$lib/LocChart.svelte';
   import ChurnChart from '$lib/ChurnChart.svelte';
   import BarChart from '$lib/BarChart.svelte';
+  import ActivityDialog from '$lib/ActivityDialog.svelte';
   import Share from '$lib/Share.svelte';
   import AIShare from '$lib/AIShare.svelte';
   import TeamRisk from '$lib/TeamRisk.svelte';
@@ -88,6 +89,8 @@
   });
   let people = $state(null);
   let activity = $state([]);
+  let activityQuery = $state({ bucket: 'month' }); // what the activity charts were asked with
+  let picked = $state(null); // the bar that was clicked
   let hotspots = $state([]);
   let aiReport = $state(null);
   let riskReport = $state(null);
@@ -135,16 +138,18 @@
     const series = churnSeries === 'all' ? '' : churnSeries;
     const kinds = [...changeKinds].join(',');
     const b = bucket ?? autoBucket();
+    const aq = { bucket: b === 'day' ? 'week' : b, series, bots: bots ? 1 : 0, ai: ai ? 1 : 0, algo };
     try {
       api.ai(pid, { bucket: b === 'day' ? 'week' : b, series, kinds, algo }).then((r) => { if (seq === peopleSeq) aiReport = r; }).catch(() => {});
       const [c, a, h] = await Promise.all([
         api.contributors(pid, { period, series, kinds, bots: bots ? 1 : 0, ai: ai ? 1 : 0, algo, sort: peopleSort, limit: 25 }),
-        api.activity(pid, { bucket: b === 'day' ? 'week' : b, series, bots: bots ? 1 : 0, ai: ai ? 1 : 0, algo }),
+        api.activity(pid, aq),
         api.hotspots(pid, { period, series, kinds, bots: bots ? 1 : 0, ai: ai ? 1 : 0, algo, limit: 25 })
       ]);
       if (seq !== peopleSeq) return; // a newer filter choice is already on its way
       people = c;
       activity = a;
+      activityQuery = aq;
       hotspots = h;
     } catch (e) {
       if (seq === peopleSeq) people = null;
@@ -492,10 +497,13 @@
   <h3>Activity</h3>
   <div class="card">
     <div class="multiples">
-      <BarChart buckets={commitBars} bucket={bucket ?? autoBucket()} title="Commits" unit="commits" />
-      <BarChart buckets={authorBars} bucket={bucket ?? autoBucket()} title="Active contributors" unit="people" />
+      <BarChart buckets={commitBars} bucket={activityQuery.bucket} title="Commits" unit="commits" onpick={(b, label) => (picked = { what: 'commits', at: b.at, label })} />
+      <BarChart buckets={authorBars} bucket={activityQuery.bucket} title="Active contributors" unit="people" onpick={(b, label) => (picked = { what: 'people', at: b.at, label })} />
     </div>
   </div>
+  {#if picked}
+    <ActivityDialog {pid} {...picked} query={activityQuery} showSeries={project.sources.length > 1 && churnSeries === 'all'} onclose={() => (picked = null)} />
+  {/if}
 
   <h3>Hotspots</h3>
   <div class="card scroll">

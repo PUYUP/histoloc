@@ -86,6 +86,8 @@ func (s *Server) Router() *gin.Engine {
 	api.GET("/projects/:id/churn", s.churn)
 	api.GET("/projects/:id/contributors", s.contributors)
 	api.GET("/projects/:id/activity", s.activity)
+	api.GET("/projects/:id/activity/commits", s.activityList)
+	api.GET("/projects/:id/activity/people", s.activityList)
 	api.GET("/projects/:id/hotspots", s.hotspots)
 	api.GET("/projects/:id/ai", s.ai)
 	api.GET("/projects/:id/risk", s.risk)
@@ -433,6 +435,42 @@ func (s *Server) activity(c *gin.Context) {
 		return
 	}
 	r, err := s.activityResult(c.Request.Context(), pid, f, bucket)
+	if err != nil {
+		fail(c, err)
+		return
+	}
+	c.JSON(200, r)
+}
+
+// GET /api/projects/:id/activity/commits|people?bucket=quarter&at=2026-07-01&offset=50, with the
+// filters of /activity: what is behind the bar that starts on that day, 50 at a time.
+func (s *Server) activityList(c *gin.Context) {
+	pid, ok := id(c)
+	if !ok {
+		return
+	}
+	f, _, ok := peopleFilter(c)
+	if !ok {
+		return
+	}
+	from, err := time.Parse(time.DateOnly, c.Query("at"))
+	to, ok := store.PeriodEnd(c.DefaultQuery("bucket", "month"), from)
+	if err != nil || !ok {
+		c.JSON(400, gin.H{"error": "at must be the first day of a week (Sunday), month, quarter or year, as bucket says"})
+		return
+	}
+	offset, err := strconv.Atoi(c.DefaultQuery("offset", "0"))
+	if err != nil || offset < 0 || offset > 10_000_000 {
+		c.JSON(400, gin.H{"error": "bad offset"})
+		return
+	}
+	const page = 50
+	var r any
+	if strings.HasSuffix(c.FullPath(), "/people") {
+		r, err = s.St.ActivityPeople(c, pid, f, from, to, offset, page)
+	} else {
+		r, err = s.St.ActivityCommits(c, pid, f, from, to, offset, page)
+	}
 	if err != nil {
 		fail(c, err)
 		return

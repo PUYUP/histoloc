@@ -656,7 +656,7 @@ impl Worker {
         Ok(())
     }
 
-    /// Author (mailmap applied), bot flag and co-authors of the `wanted` commits. Identities are
+    /// Author (mailmap applied), bot flag, co-authors and title of the `wanted` commits. Identities are
     /// merged over the whole history, so they do not depend on how far churn goes back.
     fn update_authors(&mut self, sid: i64, mirror: &Scratch, branch: &str, wanted: &std::collections::HashSet<Oid>) -> Result<()> {
         let mut authors = mirror.commit_authors(branch)?;
@@ -685,6 +685,7 @@ impl Worker {
             let keys: Vec<String> = chunk.iter().map(|a| key(&a.name, &a.email)).collect();
             let names: Vec<&str> = chunk.iter().map(|a| a.name.as_str()).collect();
             let bots: Vec<bool> = chunk.iter().map(|a| git::is_bot(&a.name, &a.email) && !git::is_ai(&a.name, &a.email)).collect();
+            let titles: Vec<&str> = chunk.iter().map(|a| a.title.as_str()).collect();
             let co: Vec<serde_json::Value> = chunk
                 .iter()
                 .map(|a| {
@@ -701,16 +702,16 @@ impl Worker {
                 .collect();
             self.main.execute(
                 "UPDATE churn_pairs p
-                    SET author_key = t.k, author_name = t.n, author_bot = t.b,
+                    SET author_key = t.k, author_name = t.n, author_bot = t.b, title = t.title,
                         coauthor_keys = ARRAY(SELECT jsonb_array_elements_text(t.c->'k')),
                         coauthor_names = ARRAY(SELECT jsonb_array_elements_text(t.c->'n')),
                         ai_tools = ARRAY(SELECT jsonb_array_elements_text(t.c->'ai'))
-                   FROM unnest($2::bytea[], $3::text[], $4::text[], $5::bool[], $6::jsonb[]) AS t(s, k, n, b, c)
+                   FROM unnest($2::bytea[], $3::text[], $4::text[], $5::bool[], $6::jsonb[], $7::text[]) AS t(s, k, n, b, c, title)
                   WHERE p.source_id = $1 AND p.kind IN ('commit', 'side') AND p.new_sha = t.s
                     AND (p.author_key IS DISTINCT FROM t.k OR p.author_name IS DISTINCT FROM t.n
-                         OR p.author_bot <> t.b OR p.coauthor_keys <> ARRAY(SELECT jsonb_array_elements_text(t.c->'k'))
+                         OR p.author_bot <> t.b OR p.title IS DISTINCT FROM t.title OR p.coauthor_keys <> ARRAY(SELECT jsonb_array_elements_text(t.c->'k'))
                          OR p.ai_tools <> ARRAY(SELECT jsonb_array_elements_text(t.c->'ai')))",
-                &[&sid, &shas, &keys, &names, &bots, &co],
+                &[&sid, &shas, &keys, &names, &bots, &co, &titles],
             )?;
         }
         Ok(())

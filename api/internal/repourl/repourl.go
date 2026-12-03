@@ -113,3 +113,23 @@ func FileURL(repo, sha, path string) string {
 	}
 	return base + mid + sha + "/" + strings.Join(segs, "/")
 }
+
+// CommitURL is the web page of a commit; repo is a canonical clone URL. "" = unknown host.
+func CommitURL(repo, sha string) string {
+	base := strings.TrimSuffix(repo, ".git")
+	u, err := url.Parse(base)
+	if err != nil || u.Scheme != "https" {
+		return ""
+	}
+	switch {
+	case u.Host == "github.com", u.Host == "codeberg.org":
+		return base + "/commit/" + sha
+	case u.Host == "gitlab.com":
+		return base + "/-/commit/" + sha
+	case u.Host == "bitbucket.org":
+		return base + "/commits/" + sha
+	case strings.HasSuffix(u.Host, ".googlesource.com"):
+		return base + "/+/" + sha
+	}
+	return ""
+}
