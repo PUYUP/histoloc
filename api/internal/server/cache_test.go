@@ -203,6 +203,7 @@ func TestResultCodec(t *testing.T) {
 	}
 	for _, v := range []any{
 		people, &store.ChurnSeries{Buckets: []store.ChurnBucket{}}, &store.ChurnSeries{Buckets: []store.ChurnBucket{{Series: "a", At: now, Added: 5}}, Done: 3},
+		&store.RiskReport{Since: &now, Components: []store.RiskComponent{{Component: "a", Last: now, Top: []store.RiskPerson{{Name: "Ann", Last: &now}}}}},
 		&store.AIReport{First: &now, Buckets: []store.AIBucket{{At: now, Commits: 2}}, Tools: []store.AITool{}, Components: []store.AIComponent{}},
 		&store.Timeline{Name: "x", Points: []store.TimelinePoint{{At: now, Code: 7}}}, []store.ActivityBucket{{At: now}}, []store.Hotspot{}, []store.Hotspot{{Path: "a", GoneAt: &now}},
 	} {

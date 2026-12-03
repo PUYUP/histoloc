@@ -8,6 +8,7 @@
   import BarChart from '$lib/BarChart.svelte';
   import Share from '$lib/Share.svelte';
   import AIShare from '$lib/AIShare.svelte';
+  import TeamRisk from '$lib/TeamRisk.svelte';
 
   let pid = $state(null);
   let project = $state(null);
@@ -86,12 +87,14 @@
   let activity = $state([]);
   let hotspots = $state([]);
   let aiReport = $state(null);
+  let riskReport = $state(null);
 
   async function load() {
     try {
       const [p, s] = await Promise.all([api.project(pid), api.series(pid)]);
       project = p;
       points = s;
+      api.risk(pid).then((r) => (riskReport = r)).catch(() => {});
     } catch (e) {
       error = e.message;
     }
@@ -480,6 +483,9 @@
       </tbody>
     </table>
   </div>
+
+  <h2 class="part">Team risk</h2>
+  <div class="card"><TeamRisk report={riskReport} multi={project.sources.length > 1} /></div>
 
   <h2 class="part">Releases</h2>
   <p class="muted small since">Lines vs previous always use the Histogram diff, over all kinds of files.</p>

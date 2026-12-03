@@ -375,3 +375,72 @@ func TestSavedResultsInTheDatabase(t *testing.T) {
 		t.Fatal(left, err)
 	}
 }
+
+func TestRiskReport(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := st.DB.Exec(ctx, q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var pid, sid int64
+	if err := st.DB.QueryRow(ctx, `SELECT p.id, s.id FROM projects p JOIN sources s ON s.project_id = p.id WHERE p.slug = 'laravel-skeleton'`).Scan(&pid, &sid); err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	commit := func(daysAgo int, author, co, component, kind string, lines int) {
+		t.Helper()
+		n++
+		cos := []string{}
+		if co != "" {
+			cos = append(cos, co)
+		}
+		var id int64
+		if err := st.DB.QueryRow(ctx, `INSERT INTO churn_pairs (source_id, kind, new_sha, base_sha, committed_at, status, author_key, author_name, author_bot, coauthor_keys, coauthor_names)
+			VALUES ($1, 'commit', $2, '\x', now() - make_interval(days => $3), 'done', $4, $5, $6, $7, $8) RETURNING id`,
+			sid, []byte(fmt.Sprint(n)), daysAgo, author, "Name of "+author, strings.HasPrefix(author, "bot:"), cos, cos).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		exec(`INSERT INTO churn_stats VALUES ($1, $2, $3, 'PHP', 0, 0, 1, 0, $4, 0, 0, 0, 0)`, id, component, kind, lines)
+	}
+	commit(400, "n:ann", "", "core", "src", 900)
+	commit(10, "n:ann", "", "core", "tests", 50)
+	commit(5, "n:bob", "", "core", "src", 50)
+	commit(3, "n:bob", "", "web", "src", 300000) // one import: 1000 lines count
+	commit(2, "n:ann", "", "web", "src", 900)
+	commit(2, "n:cleo", "", "web", "src", 900)
+	commit(1, "ai:amp", "n:bob", "jobs", "src", 500) // bob's work
+	commit(1, "ai:amp", "", "robot", "src", 500)
+	commit(1, "bot:x", "", "core", "src", 1000)    // left out
+	commit(1, "n:bob", "", "core", "vendor", 1000) // left out
+	commit(1, "n:bob", "", "tiny", "src", 10)
+	commit(900, "n:old", "", "core", "src", 1000) // before the period
+
+	r, err := st.RiskReport(ctx, pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, c := range r.Components {
+		got[c.Component] = fmt.Sprintf("%d lines, %d people, half %d, top %s %d", c.Lines, c.People, c.Half, c.Top[0].Name, c.Top[0].Lines)
+	}
+	for c, want := range map[string]string{
+		"core":  "1000 lines, 2 people, half 1, top Name of n:ann 950",
+		"web":   "2800 lines, 3 people, half 2, top Name of n:bob 1000",
+		"jobs":  "500 lines, 1 people, half 1, top Name of n:bob 500",
+		"robot": "500 lines, 0 people, half 1, top AI agent, no person named 500",
+	} {
+		if got[c] != want {
+			t.Errorf("%s: %s, want %s", c, got[c], want)
+		}
+	}
+	if len(r.Components) != 4 || r.Small != 1 || r.People != 3 || r.Half != 2 {
+		t.Errorf("%d components, %d small, %d people, half %d", len(r.Components), r.Small, r.People, r.Half)
+	}
+	// nothing analysed yet
+	if r, err := st.RiskReport(ctx, pid+1); err != nil || r.Since != nil || r.Components == nil {
+		t.Errorf("empty project: %+v, %v", r, err)
+	}
+}

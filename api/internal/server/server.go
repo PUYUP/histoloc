@@ -88,6 +88,7 @@ func (s *Server) Router() *gin.Engine {
 	api.GET("/projects/:id/activity", s.activity)
 	api.GET("/projects/:id/hotspots", s.hotspots)
 	api.GET("/projects/:id/ai", s.ai)
+	api.GET("/projects/:id/risk", s.risk)
 	api.GET("/projects/:id/events", s.events)
 	api.GET("/snapshots/:id", s.snapshot)
 
@@ -313,6 +314,9 @@ func (s *Server) warm(ctx context.Context, pid int64) error {
 	if _, err := s.aiResult(ctx, pid, f(), bucket); err != nil {
 		return err
 	}
+	if _, err := s.riskResult(ctx, pid); err != nil {
+		return err
+	}
 	_, err = s.hotspotsResult(ctx, pid, f(), "all", 25)
 	return err
 }
@@ -421,6 +425,24 @@ func (s *Server) activity(c *gin.Context) {
 		return
 	}
 	r, err := s.activityResult(c.Request.Context(), pid, f, bucket)
+	if err != nil {
+		fail(c, err)
+		return
+	}
+	c.JSON(200, r)
+}
+
+func (s *Server) riskResult(ctx context.Context, pid int64) (any, error) {
+	return s.cache.get(ctx, pid, fmt.Sprintf("risk|%d", pid), func(ctx context.Context) (any, error) { return s.St.RiskReport(ctx, pid) })
+}
+
+// GET /api/projects/:id/risk
+func (s *Server) risk(c *gin.Context) {
+	pid, ok := id(c)
+	if !ok {
+		return
+	}
+	r, err := s.riskResult(c.Request.Context(), pid)
 	if err != nil {
 		fail(c, err)
 		return
