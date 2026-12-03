@@ -206,7 +206,11 @@ type Hotspot struct {
 	Removed   int64     `json:"removed"`
 	Last      time.Time `json:"last"`
 	Exists    bool      `json:"exists"`        // false when the file has since been deleted
-	URL       string    `json:"url,omitempty"` // the file on the repository's website
+	URL       string    `json:"url,omitempty"` // the file on the repository's website; its last version when it is gone
+
+	GoneAt   *time.Time `json:"gone_at,omitempty"`   // when it was deleted or moved
+	MovedTo  string     `json:"moved_to,omitempty"`  // its new path, when that is clear
+	MovedURL string     `json:"moved_url,omitempty"` // current version there
 }
 
 func (s *Store) Hotspots(ctx context.Context, project int64, f PeopleFilter, limit int) ([]Hotspot, error) {
@@ -228,13 +232,26 @@ people AS (  -- authors and co-authors who touched each of the top files
      WHERE (so.series, cf.path) IN (SELECT series, path FROM files)
      GROUP BY 1, 2),
 latest AS (  -- the last change on the main line by anyone, whatever the filter: that version is the current one
-    SELECT DISTINCT ON (so.series, cf.path) so.series, cf.path, so.id source_id, r.url, so.path_prefixes, cf.status, p.committed_at,
+    SELECT DISTINCT ON (so.series, cf.path) so.series, cf.path, so.id source_id, p.id pair_id, r.url, so.path_prefixes, cf.status, p.committed_at,
            CASE WHEN cf.status = 'D' THEN p.base_sha ELSE p.new_sha END sha
       FROM churn_files cf JOIN churn_pairs p ON p.id = cf.pair_id
       JOIN sources so ON so.id = p.source_id JOIN repos r ON r.id = so.repo_id
      WHERE so.project_id = $1 AND p.kind = 'commit' AND p.status = 'done'
        AND (so.series, cf.path) IN (SELECT series, path FROM files)
-     ORDER BY so.series, cf.path, p.committed_at DESC, p.id)
+     ORDER BY so.series, cf.path, p.committed_at DESC, p.id),
+moved AS (  -- deleted while exactly one file of the same name and similar size appeared elsewhere
+    SELECT l.series, l.path, mv.path to_path,
+           (SELECT CASE WHEN cf.status = 'D' THEN p.base_sha ELSE p.new_sha END
+              FROM churn_files cf JOIN churn_pairs p ON p.id = cf.pair_id
+             WHERE cf.path = mv.path AND p.source_id = l.source_id AND p.kind = 'commit' AND p.status = 'done'
+             ORDER BY p.committed_at DESC, p.id LIMIT 1) to_sha
+      FROM latest l CROSS JOIN LATERAL (
+           SELECT min(m.path) path FROM churn_files d JOIN churn_files m ON m.pair_id = d.pair_id
+            WHERE d.pair_id = l.pair_id AND d.path = l.path AND m.status = 'A'
+              AND regexp_replace(m.path, '^.*/', '') = regexp_replace(d.path, '^.*/', '')
+              AND m.lines_added BETWEEN d.lines_removed / 2 AND d.lines_removed * 2
+           HAVING count(*) = 1) mv
+     WHERE l.status = 'D')
 SELECT f.series, f.path, f.component, f.commits, COALESCE(pe.n, 0), f.added, f.removed, f.last,
        COALESCE(l.status, f.last_status) <> 'D', COALESCE(l.url, ''), l.sha,
        -- paths are relative to the source's directory; when that directory has moved over time
@@ -243,8 +260,9 @@ SELECT f.series, f.path, f.component, f.commits, COALESCE(pe.n, 0), f.added, f.r
            (SELECT sn.metrics->>'prefix' FROM snapshots sn WHERE sn.source_id = l.source_id AND sn.metrics->>'prefix' IS NOT NULL
                AND sn.committed_at >= l.committed_at ORDER BY sn.committed_at LIMIT 1),
            (SELECT sn.metrics->>'prefix' FROM snapshots sn WHERE sn.source_id = l.source_id AND sn.metrics->>'prefix' IS NOT NULL
-               AND sn.committed_at < l.committed_at ORDER BY sn.committed_at DESC LIMIT 1)) END, '')
-  FROM files f LEFT JOIN people pe USING (series, path) LEFT JOIN latest l USING (series, path)
+               AND sn.committed_at < l.committed_at ORDER BY sn.committed_at DESC LIMIT 1)) END, ''),
+       CASE WHEN l.status = 'D' THEN l.committed_at END, COALESCE(m.to_path, ''), m.to_sha
+  FROM files f LEFT JOIN people pe USING (series, path) LEFT JOIN latest l USING (series, path) LEFT JOIN moved m USING (series, path)
  ORDER BY f.commits DESC, f.added + f.removed DESC`,
 		project, f.Since, f.Series, f.Bots, f.Kinds, limit)
 	if err != nil {
@@ -253,11 +271,16 @@ SELECT f.series, f.path, f.component, f.commits, COALESCE(pe.n, 0), f.added, f.r
 	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (Hotspot, error) {
 		var h Hotspot
 		var repo, prefix string
-		var sha []byte
-		err := r.Scan(&h.Series, &h.Path, &h.Component, &h.Commits, &h.Authors, &h.Added, &h.Removed, &h.Last, &h.Exists, &repo, &sha, &prefix)
-		if repo != "" && len(sha) > 0 {
-			h.URL = repourl.FileURL(repo, hex.EncodeToString(sha), strings.TrimPrefix(prefix+"/"+h.Path, "/"))
+		var sha, movedSHA []byte
+		err := r.Scan(&h.Series, &h.Path, &h.Component, &h.Commits, &h.Authors, &h.Added, &h.Removed, &h.Last, &h.Exists, &repo, &sha, &prefix,
+			&h.GoneAt, &h.MovedTo, &movedSHA)
+		link := func(sha []byte, path string) string {
+			if repo == "" || len(sha) == 0 {
+				return ""
+			}
+			return repourl.FileURL(repo, hex.EncodeToString(sha), strings.TrimPrefix(prefix+"/"+path, "/"))
 		}
+		h.URL, h.MovedURL = link(sha, h.Path), link(movedSHA, h.MovedTo)
 		return h, err
 	})
 }

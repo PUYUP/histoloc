@@ -363,7 +363,7 @@
       <tbody>
         {#each hotspots as h}
           <tr>
-            <td class="path">{#if h.url}<a href={h.url} target="_blank" rel="noopener noreferrer" title="Open the file as of its last change">{h.path}</a>{:else}{h.path}{/if}{#if !h.exists} <span class="muted">(deleted)</span>{/if}{#if churnSeriesNames.length > 1}<div class="muted small">{h.series}</div>{/if}</td>
+            <td class="path">{#if h.url}<a href={h.url} target="_blank" rel="noopener noreferrer" title={h.exists ? 'Open the file as of its last change' : 'No longer at this path: opens its last version'}>{h.path}</a>{:else}{h.path}{/if}{#if h.moved_to}<div class="muted small">moved {day(h.gone_at)} to {#if h.moved_url}<a href={h.moved_url} target="_blank" rel="noopener noreferrer">{h.moved_to}</a>{:else}{h.moved_to}{/if}</div>{:else if !h.exists} <span class="muted">(deleted{h.gone_at ? ` ${day(h.gone_at)}` : ''})</span>{/if}{#if churnSeriesNames.length > 1}<div class="muted small">{h.series}</div>{/if}</td>
             <td>{h.component}</td>
             <td class="num">{num(h.commits)}</td>
             <td class="num">{num(h.authors)}</td>
