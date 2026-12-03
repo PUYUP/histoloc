@@ -115,7 +115,9 @@ func (s *Store) LifeReport(ctx context.Context, project int64) (*LifeReport, err
 SELECT b.source_id, b.sha, b.day, b.lines,
        COALESCE((SELECT CASE WHEN p.author_bot THEN -1 WHEN p.ai_tools <> '{}' THEN 1 ELSE 0 END FROM churn_pairs p
                   WHERE p.source_id = b.source_id AND p.kind IN ('commit', 'side') AND p.snapshot_id IS NULL AND p.new_sha = b.sha AND NOT p.is_merge LIMIT 1), -1)
-  FROM line_births b WHERE b.source_id IN (`+src+`) ORDER BY 1, 2`)
+  FROM line_births b JOIN sources so ON so.id = b.source_id
+ WHERE b.source_id IN (`+src+`) AND (so.sample_since IS NULL OR b.day >= so.sample_since) -- the project may be younger than its repository
+ ORDER BY 1, 2`)
 	if err != nil {
 		return nil, err
 	}
