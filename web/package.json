@@ -6,7 +6,7 @@
     "dev": "vite dev",
     "build": "vite build",
     "check": "svelte-kit sync",
-    "test": "node --test src/lib/report.test.js"
+    "test": "node --test src/lib/report.test.js src/lib/refresh.test.js"
   },
   "devDependencies": {
     "@sveltejs/adapter-static": "^3.0.0",

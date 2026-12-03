@@ -2,6 +2,7 @@
   import Delta from '$lib/Delta.svelte';
   import { page } from '$app/state';
   import { api } from '$lib/api.js';
+  import { refreshState } from '$lib/refresh.js';
   import { KINDS, addKinds, docsAsLines, kindMetric, num, day, sumKinds } from '$lib/fmt.js';
   import LocChart from '$lib/LocChart.svelte';
   import ChurnChart from '$lib/ChurnChart.svelte';
@@ -212,14 +213,42 @@
     return () => es.close();
   });
 
+  let checking = $state(false);
+  let refreshSeq = 0; // leaving the project ends the wait
+  $effect(() => {
+    pid;
+    return () => { refreshSeq++; notice = ''; checking = false; };
+  });
   async function refresh() {
+    const seq = ++refreshSeq;
+    const id = pid;
     notice = '';
+    checking = true;
     try {
-      const r = await api.refresh(pid);
-      notice = r.queued ? `Checking ${r.queued} source(s) for new commits and tags…` : r.message;
+      const before = (await api.project(id)).sources;
+      const r = await api.refresh(id);
+      if (seq !== refreshSeq) return;
+      if (!r.queued) {
+        notice = r.message;
+      } else {
+        // a check often takes less time than the gap between two progress events, so ask for the result
+        let state = refreshState(before, before, r.queued);
+        notice = state.text;
+        while (!state.done) {
+          await new Promise((ok) => setTimeout(ok, 2000));
+          if (seq !== refreshSeq) return;
+          const now = await api.project(id).catch(() => null); // a lost connection: ask again
+          if (seq !== refreshSeq) return;
+          if (!now) continue;
+          state = refreshState(before, now.sources, r.queued);
+          notice = state.text;
+        }
+        load();
+      }
     } catch (e) {
-      notice = e.message;
+      if (seq === refreshSeq) notice = e.message;
     }
+    if (seq === refreshSeq) checking = false;
   }
 
   function toggle(k) {
@@ -249,9 +278,9 @@
       <h1>{project.name}</h1>
       <div class="muted">{project.description || project.slug}</div>
     </div>
-    <div class="actions"><a href="/report/{project.slug}">Report</a><a href="/compare?p={encodeURIComponent(project.slug)}">Compare</a><button onclick={refresh}>Refresh</button></div>
+    <div class="actions"><a href="/report/{project.slug}">Report</a><a href="/compare?p={encodeURIComponent(project.slug)}">Compare</a><button onclick={refresh} disabled={checking}>Refresh</button></div>
   </div>
-  {#if notice}<p class="muted">{notice}</p>{/if}
+  {#if notice}<p class="muted" role="status">{notice}</p>{/if}
 
   {#if jobs && (jobs.queued || jobs.running)}
     <div class="card progress">
