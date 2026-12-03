@@ -573,7 +573,7 @@
 
   <h2>Sources</h2>
   <div class="card">
-    <table>
+    <div class="wide"><table>
       <thead><tr><th>Series</th><th>Repository</th><th>Snapshots</th><th>Last checked</th></tr></thead>
       <tbody>
         {#each project.sources as s}
@@ -585,7 +585,7 @@
           </tr>
         {/each}
       </tbody>
-    </table>
+    </table></div>
   </div>
 {:else}
   <p class="muted">Loading…</p>
@@ -625,7 +625,7 @@
   .check { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--text-secondary); }
   .tagbot { font-size: 11px; color: var(--text-secondary); border: 1px solid var(--border); border-radius: 4px; padding: 0 4px; }
   .multiples { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }
-  .path { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; word-break: break-all; }
+  .path { min-width: 220px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; word-break: break-all; }
   @media (max-width: 800px) { .multiples { grid-template-columns: minmax(0, 1fr); } }
   @media (max-width: 700px) { .tiles { grid-template-columns: repeat(2, 1fr); } }
 </style>
