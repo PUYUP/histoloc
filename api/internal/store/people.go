@@ -29,7 +29,7 @@ func personID(key string) string {
 }
 
 // partCTE: everyone who took part in each commit of "c" - the author and every
-// Co-authored-by (as GitHub counts contributions). Lines stay with the author.
+// Co-authored-by (as GitHub counts contributions).
 // The AI filter is a fixed fragment chosen by a bool, never user text.
 func partCTE(f PeopleFilter) string {
 	ai := ""
@@ -116,6 +116,11 @@ func (s *Store) Contributors(ctx context.Context, project int64, f PeopleFilter,
 	if sortBy == "lines" {
 		order = "added + removed DESC, commits DESC"
 	}
+	// ours: lines belong to the author; with Myers, as on GitHub, to every co-author as well
+	credited := "FILTER (WHERE pf.is_author)"
+	if f.Myers {
+		credited = ""
+	}
 	out := &Contributors{People: []Contributor{}}
 	keys := []string{}
 	rows, err := s.DB.Query(ctx, `WITH `+commitsCTE(f)+partCTE(f)+`,
@@ -140,9 +145,9 @@ names AS (  -- the name a person used most often over ALL history, as author or 
 agg AS (
     SELECT pf.k, count(DISTINCT pf.id) commits,
            count(*) FILTER (WHERE pf.is_author) as_author, count(*) FILTER (WHERE NOT pf.is_author) as_co,
-           COALESCE(sum(l.a) FILTER (WHERE pf.is_author), 0)::bigint added,
-           COALESCE(sum(l.r) FILTER (WHERE pf.is_author), 0)::bigint removed,
-           COALESCE(sum(l.n) FILTER (WHERE pf.is_author), 0)::bigint net,
+           COALESCE(sum(l.a) `+credited+`, 0)::bigint added,
+           COALESCE(sum(l.r) `+credited+`, 0)::bigint removed,
+           COALESCE(sum(l.n) `+credited+`, 0)::bigint net,
            min(pf.committed_at) first, max(pf.committed_at) last
       FROM pf LEFT JOIN lines l ON l.pair_id = pf.id GROUP BY 1)
 SELECT agg.k, names.name, agg.k LIKE 'bot:%', agg.k LIKE 'ai:%', agg.commits, agg.as_author, agg.as_co, agg.added, agg.removed, agg.net,

@@ -410,7 +410,7 @@
     {#if people}
       <p class="muted small churn-sum">
         {num(people.total)} people · {num(people.commits)} commits{churnSeries !== 'all' ? ` · ${churnSeries}` : ''} · lines count {kindsText}
-        · a commit counts for its author and every co-author (like GitHub); lines are credited to the author
+        · a commit counts for its author and every co-author (like GitHub); {algo === 'myers' ? 'so do its lines' : 'lines are credited to the author'}
         · every non-merge commit, including those inside merged pull requests
       </p>
       <div class="scroll">

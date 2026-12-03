@@ -75,7 +75,7 @@ Verifikasi:
 - **Link akun GitHub:** dengan `GITHUB_TOKEN` (tanpa izin apa pun), API menanyakan ke GitHub akun pemilik sampai 3 commit per orang (`api/internal/accounts`). Yang dikirim hanya SHA commit publik, dan akun tidak pernah ditebak dari nama. Hasil disimpan di `github_accounts` dan dicek ulang setelah 30 hari.
 - **Bot** (`[bot]`, dependabot, github-actions, StyleCI, renovate, …) disembunyikan secara default.
 - **AI agent** (Amp `ampcode.com`, Claude `anthropic.com`, Copilot, Cursor, OpenHands, Codex, `(aider)`) diberi label "AI" dan **ditampilkan secara default** (sama seperti GitHub); bisa disembunyikan lewat toggle (`?ai=0`). Satu agent = satu email. AI agent dan bot tidak pernah digabung dengan identitas manusia.
-- **Commits = author atau co-author** (`Co-authored-by`), dihitung sekali per commit, sama seperti halaman contributors GitHub. Kolom "As author" dan "Co-authored" memberi rinciannya. Baris kode tetap dikreditkan ke author utama. Cocok dengan GitHub: laravel/rust-framework Taylor Otwell 1.979 vs 1.978 dan Amp 1.726 vs 1.725 (selisih 1 commit karena waktu sinkronisasi).
+- **Commits = author atau co-author** (`Co-authored-by`), dihitung sekali per commit, sama seperti halaman contributors GitHub. Kolom "As author" dan "Co-authored" memberi rinciannya. Baris kode dikreditkan ke author utama (Histogram), atau ke semua co-author juga seperti di GitHub (Myers). Cocok dengan GitHub: laravel/rust-framework Taylor Otwell 1.979 vs 1.978 dan Amp 1.726 vs 1.725 (selisih 1 commit karena waktu sinkronisasi).
 - **Hotspot:** file yang paling sering diubah (jumlah commit, jumlah orang, +/−), dari tabel `churn_files`.
 
 ## Hasil PoC (2 Des 2026, MacBook, koneksi rumah)
