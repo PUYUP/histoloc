@@ -18,6 +18,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5"
 
+	"histoloc/api/internal/auth"
 	"histoloc/api/internal/repourl"
 	"histoloc/api/internal/store"
 )
@@ -27,6 +28,10 @@ type Config struct {
 	RefreshCooldown time.Duration
 	SubmitPerHour   int
 	GitHubToken     string
+	PublicURL       string           // address visitors use, without trailing slash; needed for sign-in
+	Providers       []*auth.Provider // empty = nobody can sign in
+	AnonymousSubmit bool             // let visitors submit without signing in although they could
+	TrustedProxies  []string         // whose X-Forwarded-For is believed
 }
 
 type Server struct {
@@ -43,7 +48,16 @@ func New(st *store.Store, cfg Config, web fs.FS) *Server {
 
 func (s *Server) Router() *gin.Engine {
 	r := gin.New()
-	r.Use(gin.Recovery(), gin.LoggerWithConfig(gin.LoggerConfig{SkipPaths: []string{"/api/health"}}))
+	if err := r.SetTrustedProxies(s.Cfg.TrustedProxies); err != nil {
+		log.Fatalf("TRUSTED_PROXIES: %v", err)
+	}
+	// callbacks carry sign-in codes, which do not belong in a log
+	skip := []string{"/api/health", "/auth/github/callback", "/auth/gitlab/callback"}
+	r.Use(gin.Recovery(), gin.LoggerWithConfig(gin.LoggerConfig{SkipPaths: skip}), s.securityHeaders(), sameOrigin)
+
+	r.GET("/auth/:provider/login", s.signIn)
+	r.GET("/auth/:provider/callback", s.callback)
+	r.POST("/auth/logout", s.signOut)
 
 	api := r.Group("/api")
 	api.GET("/health", func(c *gin.Context) {
@@ -53,6 +67,10 @@ func (s *Server) Router() *gin.Engine {
 		}
 		c.JSON(200, gin.H{"ok": true})
 	})
+	api.GET("/session", s.session)
+	api.GET("/users/:provider/:login", s.profile)
+	api.DELETE("/me", s.deleteMe)
+	api.DELETE("/me/submissions/:id", s.removeSubmission)
 	api.GET("/projects", s.listProjects)
 	api.POST("/projects", s.submit)
 	api.GET("/resolve", s.resolve)
@@ -148,7 +166,7 @@ func (s *Server) churn(c *gin.Context) {
 		c.JSON(400, gin.H{"error": "bucket must be day, week, month, quarter or year"})
 		return
 	}
-	kinds := strings.Split(c.DefaultQuery("kinds", "src,tests,vendor,docs,other"), ",")
+	kinds := kindsParam(c)
 	count := c.DefaultQuery("count", "pr")
 	if count != "pr" && count != "commit" {
 		c.JSON(400, gin.H{"error": "count must be pr or commit"})
@@ -293,7 +311,7 @@ func periodStart(period string) (*time.Time, bool) {
 func peopleFilter(c *gin.Context) (store.PeopleFilter, string, bool) {
 	f := store.PeopleFilter{
 		Series: c.Query("series"),
-		Kinds:  strings.Split(c.DefaultQuery("kinds", "src,tests,vendor,docs,other"), ","),
+		Kinds:  kindsParam(c),
 		Bots:   c.Query("bots") == "1",
 		HideAI: c.Query("ai") == "0",
 		Myers:  c.Query("algo") == "myers",
@@ -309,15 +327,30 @@ func peopleFilter(c *gin.Context) (store.PeopleFilter, string, bool) {
 	return f, period, true
 }
 
+// kindsParam drops unknown and repeated kinds, so that every distinct answer has one cache entry.
+func kindsParam(c *gin.Context) []string {
+	asked := strings.Split(c.DefaultQuery("kinds", "src,tests,vendor,docs,other"), ",")
+	out := []string{}
+	for _, k := range []string{"src", "tests", "vendor", "docs", "other"} {
+		if slices.Contains(asked, k) {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+// limitParam allows a few fixed sizes only, for the same reason.
 func limitParam(c *gin.Context, def, max int) int {
 	n, err := strconv.Atoi(c.Query("limit"))
 	if err != nil || n <= 0 {
 		return def
 	}
-	if n > max {
-		return max
+	for _, size := range []int{10, 25, 50, 100} {
+		if n <= size {
+			return size
+		}
 	}
-	return n
+	return max
 }
 
 func (s *Server) contributors(c *gin.Context) {
@@ -424,11 +457,35 @@ func (s *Server) submit(c *gin.Context) {
 		c.JSON(400, gin.H{"error": err.Error()})
 		return
 	}
-	if pid, err := s.St.ProjectBySlug(c, repo.Slug()); err == nil {
-		c.JSON(200, gin.H{"id": pid, "slug": repo.Slug(), "created": false})
+	uid, err := s.user(c)
+	if err != nil {
+		fail(c, err)
 		return
 	}
-	if !s.limits.allow(c.ClientIP(), s.Cfg.SubmitPerHour, time.Hour) {
+	remember := func(pid int64) bool {
+		if uid == 0 {
+			return true
+		}
+		if err := s.St.AddSubmission(c, uid, pid); err != nil {
+			fail(c, err)
+			return false
+		}
+		return true
+	}
+	if pid, err := s.St.ProjectBySlug(c, repo.Slug()); err == nil {
+		if remember(pid) {
+			c.JSON(200, gin.H{"id": pid, "slug": repo.Slug(), "created": false})
+		}
+		return
+	}
+	who := "ip:" + c.ClientIP()
+	if uid != 0 {
+		who = fmt.Sprintf("user:%d", uid)
+	} else if s.submitNeedsLogin() {
+		c.JSON(401, gin.H{"error": "sign in to add a new repository", "login": true})
+		return
+	}
+	if !s.limits.allow("submit:"+who, s.Cfg.SubmitPerHour, time.Hour) {
 		c.JSON(429, gin.H{"error": fmt.Sprintf("limit is %d new repositories per hour", s.Cfg.SubmitPerHour)})
 		return
 	}
@@ -459,6 +516,9 @@ func (s *Server) submit(c *gin.Context) {
 	})
 	if err != nil {
 		fail(c, err)
+		return
+	}
+	if !remember(pid) {
 		return
 	}
 	c.JSON(map[bool]int{true: 201, false: 200}[created], gin.H{"id": pid, "slug": repo.Slug(), "created": created})
@@ -541,7 +601,7 @@ func (s *Server) events(c *gin.Context) {
 
 // spa serves the built frontend; unknown paths fall back to index.html (client-side routing).
 func (s *Server) spa(c *gin.Context) {
-	if strings.HasPrefix(c.Request.URL.Path, "/api/") {
+	if strings.HasPrefix(c.Request.URL.Path, "/api/") || strings.HasPrefix(c.Request.URL.Path, "/auth/") {
 		c.JSON(404, gin.H{"error": "not found"})
 		return
 	}
@@ -578,6 +638,13 @@ func (l *rateLimiter) allow(key string, n int, per time.Duration) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := time.Now()
+	if len(l.hits) > 10_000 { // forget visitors who are long gone
+		for k, v := range l.hits {
+			if len(v) == 0 || now.Sub(v[len(v)-1]) > per {
+				delete(l.hits, k)
+			}
+		}
+	}
 	kept := l.hits[key][:0]
 	for _, t := range l.hits[key] {
 		if now.Sub(t) < per {

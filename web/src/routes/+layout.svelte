@@ -1,10 +1,24 @@
 <script>
+  import { page } from '$app/state';
+  import Avatar from '$lib/Avatar.svelte';
+  import { session, loadSession, profilePath } from '$lib/session.svelte.js';
+
   let { children } = $props();
+  loadSession();
+  // come back to the page where "Sign in" was clicked
+  let here = $derived(page.url.pathname === '/login' ? '/' : page.url.pathname + page.url.search);
 </script>
 
 <header>
   <a href="/" class="brand">histoloc</a>
   <span class="tag">Historical Line of Code</span>
+  <nav>
+    {#if session.user}
+      <a class="me" href={profilePath(session.user)}><Avatar user={session.user} size={24} />{session.user.name}</a>
+    {:else if session.providers.length}
+      <a href="/login?next={encodeURIComponent(here)}">Sign in</a>
+    {/if}
+  </nav>
 </header>
 <main>{@render children()}</main>
 
@@ -76,6 +90,8 @@
     max-width: 1100px; margin: 0 auto; padding: 20px 24px 8px;
   }
   .brand { font-weight: 700; font-size: 20px; color: var(--text-primary); }
+  nav { margin-left: auto; align-self: center; font-size: 14px; }
+  .me { display: inline-flex; align-items: center; gap: 8px; color: var(--text-primary); }
   .tag { color: var(--text-secondary); font-size: 14px; }
   main { max-width: 1100px; margin: 0 auto; padding: 8px 24px 48px; }
 </style>

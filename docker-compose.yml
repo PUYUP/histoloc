@@ -34,6 +34,13 @@ services:
     environment:
       DATABASE_URL: postgres://histoloc:${POSTGRES_PASSWORD:-histoloc}@postgres:5432/histoloc
       GITHUB_TOKEN: ${GITHUB_TOKEN:-}          # raises GitHub API limit for submit checks
+      PUBLIC_URL: ${PUBLIC_URL:-}              # address visitors use; needed for sign-in
+      GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
+      GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
+      GITLAB_CLIENT_ID: ${GITLAB_CLIENT_ID:-}
+      GITLAB_CLIENT_SECRET: ${GITLAB_CLIENT_SECRET:-}
+      ANONYMOUS_SUBMIT: ${ANONYMOUS_SUBMIT:-}  # "true": new repositories also without signing in
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}    # whose X-Forwarded-For is believed, e.g. 172.16.0.0/12
       MAX_REPO_SIZE_MB: ${MAX_REPO_SIZE_MB:-2048}
       SUBMIT_PER_HOUR: ${SUBMIT_PER_HOUR:-5}
       REFRESH_COOLDOWN: ${REFRESH_COOLDOWN:-10m}

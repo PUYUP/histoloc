@@ -24,7 +24,8 @@ test-db:                 ## tests that need Postgres, in a throw-away container
 	trap 'docker stop histoloc-test-pg >/dev/null' EXIT; \
 	  until docker exec histoloc-test-pg psql -h 127.0.0.1 -U postgres -qc 'select 1' >/dev/null 2>&1; do sleep 1; done; \
 	  cat db/migrations/*.sql | docker exec -i histoloc-test-pg psql -U postgres -q -v ON_ERROR_STOP=1 && \
-	  cd scanner && TEST_DATABASE_URL=postgres://postgres:test@127.0.0.1:55432/postgres cargo test --release -- --ignored
+	  export TEST_DATABASE_URL=postgres://postgres:test@127.0.0.1:55432/postgres; \
+	  (cd api && go test -count=1 ./...) && cd scanner && cargo test --release -- --ignored
 
 up:                      ## whole stack in docker -> http://localhost:8080
 	docker compose up -d --build

@@ -78,6 +78,22 @@ Verifikasi:
 - **Commits = author atau co-author** (`Co-authored-by`), dihitung sekali per commit, sama seperti halaman contributors GitHub. Kolom "As author" dan "Co-authored" memberi rinciannya. Baris kode dikreditkan ke author utama (Histogram), atau ke semua co-author juga seperti di GitHub (Myers). Cocok dengan GitHub: laravel/rust-framework Taylor Otwell 1.979 vs 1.978 dan Amp 1.726 vs 1.725 (selisih 1 commit karena waktu sinkronisasi).
 - **Hotspot:** file yang paling sering diubah (jumlah commit, jumlah orang, +/−), dari tabel `churn_files`.
 
+## Login dan profil
+
+- **Penyedia:** GitHub dan GitLab.com (OAuth 2 + PKCE, `api/internal/auth`). Aktif kalau `PUBLIC_URL` dan `*_CLIENT_ID`/`*_CLIENT_SECRET` diisi di `.env`.
+- **Daftarkan aplikasinya:**
+  - GitHub → Settings → Developer settings → **GitHub Apps** → New. Callback URL `<PUBLIC_URL>/auth/github/callback`, matikan Webhook, tanpa izin apa pun. GitHub App dipilih (bukan OAuth App) supaya nanti bisa diberi izin baca per repo untuk repo privat.
+  - GitLab → Preferences → Applications. Redirect URI `<PUBLIC_URL>/auth/gitlab/callback`, scope `read_user`, Confidential.
+- **Yang disimpan:** ID akun, username, nama, dan URL foto. Tidak ada email. Access token dipakai sekali untuk membaca profil lalu dibuang. Sesi 30 hari; database hanya menyimpan hash cookie-nya.
+- **Satu user, dua akun:** akun kedua dihubungkan dari halaman profil. Akun tidak pernah digabung otomatis berdasarkan email atau nama.
+- **Profil** `/u/github/<username>` bersifat publik dan berisi repo yang di-submit. Pemiliknya bisa menghapus repo dari daftar atau menghapus akunnya (statistik repo tetap ada).
+- **Submit repo baru wajib login** kalau login aktif, kecuali `ANONYMOUS_SUBMIT=true`. Membaca selalu tanpa login.
+- **Pengamanan:** cookie `__Host-` HttpOnly SameSite=Lax, penolakan permintaan lintas situs, CSP dengan hash skrip, HSTS, dan maksimal 3 kueri statistik berat bersamaan.
+
+### Go public lewat Cloudflare Tunnel
+
+Arahkan hostname tunnel ke `http://localhost:8080`, lalu isi `.env`: `PUBLIC_URL=https://<hostname>`, `TRUSTED_PROXIES=172.16.0.0/12`, dan `API_PORT=127.0.0.1:8080` supaya API hanya bisa dicapai lewat tunnel. Dengan `TRUSTED_PROXIES` terisi, port 8080 tidak boleh terbuka langsung, karena header alamat IP bisa dipalsukan.
+
 ## Hasil PoC (2 Des 2026, MacBook, koneksi rumah)
 
 | Pengukuran | Hasil |
@@ -107,7 +123,7 @@ Kesimpulan: Chromium muat di VPS 2 vCPU / 4 GB / 60 GB. Bottleneck-nya bandwidth
 2. **Biaya inkremental antar milestone Chromium belum diukur**: `make poc-chromium-two`.
 3. `tree_entries` berkedalaman terbatas (untuk treemap/diff antar tag) belum ada.
 4. Churn Chromium belum aktif (`sources.churn = false`). Mirror-nya muat (5,4 GB) dan `diff-tree` cepat; yang mahal adalah mengunduh isi file yang berubah: perkiraan kasar ±80 GB untuk seluruh sejarah, ±12 GB untuk satu tahun. Batas RAM scanner perlu di atas 1,5 GB saat mirror dibuat.
-5. Belum ada login (GitHub OAuth). Rate limit submit masih per IP di memori.
+5. Rate limit submit masih di memori (per user, atau per IP tanpa login). Ukuran repo di luar GitHub tidak bisa dicek sebelum di-clone.
 6. Repo privat belum didukung (fase 2).
 7. File di atas 5 MB tetap terunduh tapi dihitung 0 baris. File tanpa ekstensi yang bergantung pada shebang tidak terdeteksi bahasanya.
 8. Admin UI untuk source kurasi belum ada (sementara lewat SQL).

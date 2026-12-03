@@ -1,11 +1,13 @@
 <script>
   import { goto } from '$app/navigation';
+  import { page } from '$app/state';
+  import { session } from '$lib/session.svelte.js';
   import { api } from '$lib/api.js';
   import { metricOf, num, day } from '$lib/fmt.js';
 
   let projects = $state([]);
   let error = $state('');
-  let url = $state('');
+  let url = $state(page.url.searchParams.get('url') ?? ''); // filled in again after signing in
   let busy = $state(false);
 
   $effect(() => {
@@ -20,6 +22,7 @@
       const r = await api.submit(url);
       goto(`/p/${r.slug}`);
     } catch (err) {
+      if (err.login) return goto(`/login?next=${encodeURIComponent('/?url=' + encodeURIComponent(url))}`);
       error = err.message;
     } finally {
       busy = false;
@@ -37,6 +40,7 @@
     <button class="primary" disabled={busy}>{busy ? 'Checking…' : 'Count it'}</button>
   </form>
   {#if error}<p class="err">{error}</p>{/if}
+  {#if session.submit_needs_login && !session.user}<p class="muted small hint">Adding a new repository needs a free sign-in. Reading does not.</p>{/if}
 </section>
 
 <h2>Projects</h2>
@@ -73,5 +77,6 @@
     border: 1px solid var(--border); background: var(--surface-0); color: var(--text-primary);
   }
   .err { color: var(--danger); margin: 10px 0 0; }
+  .hint { margin: 10px 0 0; }
   .small { font-size: 12px; }
 </style>

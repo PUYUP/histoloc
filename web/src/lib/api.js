@@ -1,11 +1,16 @@
 async function req(path, opts = {}) {
   const res = await fetch(path, { headers: { 'content-type': 'application/json' }, ...opts });
   const body = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(body.error ?? res.statusText);
+  if (!res.ok) throw Object.assign(new Error(body.error ?? res.statusText), { login: body.login === true });
   return body;
 }
 
 export const api = {
+  session: () => req('/api/session'),
+  signOut: () => req('/auth/logout', { method: 'POST' }),
+  profile: (provider, login) => req(`/api/users/${encodeURIComponent(provider)}/${encodeURIComponent(login)}`),
+  removeSubmission: (id) => req(`/api/me/submissions/${id}`, { method: 'DELETE' }),
+  deleteMe: () => req('/api/me', { method: 'DELETE' }),
   projects: () => req('/api/projects'),
   resolve: (slug) => req(`/api/resolve?slug=${encodeURIComponent(slug)}`),
   project: (id) => req(`/api/projects/${id}`),

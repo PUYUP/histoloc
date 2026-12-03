@@ -7,12 +7,14 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
 	"net/http"
 
 	"histoloc/api/internal/accounts"
+	"histoloc/api/internal/auth"
 	"histoloc/api/internal/server"
 	"histoloc/api/internal/store"
 	"histoloc/api/web"
@@ -57,7 +59,27 @@ func main() {
 		webFS = os.DirFS(d)
 	}
 
+	publicURL := strings.TrimRight(os.Getenv("PUBLIC_URL"), "/")
+	var providers []*auth.Provider
+	if id, secret := os.Getenv("GITHUB_CLIENT_ID"), os.Getenv("GITHUB_CLIENT_SECRET"); id != "" && secret != "" {
+		providers = append(providers, auth.GitHub(id, secret))
+	}
+	if id, secret := os.Getenv("GITLAB_CLIENT_ID"), os.Getenv("GITLAB_CLIENT_SECRET"); id != "" && secret != "" {
+		providers = append(providers, auth.GitLab(id, secret))
+	}
+	if len(providers) > 0 && !strings.HasPrefix(publicURL, "http") {
+		log.Fatal("sign-in needs PUBLIC_URL, e.g. https://histoloc.example.com")
+	}
+	if len(providers) == 0 {
+		log.Print("sign-in is off: no GITHUB_CLIENT_ID or GITLAB_CLIENT_ID with its secret")
+	}
+	proxies := strings.FieldsFunc(os.Getenv("TRUSTED_PROXIES"), func(r rune) bool { return r == ',' || r == ' ' })
+
 	srv := server.New(st, server.Config{
+		PublicURL:       publicURL,
+		Providers:       providers,
+		AnonymousSubmit: os.Getenv("ANONYMOUS_SUBMIT") == "true",
+		TrustedProxies:  proxies,
 		MaxRepoSizeMB:   int64(envInt("MAX_REPO_SIZE_MB", 2048)),
 		RefreshCooldown: envDur("REFRESH_COOLDOWN", 10*time.Minute),
 		SubmitPerHour:   envInt("SUBMIT_PER_HOUR", 5),

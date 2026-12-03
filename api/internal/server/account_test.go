@@ -1,0 +1,278 @@
+package server
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/cookiejar"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"strings"
+	"testing"
+	"testing/fstest"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/jackc/pgx/v5"
+
+	"histoloc/api/internal/auth"
+	"histoloc/api/internal/store"
+)
+
+func TestLocalPath(t *testing.T) {
+	for in, want := range map[string]string{
+		"/p/x?a=1": "/p/x?a=1", "": "/", "//evil.example": "/", "https://evil.example": "/", "/\\evil.example": "/",
+		"evil": "/", "/auth/github/login": "/", "/a\r\nSet-Cookie: x": "/", "javascript:alert(1)": "/",
+	} {
+		if got := localPath(in); got != want {
+			t.Errorf("%q: got %q", in, got)
+		}
+	}
+}
+
+// fakeProvider plays GitHub or GitLab: it signs in whoever "who" is and checks PKCE.
+type fakeProvider struct {
+	who       map[string]any
+	challenge map[string]string
+}
+
+func (f *fakeProvider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	switch r.URL.Path {
+	case "/authorize":
+		q := r.URL.Query()
+		code := fmt.Sprint("code", len(f.challenge))
+		f.challenge[code] = q.Get("code_challenge")
+		http.Redirect(w, r, q.Get("redirect_uri")+"?"+url.Values{"code": {code}, "state": {q.Get("state")}}.Encode(), 302)
+	case "/token":
+		_ = r.ParseForm()
+		sum := sha256.Sum256([]byte(r.Form.Get("code_verifier")))
+		if r.Form.Get("client_secret") != "secret" || f.challenge[r.Form.Get("code")] != base64.RawURLEncoding.EncodeToString(sum[:]) {
+			_, _ = io.WriteString(w, `{"error":"bad_verification_code"}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"access_token":"tok"}`)
+	case "/user":
+		if r.Header.Get("Authorization") != "Bearer tok" {
+			w.WriteHeader(401)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(f.who)
+	}
+}
+
+func testStore(t *testing.T) *store.Store {
+	base := os.Getenv("TEST_DATABASE_URL")
+	if base == "" {
+		t.Skip("needs TEST_DATABASE_URL (make test-db)")
+	}
+	ctx := context.Background()
+	admin, err := pgx.Connect(ctx, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := fmt.Sprintf("histoloc_go_%d", time.Now().UnixNano())
+	if _, err := admin.Exec(ctx, "CREATE DATABASE "+name); err != nil {
+		t.Fatal(err)
+	}
+	u, _ := url.Parse(base)
+	u.Path = "/" + name
+	st, err := store.Open(ctx, u.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		st.DB.Close()
+		_, _ = admin.Exec(ctx, "DROP DATABASE "+name)
+		_ = admin.Close(ctx)
+	})
+	if err := st.Migrate(ctx, "../../../db/migrations"); err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+func TestAccounts(t *testing.T) {
+	st := testStore(t)
+	gin.SetMode(gin.TestMode)
+	fake := &fakeProvider{challenge: map[string]string{}}
+	prov := httptest.NewServer(fake)
+	defer prov.Close()
+	mk := func(name string) *auth.Provider {
+		return &auth.Provider{Name: name, ClientID: "id", ClientSecret: "secret", AuthorizeURL: prov.URL + "/authorize", TokenURL: prov.URL + "/token", UserURL: prov.URL + "/user"}
+	}
+	index := `<html><script>boot()</script></html>`
+	srv := New(st, Config{SubmitPerHour: 5, Providers: []*auth.Provider{mk("github"), mk("gitlab")}}, fstest.MapFS{"index.html": {Data: []byte(index)}})
+	ts := httptest.NewUnstartedServer(nil)
+	ts.Start()
+	defer ts.Close()
+	srv.Cfg.PublicURL = ts.URL
+	ts.Config.Handler = srv.Router()
+
+	browser := func() *http.Client { j, _ := cookiejar.New(nil); return &http.Client{Jar: j} }
+	do := func(c *http.Client, method, path, body string, hdr ...string) (int, map[string]any, *http.Response) {
+		t.Helper()
+		req, _ := http.NewRequest(method, ts.URL+path, strings.NewReader(body))
+		for i := 0; i+1 < len(hdr); i += 2 {
+			req.Header.Set(hdr[i], hdr[i+1])
+		}
+		resp, err := c.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var m map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&m)
+		return resp.StatusCode, m, resp
+	}
+	landed := func(r *http.Response) string { return r.Request.URL.RequestURI() }
+	me := func(c *http.Client) any { _, m, _ := do(c, "GET", "/api/session", ""); return m["user"] }
+	ann := map[string]any{"id": 7, "login": "Ann", "name": "Ann A", "avatar_url": "https://x.example/a.png"}
+	annLab := map[string]any{"id": 99, "username": "ann.lab", "name": "", "avatar_url": nil}
+	bob := map[string]any{"id": 8, "login": "bob", "name": nil, "avatar_url": "javascript:alert(1)"}
+
+	// nobody signed in: reading works, adding a repository does not
+	a := browser()
+	if me(a) != nil {
+		t.Fatal("signed in without signing in")
+	}
+	if code, m, _ := do(a, "POST", "/api/projects", `{"url":"https://codeberg.org/o/r"}`); code != 401 || m["login"] != true {
+		t.Fatalf("anonymous submit: %d %v", code, m)
+	}
+
+	// sign in, return to the page we came from, never to another site
+	fake.who = ann
+	if _, _, r := do(a, "GET", "/auth/github/login?next=/p/x", ""); landed(r) != "/p/x" {
+		t.Fatalf("landed on %s", landed(r))
+	}
+	if _, _, r := do(browser(), "GET", "/auth/github/login?next=//evil.example/", ""); r.Request.URL.Host != strings.TrimPrefix(ts.URL, "http://") {
+		t.Fatalf("open redirect to %s", r.Request.URL)
+	}
+	if u := me(a).(map[string]any); u["name"] != "Ann A" || u["avatar_url"] != "https://x.example/a.png" {
+		t.Fatalf("user %v", u)
+	}
+
+	// submitting puts the project on the public profile; the profile shows no private data
+	code, m, _ := do(a, "POST", "/api/projects", `{"url":"https://codeberg.org/o/r"}`)
+	if code != 201 {
+		t.Fatalf("submit: %d %v", code, m)
+	}
+	pid := m["id"].(float64)
+	code, m, _ = do(browser(), "GET", "/api/users/github/ann", "")
+	if ps := m["projects"].([]any); code != 200 || len(ps) != 1 || m["me"] != false || ps[0].(map[string]any)["slug"] != "codeberg.org/o/r" {
+		t.Fatalf("profile: %d %v", code, m)
+	}
+
+	// connecting GitLab gives one user with two accounts
+	fake.who = annLab
+	do(a, "GET", "/auth/gitlab/login?link=1&next=/", "")
+	if ids := me(a).(map[string]any)["identities"].([]any); len(ids) != 2 {
+		t.Fatalf("identities %v", ids)
+	}
+	if _, m, _ := do(a, "GET", "/api/users/gitlab/ann.lab", ""); m["me"] != true {
+		t.Fatal("GitLab login leads to another user")
+	}
+	// an account of somebody else cannot be taken over, nor can a second GitHub account be added
+	fake.who = bob
+	b := browser()
+	do(b, "GET", "/auth/github/login", "")
+	if u := me(b).(map[string]any); u["name"] != "bob" || u["avatar_url"] != "" {
+		t.Fatalf("bob: %v", u)
+	}
+	if _, _, r := do(a, "GET", "/auth/github/login?link=1", ""); landed(r) != "/login?error=other_user" {
+		t.Fatalf("landed on %s", landed(r))
+	}
+	fake.who = map[string]any{"id": 1234, "login": "ann2"}
+	if _, _, r := do(a, "GET", "/auth/github/login?link=1", ""); landed(r) != "/login?error=second_account" {
+		t.Fatalf("landed on %s", landed(r))
+	}
+
+	// callback without our cookie (login CSRF), with a wrong state, or denied by the person
+	if _, _, r := do(browser(), "GET", "/auth/github/callback?code=code0&state=x", ""); landed(r) != "/login?error=expired" {
+		t.Fatalf("landed on %s", landed(r))
+	}
+	if code, _, _ := do(a, "GET", "/auth/nope/login", ""); code != 200 { // ends on the login page
+		t.Fatalf("unknown provider: %d", code)
+	}
+
+	// another website cannot act for a signed-in visitor
+	for _, h := range [][]string{{"Sec-Fetch-Site", "cross-site"}, {"Origin", "https://evil.example"}, {"Sec-Fetch-Site", "same-site"}} {
+		if code, _, _ := do(a, "DELETE", "/api/me", "", h...); code != 403 {
+			t.Fatalf("%v: %d", h, code)
+		}
+	}
+
+	// everyone removes only their own entries
+	do(b, "DELETE", fmt.Sprintf("/api/me/submissions/%.0f", pid), "")
+	if _, m, _ := do(a, "GET", "/api/users/github/ann", ""); len(m["projects"].([]any)) != 1 {
+		t.Fatal("bob removed ann's entry")
+	}
+	if code, _, _ := do(browser(), "DELETE", fmt.Sprintf("/api/me/submissions/%.0f", pid), ""); code != 401 {
+		t.Fatalf("anonymous removal: %d", code)
+	}
+	do(a, "DELETE", fmt.Sprintf("/api/me/submissions/%.0f", pid), "", "Origin", ts.URL)
+	if _, m, _ := do(a, "GET", "/api/users/github/ann", ""); len(m["projects"].([]any)) != 0 {
+		t.Fatal("entry not removed")
+	}
+
+	// a renamed account keeps its user; a copied cookie is worthless after signing out
+	fake.who = map[string]any{"id": 8, "login": "robert", "name": "Robert"}
+	do(b, "GET", "/auth/github/login", "")
+	if code, _, _ := do(b, "GET", "/api/users/github/bob", ""); code != 404 {
+		t.Fatal("old login still resolves")
+	}
+	u, _ := url.Parse(ts.URL)
+	stolen := browser()
+	stolen.Jar.SetCookies(u, b.Jar.Cookies(u))
+	if me(stolen) == nil {
+		t.Fatal("test setup: cookie not copied")
+	}
+	do(b, "POST", "/auth/logout", "")
+	if me(b) != nil || me(stolen) != nil {
+		t.Fatal("session survives signing out")
+	}
+
+	// deleting the account removes the person, not the project
+	if code, _, _ := do(a, "DELETE", "/api/me", ""); code != 200 || me(a) != nil {
+		t.Fatalf("delete: %d", code)
+	}
+	if code, _, _ := do(a, "GET", "/api/users/github/ann", ""); code != 404 {
+		t.Fatal("profile survives deletion")
+	}
+	if code, _, _ := do(a, "GET", "/api/resolve?slug=codeberg.org/o/r", ""); code != 200 {
+		t.Fatal("project deleted with its submitter")
+	}
+
+	// the page may run its own inline script and no other
+	_, _, r := do(a, "GET", "/", "")
+	sum := sha256.Sum256([]byte("boot()"))
+	if csp := r.Header.Get("Content-Security-Policy"); !strings.Contains(csp, "'sha256-"+base64.StdEncoding.EncodeToString(sum[:])+"'") ||
+		!strings.Contains(csp, "frame-ancestors 'none'") {
+		t.Fatalf("CSP %q", csp)
+	}
+}
+
+func TestClientIPIsNotForged(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ip := func(proxies []string) string {
+		srv := New(&store.Store{}, Config{TrustedProxies: proxies}, fstest.MapFS{})
+		r := srv.Router()
+		var got string
+		r.GET("/ip", func(c *gin.Context) { got = c.ClientIP() })
+		req := httptest.NewRequest("GET", "/ip", nil)
+		req.RemoteAddr = "172.18.0.1:5000"
+		req.Header.Set("X-Forwarded-For", "6.6.6.6, 203.0.113.9") // first entry invented by the client
+		r.ServeHTTP(httptest.NewRecorder(), req)
+		return got
+	}
+	if got := ip(nil); got != "172.18.0.1" {
+		t.Errorf("untrusted: %s", got)
+	}
+	if got := ip([]string{"172.16.0.0/12"}); got != "203.0.113.9" {
+		t.Errorf("behind proxy: %s", got)
+	}
+}

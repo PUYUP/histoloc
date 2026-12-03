@@ -20,6 +20,7 @@ type resultCache struct {
 	mu      sync.Mutex
 	entries map[string]*cacheEntry
 	calls   map[string]*cacheCall // computations in progress, shared by identical requests
+	slots   chan struct{}         // how many may run at once, so visitors cannot occupy the database
 }
 
 type compute func(ctx context.Context) (any, error)
@@ -47,7 +48,7 @@ const (
 )
 
 func newResultCache(stamp func(context.Context, int64) (string, bool, error)) *resultCache {
-	return &resultCache{stamp: stamp, minCost: time.Second, entries: map[string]*cacheEntry{}, calls: map[string]*cacheCall{}}
+	return &resultCache{stamp: stamp, minCost: time.Second, entries: map[string]*cacheEntry{}, calls: map[string]*cacheCall{}, slots: make(chan struct{}, 3)}
 }
 
 func (c *resultCache) get(ctx context.Context, project int64, key string, run compute) (any, error) {
@@ -74,6 +75,8 @@ func (c *resultCache) get(ctx context.Context, project int64, key string, run co
 }
 
 func (c *resultCache) compute(ctx context.Context, project int64, key string, run compute, call *cacheCall) {
+	c.slots <- struct{}{}
+	defer func() { <-c.slots }()
 	ctx, cancel := context.WithTimeout(ctx, computeTimeout)
 	defer cancel()
 	stamp, _, stampErr := c.stamp(ctx, project) // before the query: a change meanwhile counts as new

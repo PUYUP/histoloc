@@ -110,7 +110,13 @@ WITH done AS (
      WHERE sn.status = 'done'),
 latest AS (SELECT project_id, id, committed_at FROM done WHERE head OR rn = 1)`
 
+// ListProjects returns what the front page shows.
 func (s *Store) ListProjects(ctx context.Context) ([]ProjectSummary, error) {
+	return s.projects(ctx, "p.listed")
+}
+
+// projects summarises the projects matching a fixed SQL condition.
+func (s *Store) projects(ctx context.Context, where string, args ...any) ([]ProjectSummary, error) {
 	rows, err := s.DB.Query(ctx, latestCTE+`
 SELECT p.id, p.slug, p.name, p.description, p.curated,
        (SELECT count(*) FROM snapshots sn JOIN sources so ON so.id = sn.source_id WHERE so.project_id = p.id),
@@ -120,9 +126,9 @@ SELECT p.id, p.slug, p.name, p.description, p.curated,
   FROM projects p
   LEFT JOIN latest l ON l.project_id = p.id
   LEFT JOIN snapshot_stats st ON st.snapshot_id = l.id
- WHERE p.listed
+ WHERE `+where+`
  GROUP BY p.id
- ORDER BY p.curated DESC, p.name`)
+ ORDER BY p.curated DESC, p.name`, args...)
 	if err != nil {
 		return nil, err
 	}
