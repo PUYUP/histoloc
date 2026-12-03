@@ -18,6 +18,7 @@ scanner:
 test:
 	cd scanner && cargo test --release
 	cd api && go vet ./... && go test ./...
+	cd web && npm test
 
 test-db:                 ## tests that need Postgres, in a throw-away container
 	docker run -d --rm --name histoloc-test-pg -e POSTGRES_PASSWORD=test -p 127.0.0.1:55432:5432 postgres:17-alpine

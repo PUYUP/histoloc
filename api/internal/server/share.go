@@ -143,13 +143,16 @@ func (s *Server) metaFor(ctx context.Context, u *url.URL) pageMeta {
 	}
 	size := func(t *store.Timeline) string { return t.Name + " " + share.Comma(t.Latest.Code) }
 	switch {
-	case strings.HasPrefix(u.Path, "/p/"):
-		slug := strings.Trim(strings.TrimPrefix(u.Path, "/p/"), "/")
+	case strings.HasPrefix(u.Path, "/p/"), strings.HasPrefix(u.Path, "/report/"):
+		slug := strings.Trim(strings.TrimPrefix(strings.TrimPrefix(u.Path, "/report"), "/p"), "/")
 		if t, err := s.St.Headline(ctx, slug); err == nil {
 			m.title = fmt.Sprintf("%s: %s lines of code", t.Name, share.Comma(t.Latest.Code))
 			m.description = fmt.Sprintf("How %s grew to %s lines of code in %s files: size over time, code churn, contributors and hotspots.",
 				t.Name, share.Comma(t.Latest.Code), share.Comma(t.Latest.Files))
 			m.image = "/og/p/" + escapeSlug(slug) + ".png"
+			if strings.HasPrefix(u.Path, "/report/") {
+				m.title = t.Name + ": code report"
+			}
 		}
 	case u.Path == "/compare":
 		var names, sizes []string

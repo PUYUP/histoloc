@@ -1,6 +1,6 @@
 <script>
   import { num, short, day } from './fmt.js';
-  import { dateTicks, niceScale } from './ticks.js';
+  import StackedArea from './StackedArea.svelte';
 
   let { report, multi = false } = $props();
 
@@ -15,40 +15,10 @@
   let most = $derived((report?.cohorts ?? []).reduce((m, c) => (!m || c.today > m.today ? c : m), null));
 
   // ---- layers: an ordered scale, one hue from light (old) to dark (new)
-  const H = 300, M = { top: 10, right: 14, bottom: 28, left: 56 };
-  let W = $state(800);
-  let hover = $state(null);
-  let layers = $derived(report?.layers ?? []);
   let n = $derived(report?.cohorts.length ?? 0);
   const LOW = [132, 185, 249], HIGH = [15, 74, 150]; // both readable on light and dark ground
   const tint = (i) => `rgb(${LOW.map((l, c) => Math.round(l + (HIGH[c] - l) * (n > 1 ? i / (n - 1) : 1))).join(' ')})`;
-  let times = $derived(layers.map((l) => +new Date(l.at)));
-  let stacks = $derived(layers.map((l) => { let s = 0; return [0, ...l.lines.map((v) => (s += Math.max(0, v)))]; }));
-  let scale = $derived(niceScale(Math.max(1, ...stacks.map((s) => s.at(-1)))));
-  let iw = $derived(Math.max(100, W - M.left - M.right));
-  const ih = H - M.top - M.bottom;
-  const x = (t) => M.left + (times.length > 1 ? ((t - times[0]) / (times.at(-1) - times[0])) * iw : iw / 2);
-  const y = (v) => M.top + ih - (v / scale.top) * ih;
-  let yTicks = $derived(Array.from({ length: Math.round(scale.top / scale.step) + 1 }, (_, i) => i * scale.step));
-  let xTicks = $derived(dateTicks(times[0], times.at(-1), iw));
-  const area = (c) =>
-    stacks.map((s, i) => `${i ? 'L' : 'M'}${x(times[i]).toFixed(1)},${y(s[c + 1]).toFixed(1)}`).join('') +
-    stacks.map((s, i) => `L${x(times[i]).toFixed(1)},${y(s[c]).toFixed(1)}`).reverse().join('') + 'Z';
-  function onMove(e) {
-    const r = e.currentTarget.ownerSVGElement.getBoundingClientRect();
-    const t = times[0] + ((e.clientX - r.left - M.left) / iw) * (times.at(-1) - times[0]);
-    let best = 0;
-    times.forEach((v, i) => { if (Math.abs(v - t) < Math.abs(times[best] - t)) best = i; });
-    hover = best;
-  }
-  // in the tooltip: newest first, the many small old ones together
-  let tip = $derived.by(() => {
-    if (hover === null || !layers[hover]) return null;
-    const total = stacks[hover].at(-1);
-    const all = report.cohorts.map((c, i) => ({ label: c.label, i, v: layers[hover].lines[i] })).filter((r) => r.v > 0).reverse();
-    const rows = all.slice(0, 8), rest = all.slice(8).reduce((s, r) => s + r.v, 0);
-    return { total, rows, rest };
-  });
+  let series = $derived((report?.cohorts ?? []).map((c, i) => ({ label: c.label, color: tint(i), values: report.layers.map((l) => l.lines[i]) })));
 
   // ---- comparison
   let cmp = $derived.by(() => {
@@ -86,26 +56,7 @@
   </div>
 
   <div class="title">When today's code was written</div>
-  <div class="chart" bind:clientWidth={W}>
-    <svg width={W} height={H} role="img" aria-label="Lines of code over time by when they were written; the table below has the numbers">
-      {#each yTicks as v}
-        <line x1={M.left} x2={M.left + iw} y1={y(v)} y2={y(v)} class="grid" />
-        <text x={M.left - 8} y={y(v)} class="axis" text-anchor="end" dominant-baseline="middle">{short(v)}</text>
-      {/each}
-      {#each xTicks as tk}<text x={x(tk.t)} y={H - 8} class="axis" text-anchor="middle">{tk.label}</text>{/each}
-      {#each report.cohorts as c, i}<path d={area(i)} class="layer" style="fill: {tint(i)}" />{/each}
-      {#if tip}<line x1={x(times[hover])} x2={x(times[hover])} y1={M.top} y2={M.top + ih} class="cross" />{/if}
-      <rect x={M.left} y={M.top} width={iw} height={ih} fill="transparent" role="presentation" onmousemove={onMove} onmouseleave={() => (hover = null)} />
-    </svg>
-    {#if tip}
-      <div class="tip" style="left: {x(times[hover]) > W / 2 ? x(times[hover]) - 196 : x(times[hover]) + 12}px">
-        <div class="tip-h">{day(layers[hover].at)}</div>
-        {#each tip.rows as r}<div class="row"><i style="background: {tint(r.i)}"></i>{r.label}<b class="num">{num(r.v)}</b></div>{/each}
-        {#if tip.rest}<div class="row"><i></i>older<b class="num">{num(tip.rest)}</b></div>{/if}
-        <div class="row total">Total<b class="num">{num(tip.total)}</b></div>
-      </div>
-    {/if}
-  </div>
+  <StackedArea times={report.layers.map((l) => l.at)} {series} rest="older" label="Lines of code over time by when they were written; the table below has the numbers" />
 
   <div class="scroll">
     <table>
@@ -155,21 +106,7 @@
   .title { font-size: 13px; font-weight: 600; margin-bottom: 4px; }
   .ai { margin-top: 26px; font-size: 15px; }
   .verdict { margin: 2px 0 10px; }
-  .chart { position: relative; margin-bottom: 14px; }
-  .grid { stroke: var(--grid); stroke-width: 1; }
-  .axis { fill: var(--text-secondary); font-size: 11px; font-variant-numeric: tabular-nums; }
-  .layer { stroke: var(--surface-1); stroke-width: 1; stroke-linejoin: round; }
-  .cross { stroke: var(--text-primary); stroke-width: 1; }
   i { width: 10px; height: 10px; border-radius: 2px; display: inline-block; flex: none; }
-  .tip {
-    position: absolute; top: 16px; width: 182px; pointer-events: none; z-index: 1;
-    background: var(--surface-1); border: 1px solid var(--border); border-radius: 8px;
-    padding: 8px 10px; font-size: 12px; box-shadow: 0 4px 14px rgb(0 0 0 / .12);
-  }
-  .tip-h { font-weight: 600; margin-bottom: 4px; }
-  .row { display: flex; align-items: center; gap: 6px; padding: 1px 0; }
-  .row b { margin-left: auto; font-weight: 600; }
-  .total { border-top: 1px solid var(--border); margin-top: 3px; padding-top: 3px; }
   .scroll { overflow: auto; max-height: 420px; }
   .cmp { max-width: 820px; }
   .range { display: flex; align-items: center; gap: 12px; white-space: nowrap; }

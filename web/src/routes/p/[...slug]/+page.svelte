@@ -10,6 +10,7 @@
   import AIShare from '$lib/AIShare.svelte';
   import TeamRisk from '$lib/TeamRisk.svelte';
   import CodeLife from '$lib/CodeLife.svelte';
+  import Languages from '$lib/Languages.svelte';
 
   let pid = $state(null);
   let project = $state(null);
@@ -248,7 +249,7 @@
       <h1>{project.name}</h1>
       <div class="muted">{project.description || project.slug}</div>
     </div>
-    <div class="actions"><a href="/compare?p={encodeURIComponent(project.slug)}">Compare</a><button onclick={refresh}>Refresh</button></div>
+    <div class="actions"><a href="/report/{project.slug}">Report</a><a href="/compare?p={encodeURIComponent(project.slug)}">Compare</a><button onclick={refresh}>Refresh</button></div>
   </div>
   {#if notice}<p class="muted">{notice}</p>{/if}
 
@@ -307,6 +308,9 @@
       </div>
     {/if}
   </div>
+
+  <h2 class="part">Languages</h2>
+  <div class="card"><Languages {pid} /></div>
 
   <h2 class="part">Changes</h2>
   <div class="card options">

@@ -87,6 +87,8 @@ Hasil kueri statistik yang butuh 1 detik atau lebih (kontributor, aktivitas, hot
 
 ## Berbagi
 
+- **Laporan** `/report/<slug>` (`?lang=id|en`): satu dokumen untuk pembaca non-teknis, bisa dicetak atau disimpan sebagai PDF dari browser. Temuan dan ambang batasnya ada di `web/src/lib/report.js` (fungsi murni, diuji dengan `npm test`), dan ikut dijelaskan di laporannya. Hanya hal yang punya dasar yang ditandai risiko; sisanya informasi.
+- **Bahasa dari waktu ke waktu** (`/api/projects/:id/languages?count=own|all`): lima bahasa yang pernah punya porsi terbesar, selebihnya "Other".
 - **Badge README:** `/badge/<slug>.svg`, dengan `?metric=lines` (total baris) atau `?metric=growth` (30 hari). Markdown siap salin ada di bagian bawah halaman project.
 - **Perbandingan:** `/compare?p=<slug>&p=<slug>`, paling banyak 3 project (garis bisa bersilangan, dan hanya tiga warna pertama yang tetap terbedakan untuk semua orang). `from=start` menyejajarkan hari pertama, `count=own` hanya src + tests.
 - **Pratinjau link:** `/og/p/<slug>.png` dan `/og/compare.png?p=...` (1200×630, digambar di Go). Judul, deskripsi, dan tag Open Graph disisipkan ke `index.html` oleh API, karena perayap tidak menjalankan JavaScript. Butuh `PUBLIC_URL`.

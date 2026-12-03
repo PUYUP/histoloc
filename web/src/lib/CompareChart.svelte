@@ -3,9 +3,9 @@
   import { ageTicks, dateTicks, niceScale } from './ticks.js';
 
   /** timelines: up to three {name, slug, points: [{at, code, src, tests}]}; metric: 'code' | 'own' (source + tests) */
-  let { timelines = [], metric = 'code', fromStart = false } = $props();
+  let { timelines = [], metric = 'code', fromStart = false, height = 400 } = $props();
 
-  const H = 400;
+  let H = $derived(height);
   const M = { top: 14, right: 150, bottom: 30, left: 56 };
   const DAY = 86400000;
   let W = $state(800);
@@ -25,7 +25,7 @@
   let scale = $derived(niceScale(Math.max(1, ...all.map((p) => p.v))));
   let right = $derived(W < 620 ? 16 : M.right); // no room for names beside the lines: the legend has them
   let iw = $derived(Math.max(100, W - M.left - right));
-  const ih = H - M.top - M.bottom;
+  let ih = $derived(H - M.top - M.bottom);
   const x = (t) => M.left + (x1 === x0 ? iw / 2 : ((t - x0) / (x1 - x0)) * iw);
   const y = (v) => M.top + ih - (v / scale.top) * ih;
   let yTicks = $derived(Array.from({ length: Math.round(scale.top / scale.step) + 1 }, (_, i) => i * scale.step));

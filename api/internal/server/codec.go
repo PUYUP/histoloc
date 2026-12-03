@@ -31,6 +31,8 @@ func encodeResult(v any) (typ string, body []byte, err error) {
 		typ = "risk"
 	case *store.LifeReport:
 		typ = "life"
+	case *store.LanguageReport:
+		typ = "languages"
 	case []store.ActivityBucket:
 		typ = "activity"
 	case []store.Hotspot:
@@ -55,6 +57,9 @@ func decodeResult(typ string, body []byte) (any, error) {
 		return x.Contributors, x.Contributors.SetKeys(x.Keys)
 	case "churn":
 		x := new(store.ChurnSeries)
+		return x, json.Unmarshal(body, x)
+	case "languages":
+		x := new(store.LanguageReport)
 		return x, json.Unmarshal(body, x)
 	case "life":
 		x := new(store.LifeReport)

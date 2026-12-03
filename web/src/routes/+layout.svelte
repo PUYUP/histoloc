@@ -96,5 +96,15 @@
   .tag { color: var(--text-secondary); font-size: 14px; }
   nav { white-space: nowrap; }
   @media (max-width: 560px) { .tag { display: none; } }
+  @media print {
+    header { display: none; }
+    main { padding: 0; max-width: none; }
+    :global(:root) {
+      color-scheme: light; background: #fff;
+      --surface-0: #fff; --surface-1: #fff; --border: #d8d8d4; --grid: #e6e6e4; --text-primary: #191919; --text-secondary: #555;
+      --accent: #1b64be; --danger: #b71c1c; --series-1: #257de0; --series-2: #f47230; --series-3: #00b894; --diff-add: #1a7f37;
+    }
+    :global(body) { print-color-adjust: exact; -webkit-print-color-adjust: exact; }
+  }
   main { max-width: 1100px; margin: 0 auto; padding: 8px 24px 48px; }
 </style>

@@ -39,3 +39,22 @@ func TestCombine(t *testing.T) {
 		t.Errorf("thin: %d points, %v .. %v", len(s), s[0], s[len(s)-1])
 	}
 }
+
+func TestLanguages(t *testing.T) {
+	d := func(n int) moment { return moment{at: time.Date(2026, 1, n, 0, 0, 0, 0, time.UTC)} }
+	r := &LanguageReport{}
+	r.fill([]moment{d(1), d(2)}, []map[string]int64{
+		{"JavaScript": 100},
+		{"TypeScript": 900, "JavaScript": 50, "A": 10, "B": 9, "C": 8, "D": 7, "E": 6},
+	}, map[string]int64{"JavaScript": 100})
+	// replaced, but once everything: JavaScript leads; D and E are "Other"
+	if got := r.Languages; len(got) != 5 || got[0] != "JavaScript" || got[1] != "TypeScript" || got[4] != "C" {
+		t.Fatalf("languages %v", got)
+	}
+	if p := r.Points[1].Lines; p[0] != 50 || p[1] != 900 || p[5] != 7+6 {
+		t.Errorf("points %v", p)
+	}
+	if a := r.Today[0]; a.Language != "TypeScript" || *a.YearAgo != 0 || len(r.Today) != 7 {
+		t.Errorf("today %+v", r.Today)
+	}
+}

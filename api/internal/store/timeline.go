@@ -80,11 +80,18 @@ SELECT so.id, so.include_head, sn.kind = 'tag', COALESCE(sn.v_major, 0), COALESC
 	return t, rows.Err()
 }
 
-// combine adds up the repositories of a project at every date (points are in time order).
-//   - A repository counts with its latest known size from its first snapshot on.
+// moment is a project on a date: the latest snapshot of each of its repositories (indexes into
+// the points it was made from).
+type moment struct {
+	at      time.Time
+	members []int
+}
+
+// moments puts the repositories of a project together at every date (points are in time order).
+//   - A repository counts with its latest snapshot from its first one on.
 //   - One that does not track HEAD is a predecessor (Laravel 1-3) and ends where its successor begins.
 //   - Releases of an old branch published after a newer one are left out; they would zig-zag.
-func combine(ps []sourcePoint) []TimelinePoint {
+func moments(ps []sourcePoint) []moment {
 	var successor time.Time
 	for _, p := range ps {
 		if p.head {
@@ -92,10 +99,10 @@ func combine(ps []sourcePoint) []TimelinePoint {
 			break
 		}
 	}
-	last := map[int64]sourcePoint{}
+	last := map[int64]int{}
 	newest := map[int64][3]int32{}
-	out := []TimelinePoint{}
-	for _, p := range ps {
+	out := []moment{}
+	for i, p := range ps {
 		if !p.head && !successor.IsZero() && !p.At.Before(successor) {
 			continue
 		}
@@ -108,33 +115,49 @@ func combine(ps []sourcePoint) []TimelinePoint {
 		}
 		if p.head {
 			for id, l := range last {
-				if !l.head {
+				if !ps[l].head {
 					delete(last, id)
 				}
 			}
 		}
-		last[p.source] = p
-		sum := TimelinePoint{At: p.At}
+		last[p.source] = i
+		m := moment{at: p.At}
 		for _, l := range last {
-			sum.Code, sum.Src, sum.Tests = sum.Code+l.Code, sum.Src+l.Src, sum.Tests+l.Tests
+			m.members = append(m.members, l)
 		}
-		if n := len(out); n > 0 && out[n-1].At.Equal(sum.At) {
-			out[n-1] = sum
+		if n := len(out); n > 0 && out[n-1].at.Equal(m.at) {
+			out[n-1] = m
 		} else {
-			out = append(out, sum)
+			out = append(out, m)
 		}
+	}
+	return out
+}
+
+func combine(ps []sourcePoint) []TimelinePoint {
+	out := []TimelinePoint{}
+	for _, m := range moments(ps) {
+		sum := TimelinePoint{At: m.at}
+		for _, l := range m.members {
+			sum.Code, sum.Src, sum.Tests = sum.Code+ps[l].Code, sum.Src+ps[l].Src, sum.Tests+ps[l].Tests
+		}
+		out = append(out, sum)
 	}
 	return out
 }
 
 // thin keeps the last point of at most n equal spans of time, and the first point.
 func thin(ps []TimelinePoint, n int) []TimelinePoint {
+	return thinBy(ps, n, func(p TimelinePoint) time.Time { return p.At })
+}
+
+func thinBy[T any](ps []T, n int, at func(T) time.Time) []T {
 	if len(ps) <= n {
 		return ps
 	}
-	t0, span := ps[0].At, ps[len(ps)-1].At.Sub(ps[0].At)
-	slot := func(p TimelinePoint) int { return min(int(float64(p.At.Sub(t0))/float64(span)*float64(n-1)), n-2) }
-	out := []TimelinePoint{ps[0]}
+	t0, span := at(ps[0]), at(ps[len(ps)-1]).Sub(at(ps[0]))
+	slot := func(p T) int { return min(int(float64(at(p).Sub(t0))/float64(span)*float64(n-1)), n-2) }
+	out := []T{ps[0]}
 	for i, p := range ps {
 		if i == len(ps)-1 || slot(ps[i+1]) != slot(p) {
 			out = append(out, p)

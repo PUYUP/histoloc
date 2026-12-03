@@ -90,6 +90,7 @@ func (s *Server) Router() *gin.Engine {
 	api.GET("/projects/:id/ai", s.ai)
 	api.GET("/projects/:id/risk", s.risk)
 	api.GET("/projects/:id/life", s.life)
+	api.GET("/projects/:id/languages", s.languages)
 	api.GET("/projects/:id/events", s.events)
 	api.GET("/snapshots/:id", s.snapshot)
 
@@ -321,6 +322,9 @@ func (s *Server) warm(ctx context.Context, pid int64) error {
 	if _, err := s.lifeResult(ctx, pid); err != nil {
 		return err
 	}
+	if _, err := s.languagesResult(ctx, pid, true); err != nil {
+		return err
+	}
 	_, err = s.hotspotsResult(ctx, pid, f(), "all", 25)
 	return err
 }
@@ -442,6 +446,24 @@ func (s *Server) riskResult(ctx context.Context, pid int64) (any, error) {
 
 func (s *Server) lifeResult(ctx context.Context, pid int64) (any, error) {
 	return s.cache.get(ctx, pid, fmt.Sprintf("life|%d", pid), func(ctx context.Context) (any, error) { return s.St.LifeReport(ctx, pid) })
+}
+
+func (s *Server) languagesResult(ctx context.Context, pid int64, own bool) (any, error) {
+	return s.cache.get(ctx, pid, fmt.Sprintf("languages|%d|%t", pid, own), func(ctx context.Context) (any, error) { return s.St.LanguageReport(ctx, pid, own) })
+}
+
+// GET /api/projects/:id/languages?count=own|all
+func (s *Server) languages(c *gin.Context) {
+	pid, ok := id(c)
+	if !ok {
+		return
+	}
+	r, err := s.languagesResult(c.Request.Context(), pid, c.Query("count") != "all")
+	if err != nil {
+		fail(c, err)
+		return
+	}
+	c.JSON(200, r)
 }
 
 // GET /api/projects/:id/life
