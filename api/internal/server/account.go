@@ -304,6 +304,15 @@ func (s *Server) deleteMe(c *gin.Context) {
 
 // ---------------------------------------------------------------- protection
 
+// forceHTTPS sends visitors of the public address who came over plain HTTP to HTTPS. The proxy
+// in front says which one it was; requests without that header (health checks, LAN) pass.
+func (s *Server) forceHTTPS(c *gin.Context) {
+	if s.secure() && c.GetHeader("X-Forwarded-Proto") == "http" && strings.EqualFold("https://"+c.Request.Host, s.Cfg.PublicURL) {
+		c.Redirect(308, s.Cfg.PublicURL+c.Request.URL.RequestURI())
+		c.Abort()
+	}
+}
+
 // sameOrigin refuses state-changing requests that another website makes a visitor's browser send.
 func sameOrigin(c *gin.Context) {
 	switch c.Request.Method {

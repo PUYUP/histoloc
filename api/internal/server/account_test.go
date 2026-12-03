@@ -276,3 +276,21 @@ func TestClientIPIsNotForged(t *testing.T) {
 		t.Errorf("behind proxy: %s", got)
 	}
 }
+
+func TestPlainHTTPIsRedirected(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	srv := New(&store.Store{}, Config{PublicURL: "https://h.example"}, fstest.MapFS{"index.html": {Data: []byte("x")}})
+	r := srv.Router()
+	for _, c := range []struct{ host, proto, want string }{
+		{"h.example", "http", "https://h.example/p/x?a=1"}, {"h.example", "https", ""}, {"h.example", "", ""}, {"evil.example", "http", ""},
+	} {
+		req := httptest.NewRequest("GET", "/p/x?a=1", nil)
+		req.Host = c.host
+		req.Header.Set("X-Forwarded-Proto", c.proto)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if got := w.Header().Get("Location"); got != c.want {
+			t.Errorf("%v: %q", c, got)
+		}
+	}
+}
