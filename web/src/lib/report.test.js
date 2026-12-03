@@ -47,6 +47,9 @@ test('a main author who left', () => {
   d.risk.components[1] = comp('b', 1000, 900, 200);
   assert.equal(get(d, 'away').level, 'risk');
   assert.match(get(d, 'away').text, /"b"/);
+  // a trifle in a large project is not worth a warning
+  d.risk.components[0].lines = 100000;
+  assert.equal(get(d, 'away'), undefined);
 });
 
 test('activity', () => {

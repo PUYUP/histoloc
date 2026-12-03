@@ -12,12 +12,12 @@
       counts: (r, w) => (r + w === 0 ? 'Nothing in the statistics stands out as a risk.' : `${r ? `${r} ${r === 1 ? 'risk' : 'risks'}` : ''}${r && w ? ' and ' : ''}${w ? `${w} ${w === 1 ? 'point' : 'points'} to look into` : ''}, from the history of the code.`),
       grown: 'How it has grown', grownNote: 'Lines of code, without comments and blank lines.',
       tech: 'For your technical adviser', parts: 'Parts of the code and who wrote them', part: 'Part', main: 'Main author', share: 'Share', people: 'People', lastc: 'Last commit of main author',
-      hot: 'Files changed most often in the last 12 months', file: 'File', changes: 'Changes', partsNote: 'Source and test lines added in the last two years, at most 1,000 per change and part. The largest ten parts are shown.',
+      hot: 'Files changed most often in the last 12 months', file: 'File', changes: 'Changes', partsNote: 'Source and test lines added in the last two years of work, at most 1,000 per change and part. The largest ten parts are shown.',
       hotNote: 'A file that keeps changing is where work goes: the heart of the product, or something that never gets right.',
       limits: 'What this report cannot tell',
       limitsText: ['It is computed from the history of the code alone. Nobody has read the code.', 'It says nothing about quality, security, licences, the product or the people. Use it to decide what to ask, not as a verdict.',
         'Who wrote a part is not who understands it best: reviews, design and advice leave no trace in the code.'],
-      rules: `How points are marked: one person wrote two thirds of the recent code, or at least ${100 * RULES.onePerson}% of parts that make up half of it (risk); one person wrote a third, such parts make up a fifth, or fewer than three people wrote half of it (look into); the main author of a part has been away for ${RULES.awayDays} days; no change for ${RULES.idleDays} days; less than ${100 * RULES.fewTests}% tests.`,
+      rules: `How points are marked: one person wrote two thirds of the recent code, or at least ${100 * RULES.onePerson}% of parts that make up half of it (risk); one person wrote a third, such parts make up a fifth, or fewer than three people wrote half of it (look into); the main author of parts with at least ${100 * RULES.awayShare}% of it has been away for ${RULES.awayDays} days; no change for ${RULES.idleDays} days; less than ${100 * RULES.fewTests}% tests.`,
       made: 'Made with'
     },
     id: {
@@ -26,12 +26,12 @@
       counts: (r, w) => (r + w === 0 ? 'Tidak ada yang menonjol sebagai risiko dari statistiknya.' : `${r ? `${r} risiko` : ''}${r && w ? ' dan ' : ''}${w ? `${w} hal yang perlu dicek` : ''}, berdasarkan sejarah kodenya.`),
       grown: 'Pertumbuhannya', grownNote: 'Baris kode, tanpa komentar dan baris kosong.',
       tech: 'Untuk penasihat teknis Anda', parts: 'Bagian-bagian kode dan penulisnya', part: 'Bagian', main: 'Penulis utama', share: 'Porsi', people: 'Orang', lastc: 'Commit terakhir penulis utama',
-      hot: 'File yang paling sering diubah dalam 12 bulan terakhir', file: 'File', changes: 'Perubahan', partsNote: 'Baris kode dan pengujian yang ditambahkan dalam dua tahun terakhir, paling banyak 1.000 per perubahan per bagian. Yang ditampilkan sepuluh bagian terbesar.',
+      hot: 'File yang paling sering diubah dalam 12 bulan terakhir', file: 'File', changes: 'Perubahan', partsNote: 'Baris kode dan pengujian yang ditambahkan dalam dua tahun terakhir pengerjaannya, paling banyak 1.000 per perubahan per bagian. Yang ditampilkan sepuluh bagian terbesar.',
       hotNote: 'File yang terus berubah menunjukkan ke mana tenaga tercurah: bisa inti produknya, bisa juga bagian yang tidak pernah beres.',
       limits: 'Yang tidak bisa dijawab laporan ini',
       limitsText: ['Laporan ini dihitung dari sejarah kode saja. Tidak ada yang membaca isi kodenya.', 'Laporan ini tidak menilai kualitas, keamanan, lisensi, produk, atau orangnya. Gunakan untuk menentukan apa yang perlu ditanyakan, bukan sebagai vonis.',
         'Penulis sebuah bagian belum tentu orang yang paling memahaminya, karena ulasan, rancangan, dan saran tidak terekam di kode.'],
-      rules: `Cara menandai: satu orang menulis dua pertiga kode terbaru, atau paling sedikit ${100 * RULES.onePerson}% dari bagian-bagian yang mencakup separuhnya (risiko); satu orang menulis sepertiga, bagian seperti itu mencakup seperlima, atau kurang dari tiga orang menulis separuhnya (perlu dicek); penulis utama sebuah bagian tidak aktif ${RULES.awayDays} hari; tidak ada perubahan selama ${RULES.idleDays} hari; pengujian kurang dari ${100 * RULES.fewTests}%.`,
+      rules: `Cara menandai: satu orang menulis dua pertiga kode terbaru, atau paling sedikit ${100 * RULES.onePerson}% dari bagian-bagian yang mencakup separuhnya (risiko); satu orang menulis sepertiga, bagian seperti itu mencakup seperlima, atau kurang dari tiga orang menulis separuhnya (perlu dicek); penulis utama dari bagian yang mencakup paling sedikit ${100 * RULES.awayShare}% tidak aktif ${RULES.awayDays} hari; tidak ada perubahan selama ${RULES.idleDays} hari; pengujian kurang dari ${100 * RULES.fewTests}%.`,
       made: 'Dibuat dengan'
     }
   };

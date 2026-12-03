@@ -6,7 +6,7 @@
  * are stated in the report itself.
  */
 const DAY = 86400000;
-export const RULES = { onePerson: 0.8, riskShare: 0.5, watchShare: 0.2, topRisk: 2 / 3, topWatch: 1 / 3, awayDays: 180, idleDays: 90, fewTests: 0.1 };
+export const RULES = { onePerson: 0.8, riskShare: 0.5, watchShare: 0.2, topRisk: 2 / 3, topWatch: 1 / 3, awayDays: 180, awayShare: 0.02, idleDays: 90, fewTests: 0.1 };
 
 const T = {
   en: {
@@ -18,10 +18,10 @@ const T = {
       top: (v) => `${v.top} of the recent code was written by one person`,
       parts: (v) => `${v.share} of the recent code is in parts that only one person knows well`,
       spread: () => 'Knowledge is spread over several people',
-      text: (v, level) => `${v.name} wrote the most, ${v.top} of what was added in the last two years. ${v.one ? `${v.one} of ${v.all} parts were written at least 80% by a single person` : `No part was written at least 80% by a single person`}, and it takes ${v.half} ${v.half === '1' ? 'person' : 'people'} to make up half of the recent code. ${level === 'good' ? 'Nobody leaving would take most of the knowledge along.' : 'If that knowledge leaves, the others have to work it out from the code.'}`
+      text: (v, level) => `${v.name} wrote the most, ${v.top} of what was added in the last two years of work. ${v.one ? `${v.one} of ${v.all} parts were written at least 80% by a single person` : `No part was written at least 80% by a single person`}, and it takes ${v.half} ${v.half === '1' ? 'person' : 'people'} to make up half of the recent code. ${level === 'good' ? 'Nobody leaving would take most of the knowledge along.' : 'If that knowledge leaves, the others have to work it out from the code.'}`
     },
     peopleAsk: 'Who can take over each part, and when did they last work on it?',
-    away: (v) => [`${v.n === 1 ? 'One part has' : `${v.n} parts have`} lost their main author`, `The person who wrote most of ${v.names} has not contributed for at least 180 days. Questions about ${v.n === 1 ? 'it' : 'them'} may have no one to answer.`],
+    away: (v) => [`${v.n === 1 ? 'One part has lost its' : `${v.n} parts have lost their`} main author`, `The person who wrote most of ${v.names} has not contributed for at least 180 days. Questions about ${v.n === 1 ? 'it' : 'them'} may have no one to answer.`],
     awayAsk: 'Who answers for these parts today?',
     active: (v) => [`Work is going on`, `${v.commits} changes by ${v.people} ${v.people === '1' ? 'person' : 'people'} in the last 90 days; the latest is from ${v.last}.`],
     idle: (v) => [`No work for ${v.days} days`, `The latest change is from ${v.last}. That can mean finished, or abandoned; the code does not say which.`],
@@ -47,7 +47,7 @@ const T = {
       top: (v) => `${v.top} kode terbaru ditulis oleh satu orang`,
       parts: (v) => `${v.share} kode terbaru ada di bagian yang hanya dikuasai satu orang`,
       spread: () => 'Pengetahuan tersebar di beberapa orang',
-      text: (v, level) => `${v.name} menulis paling banyak, yaitu ${v.top} dari yang ditambahkan dalam dua tahun terakhir. ${v.one ? `${v.one} dari ${v.all} bagian ditulis paling sedikit 80% oleh satu orang` : 'Tidak ada bagian yang ditulis paling sedikit 80% oleh satu orang'}, dan separuh kode terbaru ditulis oleh ${v.half} orang. ${level === 'good' ? 'Siapa pun yang pergi tidak membawa sebagian besar pengetahuannya.' : 'Kalau pengetahuan itu pergi, yang lain harus mempelajarinya dari kode.'}`
+      text: (v, level) => `${v.name} menulis paling banyak, yaitu ${v.top} dari yang ditambahkan dalam dua tahun terakhir pengerjaannya. ${v.one ? `${v.one} dari ${v.all} bagian ditulis paling sedikit 80% oleh satu orang` : 'Tidak ada bagian yang ditulis paling sedikit 80% oleh satu orang'}, dan separuh kode terbaru ditulis oleh ${v.half} orang. ${level === 'good' ? 'Siapa pun yang pergi tidak membawa sebagian besar pengetahuannya.' : 'Kalau pengetahuan itu pergi, yang lain harus mempelajarinya dari kode.'}`
     },
     peopleAsk: 'Siapa yang bisa mengambil alih tiap bagian, dan kapan terakhir kali orang itu mengerjakannya?',
     away: (v) => [`${v.n} bagian kehilangan penulis utamanya`, `Orang yang paling banyak menulis ${v.names} sudah paling sedikit 180 hari tidak berkontribusi. Pertanyaan tentang bagian ini mungkin tidak ada yang bisa menjawab.`],
@@ -128,11 +128,12 @@ export function findings(d, lang = 'en') {
     const level = top >= RULES.topRisk || share >= RULES.riskShare ? 'risk' : top >= RULES.topWatch || share >= RULES.watchShare || d.risk.half < 3 ? 'watch' : 'good';
     const v = { name: first.name, top: pct(top), share: pct(share), one: one.length && num(one.length), all: num(comps.length), half: num(d.risk.half) };
     // what is worse goes into the title
-    const title = level === 'good' ? t.people.spread(v) : share > top ? t.people.parts(v) : t.people.top(v);
+    const title = level === 'good' ? t.people.spread(v) : top < RULES.topRisk && share > top ? t.people.parts(v) : t.people.top(v);
     add('people', level, [title, t.people.text(v, level)], level === 'good' ? null : t.peopleAsk);
     const newest = Math.max(...comps.map((c) => +new Date(c.last)));
     const away = comps.filter((c) => c.top[0].last && c.top[0].lines / c.lines >= 0.5 && (newest - +new Date(c.top[0].last)) / DAY > RULES.awayDays);
-    if (away.length) add('away', away.reduce((s, c) => s + c.lines, 0) / all >= RULES.watchShare ? 'risk' : 'watch', t.away({ n: away.length, names: join(away.slice(0, 3).map((c) => `"${c.component}"`)) }), t.awayAsk);
+    const awayShare = away.reduce((s, c) => s + c.lines, 0) / all;
+    if (awayShare >= RULES.awayShare) add('away', awayShare >= RULES.watchShare ? 'risk' : 'watch', t.away({ n: away.length, names: join(away.slice(0, 3).map((c) => `"${c.component}"`)) }), t.awayAsk);
   }
 
   // still worked on?
