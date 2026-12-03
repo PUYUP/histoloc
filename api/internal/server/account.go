@@ -334,9 +334,10 @@ func sameOrigin(c *gin.Context) {
 
 var inlineScript = regexp.MustCompile(`(?s)<script>(.*?)</script>`)
 
-// securityHeaders allows exactly the inline scripts of the built index.html.
+// securityHeaders allows exactly the inline scripts of the built index.html, and as the only
+// foreign script Cloudflare Web Analytics, which Cloudflare inserts into pages it proxies.
 func (s *Server) securityHeaders() gin.HandlerFunc {
-	scripts := "'self'"
+	scripts := "'self' https://static.cloudflareinsights.com"
 	if s.Web != nil {
 		if b, err := fs.ReadFile(s.Web, "index.html"); err == nil {
 			for _, m := range inlineScript.FindAllSubmatch(b, -1) {
@@ -346,6 +347,7 @@ func (s *Server) securityHeaders() gin.HandlerFunc {
 		}
 	}
 	csp := "default-src 'self'; script-src " + scripts + "; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; " +
+		"connect-src 'self' https://cloudflareinsights.com; " +
 		"object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
 	return func(c *gin.Context) {
 		c.Header("Content-Security-Policy", csp)

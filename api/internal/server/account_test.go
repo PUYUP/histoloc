@@ -251,7 +251,8 @@ func TestAccounts(t *testing.T) {
 	_, _, r := do(a, "GET", "/", "")
 	sum := sha256.Sum256([]byte("boot()"))
 	if csp := r.Header.Get("Content-Security-Policy"); !strings.Contains(csp, "'sha256-"+base64.StdEncoding.EncodeToString(sum[:])+"'") ||
-		!strings.Contains(csp, "frame-ancestors 'none'") {
+		!strings.Contains(csp, "frame-ancestors 'none'") || !strings.Contains(csp, "script-src 'self' https://static.cloudflareinsights.com 'sha256-") ||
+		strings.Contains(csp, "script-src 'self' 'unsafe-inline'") {
 		t.Fatalf("CSP %q", csp)
 	}
 }
