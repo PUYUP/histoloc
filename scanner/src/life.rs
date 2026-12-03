@@ -390,6 +390,27 @@ mod tests {
 
     /// Everything that makes this hard, and `git blame` as the judge.
     #[test]
+    fn names_follow_moves() {
+        let history: Vec<Vec<(&str, &str)>> = vec![
+            vec![("a", "lib/a"), ("x", "y")],
+            vec![("y", "x")],                         // and back: x is still x
+            vec![("lib/a", "src/a"), ("b", "c")],
+            vec![("p", "q"), ("q", "p")],             // swapped, both names in use
+            vec![("c", "old/c"), ("stub", "kept")],   // old/c is deleted later
+            vec![("stub", "final")],                  // the name was used twice, the last move counts
+        ];
+        let alive = ["src/a", "x", "p", "q", "kept", "final"];
+        let names = current_names(
+            history.len(),
+            &|i| Ok(history[i].iter().map(|(o, n)| (o.to_string(), n.to_string())).collect()),
+            &|p| alive.contains(&p),
+        )
+        .unwrap();
+        let names: Vec<(&str, &str)> = names.iter().map(|(o, n)| (o.as_str(), n.as_str())).collect();
+        assert_eq!(names, [("a", "src/a"), ("b", "old/c"), ("c", "old/c"), ("lib/a", "src/a"), ("stub", "final"), ("y", "x")]);
+    }
+
+    #[test]
     fn origins_match_git_blame() {
         let dir = std::env::temp_dir().join(format!("histoloc-life-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -459,6 +480,33 @@ mod tests {
         assert_eq!(life.deaths[&(topic, 19)], 6);
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// Old name -> today's name (or the last one) of every file that was moved. `renames(i)` gives the
+/// renames of commit i against its first parent, `exists` tells which names are in use at the head:
+/// those speak for the file that has them now. Walks backwards, so the name a file was moved to is
+/// already resolved; when a name was given up several times, the last time counts.
+pub fn current_names(
+    commits: usize,
+    renames: &dyn Fn(usize) -> Result<Vec<(String, String)>>,
+    exists: &dyn Fn(&str) -> bool,
+) -> Result<Vec<(String, String)>> {
+    let mut now: HashMap<String, String> = HashMap::new();
+    for i in (0..commits).rev() {
+        // all of one commit together: two files may swap names
+        let moved: Vec<(String, String)> = renames(i)?
+            .into_iter()
+            .filter(|(old, new)| old != new && !now.contains_key(old))
+            .map(|(old, new)| {
+                let last = if exists(&new) { new } else { now.get(&new).cloned().unwrap_or(new) };
+                (old, last)
+            })
+            .collect();
+        now.extend(moved);
+    }
+    let mut v: Vec<_> = now.into_iter().filter(|(old, last)| old != last && !exists(old)).collect();
+    v.sort();
+    Ok(v)
 }
 
 /// Compare with `git blame` at the head on up to `files` files: (lines that agree, lines compared).

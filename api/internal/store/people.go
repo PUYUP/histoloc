@@ -282,6 +282,7 @@ type Hotspot struct {
 	GoneAt   *time.Time `json:"gone_at,omitempty"`   // when it was deleted or moved
 	MovedTo  string     `json:"moved_to,omitempty"`  // its new path, when that is clear
 	MovedURL string     `json:"moved_url,omitempty"` // current version there
+	Former   []string   `json:"former,omitempty"`    // names it had before, counted in
 }
 
 // movedRule decides whether the new file m took over the content of l.path, in the change "big"
@@ -299,21 +300,28 @@ func (s *Store) Hotspots(ctx context.Context, project int64, f PeopleFilter, lim
 		return nil, err
 	}
 	rows, err := s.DB.Query(ctx, `WITH `+commitsCTE(f)+partCTE(f)+`,
-files AS (
-    SELECT so.series, cf.path, max(cf.component) component, count(DISTINCT cf.pair_id) commits,
+files AS (  -- a file that was moved counts under the name it has now, with everything before the move
+    SELECT so.id source_id, so.series, COALESCE(fn.now_path, cf.path) path,
+           (array_agg(cf.component ORDER BY c.committed_at DESC, fn.path NULLS FIRST))[1] component,
+           count(DISTINCT cf.pair_id) commits,
            sum(cf.lines_added)::bigint added, sum(cf.lines_removed)::bigint removed,
            max(c.committed_at) last,
-           (array_agg(cf.status ORDER BY c.committed_at DESC))[1] last_status
+           (array_agg(cf.status ORDER BY c.committed_at DESC, fn.path NULLS FIRST))[1] last_status
       FROM c JOIN `+filesTable(f)+` cf ON cf.pair_id = c.id
       JOIN churn_pairs p ON p.id = c.id JOIN sources so ON so.id = p.source_id
+      LEFT JOIN file_names fn ON fn.source_id = p.source_id AND fn.path = cf.path AND fn.source_id IN (`+f.src+`)
      WHERE (CASE WHEN cf.kind IN ('src', 'tests', 'vendor', 'docs') THEN cf.kind ELSE 'other' END) = ANY($5)
-     GROUP BY so.series, cf.path
+     GROUP BY so.id, so.series, COALESCE(fn.now_path, cf.path)
      ORDER BY count(DISTINCT cf.pair_id) DESC, sum(cf.lines_added) + sum(cf.lines_removed) DESC LIMIT $6),
+names AS (  -- every name of the top files
+    SELECT source_id, path, path any_path FROM files
+    UNION ALL
+    SELECT f.source_id, f.path, fn.path FROM files f JOIN file_names fn ON fn.source_id = f.source_id AND fn.now_path = f.path),
 people AS (  -- authors and co-authors who touched each of the top files
-    SELECT so.series, cf.path, count(DISTINCT pf.k) n
+    SELECT so.series, n.path, count(DISTINCT pf.k) n
       FROM pf JOIN `+filesTable(f)+` cf ON cf.pair_id = pf.id
       JOIN churn_pairs p ON p.id = pf.id JOIN sources so ON so.id = p.source_id
-     WHERE (so.series, cf.path) IN (SELECT series, path FROM files)
+      JOIN names n ON n.source_id = p.source_id AND n.any_path = cf.path
      GROUP BY 1, 2),
 latest AS (  -- the last change on the main line by anyone, whatever the filter: that version is the current one
     SELECT DISTINCT ON (so.series, cf.path) so.series, cf.path, so.id source_id, p.id pair_id, r.url, so.path_prefixes, cf.status, p.committed_at,
@@ -348,7 +356,8 @@ SELECT f.series, f.path, f.component, f.commits, COALESCE(pe.n, 0), f.added, f.r
                AND sn.committed_at >= l.committed_at ORDER BY sn.committed_at LIMIT 1),
            (SELECT sn.metrics->>'prefix' FROM snapshots sn WHERE sn.source_id = l.source_id AND sn.metrics->>'prefix' IS NOT NULL
                AND sn.committed_at < l.committed_at ORDER BY sn.committed_at DESC LIMIT 1)) END, ''),
-       CASE WHEN l.status = 'D' THEN COALESCE(m.moved_at, l.committed_at) END, COALESCE(m.to_path, ''), m.to_sha
+       CASE WHEN l.status = 'D' THEN COALESCE(m.moved_at, l.committed_at) END, COALESCE(m.to_path, ''), m.to_sha,
+       ARRAY(SELECT n.any_path FROM names n WHERE n.source_id = f.source_id AND n.path = f.path AND n.any_path <> f.path ORDER BY 1)
   FROM files f LEFT JOIN people pe USING (series, path) LEFT JOIN latest l USING (series, path) LEFT JOIN moved m USING (series, path)
  ORDER BY f.commits DESC, f.added + f.removed DESC`,
 		project, f.Since, f.Series, f.Bots, f.Kinds, limit)
@@ -360,7 +369,7 @@ SELECT f.series, f.path, f.component, f.commits, COALESCE(pe.n, 0), f.added, f.r
 		var repo, prefix string
 		var sha, movedSHA []byte
 		err := r.Scan(&h.Series, &h.Path, &h.Component, &h.Commits, &h.Authors, &h.Added, &h.Removed, &h.Last, &h.Exists, &repo, &sha, &prefix,
-			&h.GoneAt, &h.MovedTo, &movedSHA)
+			&h.GoneAt, &h.MovedTo, &movedSHA, &h.Former)
 		link := func(sha []byte, path string) string {
 			if repo == "" || len(sha) == 0 {
 				return ""

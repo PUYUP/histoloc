@@ -411,6 +411,15 @@ impl Worker {
             },
             &life::is_code,
         )?;
+        let names = life::current_names(
+            commits.len(),
+            &|i| {
+                let Some(e) = edits.get(&(commits[i].sha, 0)) else { return Ok(Vec::new()) };
+                let files: Vec<life::FileEdit> = serde_json::from_str(e)?;
+                Ok(files.into_iter().filter_map(|f| Some((f.old?, f.new?))).collect())
+            },
+            &|p| life.head.contains_key(p),
+        )?;
         drop(edits);
 
         let day = |t: i64| DateTime::from_timestamp(t, 0).map(|d| d.date_naive()).ok_or_else(|| anyhow!("commit date out of range"));
@@ -438,6 +447,13 @@ impl Worker {
                     &part.iter().map(|d| d.1).collect::<Vec<_>>(),
                     &part.iter().map(|d| d.2).collect::<Vec<_>>(),
                 ],
+            )?;
+        }
+        tx.execute("DELETE FROM file_names WHERE source_id = $1", &[&sid])?;
+        for part in names.chunks(20_000) {
+            tx.execute(
+                "INSERT INTO file_names (source_id, path, now_path) SELECT $1, p, n FROM unnest($2::text[], $3::text[]) AS t(p, n)",
+                &[&sid, &part.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), &part.iter().map(|x| x.1.as_str()).collect::<Vec<_>>()],
             )?;
         }
         tx.execute("UPDATE sources SET life_head = $2, life_day = $3 WHERE id = $1", &[&sid, &head.sha.as_slice(), &day(head.time)?])?;
