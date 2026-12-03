@@ -135,7 +135,7 @@ func (s *Server) series(c *gin.Context) {
 	c.JSON(200, pts)
 }
 
-// GET /api/projects/:id/churn?bucket=week&kinds=src,tests
+// GET /api/projects/:id/churn?bucket=week&kinds=src,tests&count=pr|commit
 func (s *Server) churn(c *gin.Context) {
 	pid, ok := id(c)
 	if !ok {
@@ -149,7 +149,12 @@ func (s *Server) churn(c *gin.Context) {
 		return
 	}
 	kinds := strings.Split(c.DefaultQuery("kinds", "src,tests,vendor,docs,other"), ",")
-	ch, err := s.churnResult(c.Request.Context(), pid, bucket, kinds)
+	count := c.DefaultQuery("count", "pr")
+	if count != "pr" && count != "commit" {
+		c.JSON(400, gin.H{"error": "count must be pr or commit"})
+		return
+	}
+	ch, err := s.churnResult(c.Request.Context(), pid, bucket, kinds, count == "commit")
 	if err != nil {
 		fail(c, err)
 		return
@@ -160,11 +165,11 @@ func (s *Server) churn(c *gin.Context) {
 // The four statistics below go through the cache. Keys are built from the parsed parameters;
 // the start of the period is worked out on every (re)computation.
 
-func (s *Server) churnResult(ctx context.Context, pid int64, bucket string, kinds []string) (any, error) {
+func (s *Server) churnResult(ctx context.Context, pid int64, bucket string, kinds []string, perCommit bool) (any, error) {
 	slices.Sort(kinds)
-	key := fmt.Sprintf("churn|%d|%s|%q", pid, bucket, kinds)
+	key := fmt.Sprintf("churn|%d|%s|%q|%t", pid, bucket, kinds, perCommit)
 	return s.cache.get(ctx, pid, key, func(ctx context.Context) (any, error) {
-		return s.St.Churn(ctx, pid, bucket, kinds)
+		return s.St.Churn(ctx, pid, bucket, kinds, perCommit)
 	})
 }
 
@@ -239,7 +244,7 @@ func (s *Server) warm(ctx context.Context, pid int64) error {
 		bucket = "month"
 	}
 	f := func() store.PeopleFilter { return store.PeopleFilter{Kinds: []string{"src", "tests"}} }
-	if _, err := s.churnResult(ctx, pid, bucket, f().Kinds); err != nil {
+	if _, err := s.churnResult(ctx, pid, bucket, f().Kinds, false); err != nil {
 		return err
 	}
 	if _, err := s.contributorsResult(ctx, pid, f(), "all", "commits", 25); err != nil {

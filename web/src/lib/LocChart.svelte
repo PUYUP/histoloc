@@ -93,9 +93,9 @@
       const ticks = [];
       const a = new Date(t0);
       if (u.months === 0) {
-        // weeks: start at the next Monday
+        // weeks: start at the next Sunday
         let t = Date.UTC(a.getUTCFullYear(), a.getUTCMonth(), a.getUTCDate());
-        t += ((8 - new Date(t).getUTCDay()) % 7 || 7) * DAY;
+        t += (7 - new Date(t).getUTCDay()) * DAY;
         for (; t <= t1; t += 7 * DAY) ticks.push(t);
       } else {
         let y = a.getUTCFullYear(), m = Math.ceil((a.getUTCMonth() + 1) / u.months) * u.months;

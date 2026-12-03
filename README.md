@@ -68,7 +68,7 @@ Verifikasi:
 ## Kontributor, aktivitas, hotspot
 
 - **Commit mana yang dihitung untuk orang:** setiap commit **non-merge** yang masuk ke branch utama, baik di jalur utama maupun yang masuk lewat merge PR (`kind = side`), masing-masing dibandingkan dengan parent-nya sendiri. Merge commit **tidak** dikreditkan ke orang yang melakukan merge. Di laravel/framework ada 3.697 merge di jalur utama (2.824 oleh Taylor Otwell); tanpa aturan ini hanya 840 author terlihat, bukan 4.910.
-- **Grafik churn proyek** tetap memakai jalur utama (merge = satu perubahan), karena di level proyek itu benar.
+- **Grafik churn proyek** secara default memakai jalur utama (merge = satu perubahan). Pilihan "Per commit" menghitung setiap commit non-merge seperti *code frequency* GitHub. Minggu dimulai hari Minggu (UTC). Sisa selisih dengan GitHub: file tanpa bahasa yang dikenal, dan diff histogram vs myers.
 - **Identitas:** `.mailmap` repo, lalu union-find atas email ↔ nama yang dinormalisasi ↔ login GitHub noreply (`scanner/src/identity.rs`). Contoh: laravel/framework tidak punya `.mailmap`, dan Taylor Otwell muncul dengan 3 email, yang digabung menjadi satu. Dua orang dengan nama persis sama ikut tergabung (seperti `git shortlog`). Nama yang tampil adalah nama yang paling sering dipakai sepanjang sejarah.
 - **Privasi:** email (kunci identitas) tidak pernah keluar dari database. API hanya mengirim nama, hash, dan akun GitHub publik.
 - **Link akun GitHub:** dengan `GITHUB_TOKEN` (tanpa izin apa pun), API menanyakan ke GitHub akun pemilik sampai 3 commit per orang (`api/internal/accounts`). Yang dikirim hanya SHA commit publik, dan akun tidak pernah ditebak dari nama. Hasil disimpan di `github_accounts` dan dicek ulang setelah 30 hari.

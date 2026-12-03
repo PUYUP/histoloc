@@ -363,6 +363,11 @@ SELECT cp.kind, b.id, b.ref_name, cs.component, cs.kind, cs.language,
 	return &sn, crows.Err()
 }
 
+// truncTo is date_trunc, except that weeks start on Sunday, as on GitHub.
+func truncTo(bucket, ts string) string {
+	return "(CASE WHEN " + bucket + "::text = 'week' THEN date_trunc('week', " + ts + " + interval '1 day') - interval '1 day' ELSE date_trunc(" + bucket + "::text, " + ts + ") END)"
+}
+
 // ChurnBucket is per-commit churn summed over a calendar period.
 type ChurnBucket struct {
 	Series  string    `json:"series"`
@@ -380,10 +385,16 @@ type ChurnSeries struct {
 }
 
 // Churn sums per-commit churn per bucket (day|week|month|quarter|year) for the given kinds
-// (src, tests, vendor, docs, other).
-func (s *Store) Churn(ctx context.Context, project int64, bucket string, kinds []string) (*ChurnSeries, error) {
+// (src, tests, vendor, docs, other). perCommit counts every non-merge commit, including those
+// inside merged pull requests, as GitHub's code frequency does; otherwise each change of the main
+// line counts once, a merge with its end result.
+func (s *Store) Churn(ctx context.Context, project int64, bucket string, kinds []string, perCommit bool) (*ChurnSeries, error) {
+	which := "p.kind = 'commit'"
+	if perCommit {
+		which = authored
+	}
 	rows, err := s.DB.Query(ctx, `
-SELECT so.series, date_trunc($2, p.committed_at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' b,
+SELECT so.series, `+truncTo("$2", "p.committed_at AT TIME ZONE 'UTC'")+` AT TIME ZONE 'UTC' b,
        count(DISTINCT p.id),
        COALESCE(sum(cs.lines_added) FILTER (WHERE kk.k = ANY($3)), 0)::bigint,
        COALESCE(sum(cs.lines_removed) FILTER (WHERE kk.k = ANY($3)), 0)::bigint,
@@ -392,7 +403,7 @@ SELECT so.series, date_trunc($2, p.committed_at AT TIME ZONE 'UTC') AT TIME ZONE
   JOIN sources so ON so.id = p.source_id
   LEFT JOIN churn_stats cs ON cs.pair_id = p.id
   CROSS JOIN LATERAL (SELECT CASE WHEN cs.kind IN ('src', 'tests', 'vendor', 'docs') THEN cs.kind ELSE 'other' END k) kk
- WHERE so.project_id = $1 AND p.kind = 'commit' AND p.status = 'done' AND p.committed_at IS NOT NULL
+ WHERE so.project_id = $1 AND `+which+` AND p.status = 'done' AND p.committed_at IS NOT NULL
  GROUP BY 1, 2
  ORDER BY 2, 1`, project, bucket, kinds)
 	if err != nil {
@@ -410,7 +421,7 @@ SELECT so.series, date_trunc($2, p.committed_at AT TIME ZONE 'UTC') AT TIME ZONE
 	err = s.DB.QueryRow(ctx, `
 SELECT count(*) FILTER (WHERE p.status = 'done'), count(*) FILTER (WHERE p.status = 'pending')
   FROM churn_pairs p JOIN sources so ON so.id = p.source_id
- WHERE so.project_id = $1 AND p.kind = 'commit'`, project).Scan(&out.Done, &out.Pending)
+ WHERE so.project_id = $1 AND `+which, project).Scan(&out.Done, &out.Pending)
 	return out, err
 }
 

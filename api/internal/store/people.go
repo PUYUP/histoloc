@@ -182,8 +182,8 @@ type ActivityBucket struct {
 func (s *Store) Activity(ctx context.Context, project int64, bucket string, f PeopleFilter) ([]ActivityBucket, error) {
 	rows, err := s.DB.Query(ctx, `WITH `+commitsCTE+partCTE(f)+`,
 firsts AS (SELECT k, min(committed_at) f FROM pf GROUP BY 1),
-b AS (SELECT date_trunc($5, committed_at AT TIME ZONE 'UTC') t, count(DISTINCT id) commits, count(DISTINCT k) authors FROM pf GROUP BY 1),
-n AS (SELECT date_trunc($5, f AT TIME ZONE 'UTC') t, count(*) n FROM firsts GROUP BY 1)
+b AS (SELECT `+truncTo("$5", "committed_at AT TIME ZONE 'UTC'")+` t, count(DISTINCT id) commits, count(DISTINCT k) authors FROM pf GROUP BY 1),
+n AS (SELECT `+truncTo("$5", "f AT TIME ZONE 'UTC'")+` t, count(*) n FROM firsts GROUP BY 1)
 SELECT b.t AT TIME ZONE 'UTC', b.commits, b.authors, COALESCE(n.n, 0) FROM b LEFT JOIN n USING (t) ORDER BY 1`,
 		project, nil, f.Series, f.Bots, bucket)
 	if err != nil {

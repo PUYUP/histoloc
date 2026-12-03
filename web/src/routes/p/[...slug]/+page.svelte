@@ -23,6 +23,7 @@
   let bucket = $state(null); // chosen automatically from the time span until the user picks one
   let churnSeries = $state('all');
   let churnView = $state('chart');
+  let churnCount = $state('pr'); // pr = main line, a merge counts once; commit = every commit, like GitHub
 
   // contributors, activity, hotspots
   let period = $state('all');
@@ -65,13 +66,16 @@
     return days < 150 ? 'week' : days < 4 * 365 ? 'month' : 'quarter';
   }
 
+  let churnSeq = 0; // only the latest request may update the chart
   async function loadChurn() {
     if (!pid) return;
+    const seq = ++churnSeq;
     const b = bucket ?? autoBucket();
     try {
-      churn = await api.churn(pid, b, [...visible].join(','));
+      const c = await api.churn(pid, b, [...visible].join(','), churnCount);
+      if (seq === churnSeq) churn = c;
     } catch (e) {
-      churn = null;
+      if (seq === churnSeq) churn = null;
     }
   }
 
@@ -116,6 +120,7 @@
   $effect(() => {
     bucket;
     visible;
+    churnCount;
     if (pid && points.length) loadChurn();
   });
 
@@ -251,7 +256,7 @@
     {/if}
   </div>
 
-  <h2>Code churn per commit</h2>
+  <h2>Code churn</h2>
   {#if churnSince}
     <p class="muted small since">Churn, contributors, activity and hotspots cover commits since {churnSince}, not the whole history.</p>
   {/if}
@@ -261,6 +266,10 @@
         {#each [['week', 'Week'], ['month', 'Month'], ['quarter', 'Quarter'], ['year', 'Year']] as [b, l]}
           <button class:on={(bucket ?? autoBucket()) === b} onclick={() => (bucket = b)}>{l}</button>
         {/each}
+      </div>
+      <div class="seg" role="group" aria-label="count">
+        <button class:on={churnCount === 'pr'} onclick={() => (churnCount = 'pr')}>Per PR</button>
+        <button class:on={churnCount === 'commit'} onclick={() => (churnCount = 'commit')}>Per commit</button>
       </div>
       {#if churnSeriesNames.length > 1}
         <div class="seg" role="group" aria-label="series">
@@ -297,6 +306,17 @@
       </div>
     {/if}
   </div>
+
+  <p class="muted small note">
+    {#if churnCount === 'pr'}
+      A merged pull request counts once, with its end result; commits made directly on the main branch count one by one.
+    {:else}
+      Every commit counts, including those inside merged pull requests, as in GitHub's code frequency.
+    {/if}
+    Only the kinds selected above are included ({[...visible].join(', ')}).
+    Weeks start on Sunday, in UTC. To compare with GitHub, choose Per commit and all kinds: small differences remain, because GitHub
+    also counts files without a known language and compares versions with another diff algorithm.
+  </p>
 
   <h2>Contributors</h2>
   <div class="card">
@@ -440,6 +460,7 @@
   .seg button:last-child { border-radius: 0 7px 7px 0; }
   .seg button.on { background: var(--text-primary); color: var(--surface-1); border-color: var(--text-primary); }
   .scroll { max-height: 460px; overflow: auto; }
+  .note { margin: 8px 2px 0; }
   .since { margin: -4px 0 10px; }
   .churn-sum { margin: -4px 0 8px; }
   .check { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--text-secondary); }
