@@ -671,12 +671,22 @@ pub fn parse_person(s: &str) -> Option<(String, String)> {
 
 /// Automation accounts; hidden from contributor rankings by default.
 pub fn is_bot(name: &str, email: &str) -> bool {
-    let (n, e) = (name.to_lowercase(), email.to_lowercase());
+    let (n, e) = (name.trim().to_lowercase(), email.trim().to_lowercase());
+    let local = e.split('@').next().unwrap_or("");
+    // "...-autoroll", "skia-deps-roller", "chrome-release-bot"; the hyphen keeps people called
+    // Roller or Talbot out
+    let machine = |s: &str| s.contains("autoroll") || s.contains("-roller") || s.ends_with("-bot") || s.contains("-bot@") || s.ends_with("+robot");
     n.contains("[bot]")
         || e.contains("[bot]")
         || n.ends_with(" bot")
-        || n.ends_with("-bot")
+        || n.contains(" bot (")
+        || n.contains("(robot)")
         || n == "bot"
+        || machine(&n)
+        || machine(local)
+        || e.contains("gserviceaccount.com") // Google Cloud service accounts are never people
+        || (local.starts_with("mdb.") && e.ends_with("@google.com")) // Google group used by release jobs
+        || ["commit-queue", "chrome-admin", "chrome-release"].contains(&local)
         || ["dependabot", "github-actions", "renovate", "styleci", "greenkeeper", "imgbot", "snyk-bot", "allcontributors", "semantic-release"]
             .iter()
             .any(|b| n.contains(b) || e.contains(b))
@@ -787,6 +797,30 @@ mod tests {
         assert!(is_bot("StyleCI Bot", "bot@styleci.io"));
         assert!(!is_bot("Taylor Otwell", "taylorotwell@gmail.com"));
         assert!(!is_bot("Abbott", "abbott@example.com"));
+        for (n, e) in [
+            ("chromium-autoroll", "chromium-autoroll@skia-public.iam.gserviceaccount.com"),
+            ("Findit", "findit-for-me@appspot.gserviceaccount.com"),
+            ("v8-autoroll", "v8-autoroll@chromium.org"),
+            ("skia-deps-roller@chromium.org", "skia-deps-roller@chromium.org"),
+            ("Chromium WPT Sync", "blink-w3c-test-autoroller@chromium.org"),
+            ("Rebaseline Bot", "blink-rebaseline-bot@chromium.org"),
+            ("Chrome Release Bot (LUCI)", "x@example.com"),
+            ("Chrome Metrics Logs", "chrome-metrics-team+robot@google.com"),
+            ("Chrome Release Translations", "mdb.chrome-release-translation-dump@google.com"),
+            ("chrome-release@google.com", "chrome-release@google.com@0039d316-1c4b-4281-b951-d872f2087c98"),
+            ("commit-queue@webkit.org", "commit-queue@webkit.org@bbb929c8-8fbe-4397-9dbb-9b2b20218538"),
+        ] {
+            assert!(is_bot(n, e), "{n} <{e}>");
+        }
+        for (n, e) in [
+            ("Alexandre Courbot", "acourbot@chromium.org"),
+            ("Andreu Botella", "abotella@igalia.com"),
+            ("Matt Roller", "roller@example.com"),
+            ("Googler", "noreply@google.com"), // a person whose name was removed
+            ("Maksim Sadym", "69349599+sadym-chromium@users.noreply.github.com"),
+        ] {
+            assert!(!is_bot(n, e), "{n} <{e}>");
+        }
         assert!(is_ai("Amp", "amp@ampcode.com"));
         assert!(is_ai("Claude Opus 5.5", "noreply@anthropic.com"));
         assert!(is_ai("Copilot", "198982749+Copilot@users.noreply.github.com"));
