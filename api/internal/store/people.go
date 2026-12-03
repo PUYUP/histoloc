@@ -70,7 +70,8 @@ type Contributor struct {
 	NetCode    int64     `json:"net_code"`
 	First      time.Time `json:"first"`
 	Last       time.Time `json:"last"`
-	Components []string  `json:"components"` // where most of their lines went
+	Components []string  `json:"components"`      // where most of their lines went
+	Login      string    `json:"login,omitempty"` // GitHub account, when GitHub links their commits to one
 	key        string
 }
 
@@ -234,4 +235,94 @@ SELECT f.series, f.path, f.component, f.commits, COALESCE(pe.n, 0), f.added, f.r
 		err := r.Scan(&h.Series, &h.Path, &h.Component, &h.Commits, &h.Authors, &h.Added, &h.Removed, &h.Last, &h.Exists)
 		return h, err
 	})
+}
+
+// ---------------------------------------------------------------- GitHub accounts
+
+// UnknownAccount is a contributor whose GitHub account has not been looked up (lately).
+type UnknownAccount struct {
+	Key     string
+	RepoURL string
+	Commits [][]byte // up to three of their commits: newest, middle, oldest
+}
+
+// GitHubProjects lists projects with at least one repository on github.com.
+func (s *Store) GitHubProjects(ctx context.Context) ([]int64, error) {
+	rows, err := s.DB.Query(ctx, `
+SELECT DISTINCT so.project_id FROM sources so JOIN repos r ON r.id = so.repo_id WHERE r.host = 'github.com' ORDER BY 1`)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[int64])
+}
+
+// UnknownAccounts returns people to look up, grouped by repository, most active first. Known
+// answers expire after 30 days: accounts get renamed, and people link their email later.
+func (s *Store) UnknownAccounts(ctx context.Context, project int64) ([]UnknownAccount, error) {
+	rows, err := s.DB.Query(ctx, `
+WITH c AS (
+    SELECT p.author_key k, so.repo_id, p.new_sha,
+           row_number() OVER (PARTITION BY p.author_key, so.repo_id ORDER BY p.committed_at DESC, p.id) rn,
+           count(*) OVER (PARTITION BY p.author_key, so.repo_id) n
+      FROM churn_pairs p JOIN sources so ON so.id = p.source_id JOIN repos r ON r.id = so.repo_id
+     WHERE so.project_id = $1 AND r.host = 'github.com' AND `+authored+` AND p.author_key IS NOT NULL
+       AND NOT p.author_bot AND p.author_key NOT LIKE 'ai:%'
+       AND NOT EXISTS (SELECT 1 FROM github_accounts g
+                        WHERE g.project_id = $1 AND g.author_key = p.author_key AND g.checked_at > now() - interval '30 days')),
+per_repo AS (
+    SELECT k, repo_id, n, array_agg(new_sha ORDER BY rn) FILTER (WHERE rn IN (1, (n + 1) / 2, n)) shas
+      FROM c GROUP BY 1, 2, 3),
+best AS (SELECT DISTINCT ON (k) * FROM per_repo ORDER BY k, n DESC, repo_id)
+SELECT best.k, r.url, best.shas FROM best JOIN repos r ON r.id = best.repo_id ORDER BY r.id, best.n DESC, best.k`, project)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (UnknownAccount, error) {
+		var u UnknownAccount
+		err := r.Scan(&u.Key, &u.RepoURL, &u.Commits)
+		return u, err
+	})
+}
+
+// SaveAccounts stores lookup results; nil = GitHub knows no account.
+func (s *Store) SaveAccounts(ctx context.Context, project int64, logins map[string]*string) error {
+	keys := make([]string, 0, len(logins))
+	vals := make([]*string, 0, len(logins))
+	for k, l := range logins {
+		keys = append(keys, k)
+		vals = append(vals, l)
+	}
+	_, err := s.DB.Exec(ctx, `
+INSERT INTO github_accounts (project_id, author_key, login) SELECT $1, k, l FROM unnest($2::text[], $3::text[]) t(k, l)
+ON CONFLICT (project_id, author_key) DO UPDATE SET login = EXCLUDED.login, checked_at = now()`, project, keys, vals)
+	return err
+}
+
+// WithLogins returns a copy of c with the known GitHub logins filled in. Separate from
+// Contributors because that result may come from the cache, which lookups do not invalidate.
+func (s *Store) WithLogins(ctx context.Context, project int64, c *Contributors) (*Contributors, error) {
+	out := *c
+	out.People = append([]Contributor{}, c.People...)
+	keys := make([]string, len(out.People))
+	for i, p := range out.People {
+		keys[i] = p.key
+	}
+	rows, err := s.DB.Query(ctx, `
+SELECT author_key, login FROM github_accounts WHERE project_id = $1 AND author_key = ANY($2) AND login IS NOT NULL`, project, keys)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	logins := map[string]string{}
+	for rows.Next() {
+		var k, l string
+		if err := rows.Scan(&k, &l); err != nil {
+			return nil, err
+		}
+		logins[k] = l
+	}
+	for i := range out.People {
+		out.People[i].Login = logins[out.People[i].key]
+	}
+	return &out, rows.Err()
 }

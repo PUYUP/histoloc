@@ -12,6 +12,7 @@ import (
 
 	"net/http"
 
+	"histoloc/api/internal/accounts"
 	"histoloc/api/internal/server"
 	"histoloc/api/internal/store"
 	"histoloc/api/web"
@@ -83,6 +84,7 @@ func main() {
 	}()
 
 	go srv.KeepWarm(ctx)
+	go accounts.New(st, os.Getenv("GITHUB_TOKEN")).Run(ctx)
 
 	hs := &http.Server{Addr: env("LISTEN_ADDR", ":8080"), Handler: srv.Router(), ReadHeaderTimeout: 10 * time.Second}
 	go func() {

@@ -314,6 +314,12 @@ func (s *Server) contributors(c *gin.Context) {
 		fail(c, err)
 		return
 	}
+	if people, ok := r.(*store.Contributors); ok {
+		if r, err = s.St.WithLogins(c.Request.Context(), pid, people); err != nil {
+			fail(c, err)
+			return
+		}
+	}
 	c.JSON(200, r)
 }
 

@@ -326,7 +326,7 @@
             {#each people.people as p, i}
               <tr>
                 <td class="num muted">{i + 1}</td>
-                <td>{p.name}{#if p.ai} <span class="tagbot" title="AI coding agent">AI</span>{/if}{#if p.bot} <span class="tagbot">bot</span>{/if}</td>
+                <td>{#if p.login}<a href="https://github.com/{p.login}" target="_blank" rel="noopener noreferrer" title="@{p.login} on GitHub">{p.name}</a>{:else}{p.name}{/if}{#if p.ai} <span class="tagbot" title="AI coding agent">AI</span>{/if}{#if p.bot} <span class="tagbot">bot</span>{/if}</td>
                 <td class="num">{num(p.commits)}</td>
                 <td class="num">{p.as_author ? num(p.as_author) : ''}</td>
                 <td class="num">{p.co_authored ? num(p.co_authored) : ''}</td>
