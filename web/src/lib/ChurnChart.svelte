@@ -3,7 +3,7 @@
   import { num, short } from './fmt.js';
 
   /** buckets: [{at, commits, added, removed, net_code}] already summed over the chosen series */
-  let { buckets = [], bucket = 'month' } = $props();
+  let { buckets = [], bucket = 'month', netLabel = 'Net code' } = $props();
 
   const H = 300;
   const M = { top: 14, right: 16, bottom: 30, left: 56 };
@@ -77,7 +77,7 @@
   <div class="legend">
     <span><i style="background: var(--add)"></i>Lines added</span>
     <span><i style="background: var(--del)"></i>Lines removed</span>
-    <span><i class="line"></i>Net code</span>
+    <span><i class="line"></i>{netLabel}</span>
   </div>
 
   {#if n === 0}
@@ -114,7 +114,7 @@
         <div class="tip-h">{label(b.at, true)} · {num(b.commits)} commits</div>
         <div class="row"><i style="background: var(--add)"></i>Added<b class="num"><Delta v={b.added} kind="add" /></b></div>
         <div class="row"><i style="background: var(--del)"></i>Removed<b class="num"><Delta v={b.removed} kind="del" /></b></div>
-        <div class="row total"><i class="line"></i>Net code<b class="num"><Delta v={b.net_code} kind="net" /></b></div>
+        <div class="row total"><i class="line"></i>{netLabel}<b class="num"><Delta v={b.net_code} kind="net" /></b></div>
       </div>
     {/if}
   {/if}

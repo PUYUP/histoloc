@@ -329,6 +329,90 @@ impl Worker {
             done += pairs.len() as i64;
             self.progress(job.id, &format!("churn: {}/{} pairs", done.min(total), total));
         }
+        self.myers_source(job, sid, &mirror, &branch, &opts.path_prefixes, since.max(churn_since), until)
+    }
+
+    /// Fill commit_lines (see db/migrations/009_commit_lines.sql). GitHub offers these numbers for
+    /// repositories with fewer than 10,000 commits; larger ones would only cost downloads. Once
+    /// complete, a repository keeps being updated when it grows past that.
+    #[allow(clippy::too_many_arguments)]
+    fn myers_source(
+        &mut self,
+        job: &Job,
+        sid: i64,
+        mirror: &Scratch,
+        branch: &str,
+        prefixes: &[String],
+        since: Option<NaiveDate>,
+        until: Option<NaiveDate>,
+    ) -> Result<()> {
+        const MAX_COMMITS: u64 = 10_000;
+        const ROUND_BLOBS: usize = 5000;
+        let ready: bool = self.main.query_one("SELECT myers FROM sources WHERE id = $1", &[&sid])?.get(0);
+        // part of a repository cannot be compared with anything
+        let whole = prefixes.iter().all(|p| p.is_empty());
+        if !whole || (!ready && mirror.commit_count(branch)? >= MAX_COMMITS) {
+            return Ok(());
+        }
+        let mut commits = mirror.author_days(branch)?;
+        commits.retain(|c| {
+            let d = Utc.timestamp_opt(c.2, 0).single().map(|a| a.date_naive());
+            !d.is_some_and(|d| since.is_some_and(|s| d < s) || until.is_some_and(|u| d > u))
+        });
+        let all: Vec<&[u8]> = commits.iter().map(|c| c.0.as_slice()).collect();
+        // commits that a force-push removed
+        self.main.execute("DELETE FROM commit_lines WHERE source_id = $1 AND sha <> ALL($2)", &[&sid, &all])?;
+        let known: std::collections::HashSet<Vec<u8>> = self
+            .main
+            .query("SELECT sha FROM commit_lines WHERE source_id = $1", &[&sid])?
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        let todo: Vec<(Oid, NaiveDate)> =
+            commits.iter().filter(|c| !known.contains(c.0.as_slice())).map(|c| (c.0, c.1)).collect();
+
+        let mut done = 0;
+        for group in todo.chunks(500) {
+            let pairs: Vec<(Oid, Option<Oid>)> = group.iter().map(|c| (c.0, None)).collect();
+            let blobs = churn::blobs_per_commit(&mirror.diff_tree(&pairs)?)?;
+            let mut rest = group;
+            while !rest.is_empty() {
+                // as many commits as fit in one download round, at least one
+                let mut need: std::collections::HashSet<Oid> = Default::default();
+                let mut n = 0;
+                while n < rest.len() {
+                    let b = blobs.get(&rest[n].0).map(Vec::as_slice).unwrap_or_default();
+                    if n > 0 && need.len() + b.len() > ROUND_BLOBS {
+                        break;
+                    }
+                    need.extend(b);
+                    n += 1;
+                }
+                self.check_disk()?;
+                let need: Vec<Oid> = need.into_iter().collect();
+                let counts = {
+                    let _temp = mirror.temp_packs()?;
+                    for part in need.chunks(ROUND_BLOBS) {
+                        mirror.fetch_blobs(part)?;
+                    }
+                    mirror.numstat(&rest[..n].iter().map(|c| c.0).collect::<Vec<_>>())?
+                };
+                let shas: Vec<&[u8]> = rest[..n].iter().map(|c| c.0.as_slice()).collect();
+                let days: Vec<NaiveDate> = rest[..n].iter().map(|c| c.1).collect();
+                let added: Vec<i64> = rest[..n].iter().map(|c| counts[&c.0].0).collect();
+                let removed: Vec<i64> = rest[..n].iter().map(|c| counts[&c.0].1).collect();
+                self.main.execute(
+                    "INSERT INTO commit_lines (source_id, sha, day, added, removed)
+                     SELECT $1, s, d, a, r FROM unnest($2::bytea[], $3::date[], $4::int8[], $5::int8[]) AS t(s, d, a, r)
+                     ON CONFLICT DO NOTHING",
+                    &[&sid, &shas, &days, &added, &removed],
+                )?;
+                done += n;
+                rest = &rest[n..];
+                self.progress(job.id, &format!("churn (Myers): {done}/{} commits", todo.len()));
+            }
+        }
+        self.main.execute("UPDATE sources SET myers = true WHERE id = $1 AND NOT myers", &[&sid])?;
         Ok(())
     }
 

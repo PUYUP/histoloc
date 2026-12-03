@@ -135,7 +135,7 @@ func (s *Server) series(c *gin.Context) {
 	c.JSON(200, pts)
 }
 
-// GET /api/projects/:id/churn?bucket=week&kinds=src,tests&count=pr|commit
+// GET /api/projects/:id/churn?bucket=week&kinds=src,tests&count=pr|commit&algo=histogram|myers
 func (s *Server) churn(c *gin.Context) {
 	pid, ok := id(c)
 	if !ok {
@@ -152,6 +152,20 @@ func (s *Server) churn(c *gin.Context) {
 	count := c.DefaultQuery("count", "pr")
 	if count != "pr" && count != "commit" {
 		c.JSON(400, gin.H{"error": "count must be pr or commit"})
+		return
+	}
+	switch c.DefaultQuery("algo", "histogram") {
+	case "histogram":
+	case "myers": // always every commit and all files
+		ch, err := s.St.ChurnMyers(c.Request.Context(), pid, bucket)
+		if err != nil {
+			fail(c, err)
+			return
+		}
+		c.JSON(200, ch)
+		return
+	default:
+		c.JSON(400, gin.H{"error": "algo must be histogram or myers"})
 		return
 	}
 	ch, err := s.churnResult(c.Request.Context(), pid, bucket, kinds, count == "commit")

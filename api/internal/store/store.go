@@ -152,6 +152,7 @@ type Project struct {
 	Description string   `json:"description"`
 	Curated     bool     `json:"curated"`
 	Listed      bool     `json:"listed"`
+	Myers       bool     `json:"myers"` // git's own line counts are available for every source
 	Sources     []Source `json:"sources"`
 }
 
@@ -167,6 +168,9 @@ func (s *Store) GetProject(ctx context.Context, id int64) (*Project, error) {
 		RETURNING id, slug, name, description, curated, listed`, id).
 		Scan(&p.ID, &p.Slug, &p.Name, &p.Description, &p.Curated, &p.Listed)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.DB.QueryRow(ctx, `SELECT COALESCE(bool_and(myers), false) FROM sources WHERE project_id = $1`, id).Scan(&p.Myers); err != nil {
 		return nil, err
 	}
 	rows, err := s.DB.Query(ctx, `
@@ -440,6 +444,28 @@ SELECT COALESCE(extract(epoch FROM max(sn.committed_at) - min(sn.committed_at)) 
   FROM snapshots sn JOIN sources so ON so.id = sn.source_id
  WHERE so.project_id = $1 AND sn.status = 'done'`, project).Scan(&days)
 	return
+}
+
+// ChurnMyers is churn as `git log --numstat` counts it: every non-merge commit, all files, moved
+// files as removed and added, on the author's calendar day. Equal to GitHub's code frequency.
+// NetCode holds added - removed lines.
+func (s *Store) ChurnMyers(ctx context.Context, project int64, bucket string) (*ChurnSeries, error) {
+	rows, err := s.DB.Query(ctx, `
+SELECT so.series, `+truncTo("$2", "c.day::timestamp")+` AT TIME ZONE 'UTC' b, count(*),
+       sum(c.added)::bigint, sum(c.removed)::bigint, sum(c.added - c.removed)::bigint
+  FROM commit_lines c JOIN sources so ON so.id = c.source_id
+ WHERE so.project_id = $1 GROUP BY 1, 2 ORDER BY 2, 1`, project, bucket)
+	if err != nil {
+		return nil, err
+	}
+	out := &ChurnSeries{}
+	out.Buckets, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (ChurnBucket, error) {
+		var b ChurnBucket
+		err := r.Scan(&b.Series, &b.At, &b.Commits, &b.Added, &b.Removed, &b.NetCode)
+		out.Done += b.Commits
+		return b, err
+	})
+	return out, err
 }
 
 // ---------------------------------------------------------------- submit / refresh

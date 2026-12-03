@@ -23,6 +23,10 @@
   let bucket = $state(null); // chosen automatically from the time span until the user picks one
   let churnSeries = $state('all');
   let churnView = $state('chart');
+  // git's own counts (Myers) are what people know from GitHub, so they come first where available
+  let algoChoice = $state(null);
+  let algo = $derived(project?.myers ? (algoChoice ?? 'myers') : 'histogram');
+  let netLabel = $derived(algo === 'myers' ? 'Net lines' : 'Net code');
   let churnCount = $state('pr'); // pr = main line, a merge counts once; commit = every commit, like GitHub
 
   // contributors, activity, hotspots
@@ -74,7 +78,7 @@
     churnLoading = true;
     const b = bucket ?? autoBucket();
     try {
-      const c = await api.churn(pid, b, [...visible].join(','), churnCount);
+      const c = await api.churn(pid, b, [...visible].join(','), churnCount, algo);
       if (seq === churnSeq) churn = c;
     } catch (e) {
       if (seq === churnSeq) churn = null;
@@ -124,6 +128,7 @@
     bucket;
     visible;
     churnCount;
+    algo;
     if (pid && points.length) loadChurn();
   });
 
@@ -278,11 +283,18 @@
           <button class:on={(bucket ?? autoBucket()) === b} onclick={() => (bucket = b)}>{l}</button>
         {/each}
       </div>
-      <div class="seg" role="group" aria-label="count">
-        <button class:on={churnCount === 'pr'} onclick={() => (churnCount = 'pr')}>Per PR</button>
-        <button class:on={churnCount === 'commit'} onclick={() => (churnCount = 'commit')}>Per commit</button>
+      <div class="seg" role="group" aria-label="diff algorithm">
+        <button class:on={algo === 'histogram'} onclick={() => (algoChoice = 'histogram')}>Histogram (Gitea, Gerrit)</button>
+        <button class:on={algo === 'myers'} disabled={!project.myers} onclick={() => (algoChoice = 'myers')}
+          title={project.myers ? '' : 'Only for whole repositories with fewer than 10,000 commits'}>Myers (Git default, GitHub)</button>
       </div>
-      {@render kindButtons()}
+      {#if algo === 'histogram'}
+        <div class="seg" role="group" aria-label="count">
+          <button class:on={churnCount === 'pr'} onclick={() => (churnCount = 'pr')}>Per PR</button>
+          <button class:on={churnCount === 'commit'} onclick={() => (churnCount = 'commit')}>Per commit</button>
+        </div>
+        {@render kindButtons()}
+      {/if}
       {#if churnSeriesNames.length > 1}
         <div class="seg" role="group" aria-label="series">
           {#each ['all', ...churnSeriesNames] as sname}
@@ -298,14 +310,14 @@
     <div class:stale={churnLoading} aria-busy={churnLoading}>
     <p class="muted small churn-sum">
       {num(churnTotals.commits)} commits · <Delta v={churnTotals.added} kind="add" /> / <Delta v={churnTotals.removed} kind="del" /> lines
-      ({[...visible].join(', ')}){#if churn?.pending} · analysing: {num(churn.done)} of {num(churn.done + churn.pending)} commits done{/if}{#if churnLoading} · <b>updating…</b>{/if}
+      ({algo === 'myers' ? 'all files' : [...visible].join(', ')}){#if churn?.pending} · analysing: {num(churn.done)} of {num(churn.done + churn.pending)} commits done{/if}{#if churnLoading} · <b>updating…</b>{/if}
     </p>
     {#if churnView === 'chart'}
-      <ChurnChart buckets={churnBuckets} bucket={bucket ?? autoBucket()} />
+      <ChurnChart buckets={churnBuckets} bucket={bucket ?? autoBucket()} {netLabel} />
     {:else}
       <div class="scroll">
         <table>
-          <thead><tr><th>Period</th><th class="num">Commits</th><th class="num">Added</th><th class="num">Removed</th><th class="num">Net code</th></tr></thead>
+          <thead><tr><th>Period</th><th class="num">Commits</th><th class="num">Added</th><th class="num">Removed</th><th class="num">{netLabel}</th></tr></thead>
           <tbody>
             {#each churnBuckets.slice().reverse() as b}
               <tr>
@@ -322,14 +334,20 @@
   </div>
 
   <p class="muted small note">
-    {#if churnCount === 'pr'}
-      A merged pull request counts once, with its end result; commits made directly on the main branch count one by one.
+    {#if algo === 'myers'}
+      Counted by <code>git log --numstat</code>: every commit except merges, all files, and a moved file counts as removed and added.
+      Days are the author's own. These are the numbers of GitHub's code frequency page.
     {:else}
-      Every commit counts, including those inside merged pull requests, as in GitHub's code frequency.
+      {#if churnCount === 'pr'}
+        A merged pull request counts once, with its end result; commits made directly on the main branch count one by one.
+      {:else}
+        Every commit except merges counts, including those inside merged pull requests.
+      {/if}
+      Moving a file without changing it counts as 0 lines, and files without a known language are left out.
+      {#if !allKinds}Only {[...visible].join(', ') || 'nothing'} is included.{/if}
+      Days are in UTC.
     {/if}
-    {#if !allKinds}<b>Only {[...visible].join(', ') || 'nothing'} is included; GitHub counts all files.</b>{/if}
-    Weeks start on Sunday, in UTC. To compare with GitHub, choose Per commit and All: small differences remain, because GitHub
-    also counts files without a known language and compares versions with another diff algorithm.
+    Weeks start on Sunday. Contributors and hotspots always use Histogram.
   </p>
 
   <h2>Contributors</h2>

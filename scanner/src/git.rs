@@ -263,8 +263,62 @@ impl Scratch {
     /// `git diff-tree --stdin` over many (new, base) pairs in one process; base None = root.
     /// Returns raw -z output. Callers must keep `new` unique within one call.
     pub fn diff_tree(&self, pairs: &[(Oid, Option<Oid>)]) -> Result<Vec<u8>> {
+        self.diff_tree_with(&["-z", "--raw", "--no-abbrev"], pairs)
+    }
+
+    /// (added, removed) lines of non-merge commits vs their parent, as `git log --numstat`
+    /// counts them with Myers and without rename detection. Needs the blobs to be present.
+    pub fn numstat(&self, commits: &[Oid]) -> Result<std::collections::HashMap<Oid, (i64, i64)>> {
+        let pairs: Vec<(Oid, Option<Oid>)> = commits.iter().map(|c| (*c, None)).collect();
+        let out = self.diff_tree_with(&["--numstat", "--diff-algorithm=myers"], &pairs)?;
+        // commits without any change are not listed at all
+        let mut m: std::collections::HashMap<Oid, (i64, i64)> = commits.iter().map(|c| (*c, (0, 0))).collect();
+        let mut cur = None;
+        for line in String::from_utf8_lossy(&out).lines() {
+            let mut f = line.split('\t');
+            match (f.next(), f.next()) {
+                (Some(sha), None) => cur = Some(oid_from_hex(sha)?),
+                (Some(a), Some(r)) => {
+                    // binary files are "-\t-"
+                    if let (Ok(a), Ok(r), Some(c)) = (a.parse::<i64>(), r.parse::<i64>(), cur) {
+                        let e = m.entry(c).or_default();
+                        *e = (e.0 + a, e.1 + r);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(m)
+    }
+
+    /// Non-merge commits of the branch with the author's own calendar day and the commit time.
+    pub fn author_days(&self, branch: &str) -> Result<Vec<(Oid, chrono::NaiveDate, i64)>> {
         let mut c = self.cmd();
-        c.args(["diff-tree", "--stdin", "-r", "-z", "--no-renames", "--raw", "--no-abbrev", "--root"])
+        c.args(["log", "--no-merges", "--date=format:%Y-%m-%d", "--format=%H %ad %ct"]).arg(format!("refs/heads/{branch}"));
+        let out = run(c)?;
+        out.lines()
+            .map(|l| {
+                let f: Vec<&str> = l.split(' ').collect();
+                let [sha, day, ts] = f[..] else { bail!("unexpected log line {l:?}") };
+                let ts: i64 = ts.parse()?;
+                // a broken author date falls back to the commit's
+                let day = day.parse().ok().or_else(|| chrono::DateTime::from_timestamp(ts, 0).map(|d| d.date_naive()));
+                Ok((oid_from_hex(sha)?, day.ok_or_else(|| anyhow!("commit {sha} without a date"))?, ts))
+            })
+            .collect()
+    }
+
+    /// Number of commits reachable from the branch, merges included.
+    pub fn commit_count(&self, branch: &str) -> Result<u64> {
+        let mut c = self.cmd();
+        c.args(["rev-list", "--count"]).arg(format!("refs/heads/{branch}"));
+        Ok(run(c)?.trim().parse()?)
+    }
+
+    fn diff_tree_with(&self, args: &[&str], pairs: &[(Oid, Option<Oid>)]) -> Result<Vec<u8>> {
+        let mut c = self.cmd();
+        c.args(["diff-tree", "--stdin", "-r", "--no-renames", "--root"])
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -732,6 +786,40 @@ pub fn parse_commit_line(line: &str) -> Result<Option<CommitLine>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numstat_counts_like_git_log() {
+        let dir = std::env::temp_dir().join(format!("histoloc-numstat-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let g = |args: &[&str], date: &str| {
+            let o = Command::new("git").arg("-C").arg(&dir)
+                .args(["-c", "user.name=A", "-c", "user.email=a@example.com", "-c", "commit.gpgsign=false"]).args(args)
+                .env("GIT_AUTHOR_DATE", date).env("GIT_COMMITTER_DATE", "2026-11-14T16:00:00+00:00")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
+            assert!(o.status.success(), "{args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        };
+        let put = |n: &str, s: &str| std::fs::write(dir.join(n), s).unwrap();
+        // Sunday in Japan while it is still Saturday in UTC
+        let d = "2026-11-15T01:00:00+09:00";
+        g(&["init", "-q", "-b", "main"], d);
+        put("a.rs", "1\n2\n3\n");
+        put("data.unknownext", "x\ny\n");
+        put("bin", "\0\0");
+        g(&["add", "-A"], d);
+        g(&["commit", "-qm", "root"], d);
+        g(&["mv", "a.rs", "b.rs"], d);
+        g(&["commit", "-qm", "move"], d);
+        g(&["commit", "-q", "--allow-empty", "-m", "empty"], d);
+
+        let s = Scratch { dir: dir.clone(), keep: false };
+        let days = s.author_days("main").unwrap();
+        assert!(days.iter().all(|c| c.1.to_string() == "2026-11-15"));
+        assert_eq!(s.commit_count("main").unwrap(), 3);
+        let shas: Vec<Oid> = days.iter().map(|c| c.0).collect();
+        let m = s.numstat(&shas).unwrap();
+        // newest first: empty, a move is removed + added, unknown languages count, binaries do not
+        assert_eq!(shas.iter().map(|c| m[c]).collect::<Vec<_>>(), [(0, 0), (3, 3), (5, 0)]);
+    }
 
     #[test]
     fn only_transient_errors_are_retried() {

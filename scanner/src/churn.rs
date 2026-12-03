@@ -186,6 +186,33 @@ fn parse_raw(out: &[u8], prefixes: &[String]) -> Result<HashMap<Oid, Vec<Change>
     Ok(map)
 }
 
+/// Every blob (files and symlinks, not submodules) in `diff-tree --stdin -z --raw` output, per commit.
+pub fn blobs_per_commit(out: &[u8]) -> Result<HashMap<Oid, Vec<Oid>>> {
+    let mut map: HashMap<Oid, Vec<Oid>> = HashMap::new();
+    let mut cur: Option<Oid> = None;
+    let mut it = out.split(|&b| b == 0);
+    while let Some(tok) = it.next() {
+        let tok = tok.strip_prefix(b"\n").unwrap_or(tok);
+        if tok.is_empty() {
+            continue;
+        }
+        if tok[0] != b':' {
+            cur = Some(git::oid_from_hex(std::str::from_utf8(tok)?)?);
+            continue;
+        }
+        it.next(); // path
+        let meta: Vec<&[u8]> = tok[1..].split(|&b| b == b' ').collect();
+        let (Some(c), true) = (cur, meta.len() >= 5) else { continue };
+        for (mode, sha) in [(meta[0], meta[2]), (meta[1], meta[3])] {
+            let oid = git::oid_from_hex(std::str::from_utf8(sha)?)?;
+            if oid != ZERO && mode != b"160000" {
+                map.entry(c).or_default().push(oid);
+            }
+        }
+    }
+    Ok(map)
+}
+
 fn strip_prefix(path: &str, prefixes: &[String]) -> Option<String> {
     for p in prefixes {
         if p.is_empty() {
@@ -476,6 +503,7 @@ mod tests {
         let raw = format!(
             "{a}\0:100644 100644 {a} {b} M\0laravel/x.php\0:000000 100644 {z} {b} A\0README\0\n:160000 160000 {a} {b} M\0laravel/sub\0"
         );
+        assert_eq!(blobs_per_commit(raw.as_bytes()).unwrap().values().map(Vec::len).sum::<usize>(), 3); // M: 2, A: 1, submodule: 0
         let m = parse_raw(raw.as_bytes(), &["laravel".into()]).unwrap();
         let list = &m[&git::oid_from_hex(a).unwrap()];
         assert_eq!(list.len(), 1); // README outside prefix, submodule not a regular file
