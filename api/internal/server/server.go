@@ -59,6 +59,10 @@ func (s *Server) Router() *gin.Engine {
 	r.GET("/auth/:provider/callback", s.callback)
 	r.POST("/auth/logout", s.signOut)
 
+	r.GET("/badge/*slug", s.badge)
+	r.GET("/og/p/*slug", s.projectCard)
+	r.GET("/og/compare.png", s.compareCard)
+
 	api := r.Group("/api")
 	api.GET("/health", func(c *gin.Context) {
 		if err := s.St.DB.Ping(c); err != nil {
@@ -74,6 +78,7 @@ func (s *Server) Router() *gin.Engine {
 	api.GET("/projects", s.listProjects)
 	api.POST("/projects", s.submit)
 	api.GET("/resolve", s.resolve)
+	api.GET("/timeline", s.timeline)
 	api.GET("/projects/:id", s.getProject)
 	api.GET("/projects/:id/series", s.series)
 	api.POST("/projects/:id/refresh", s.refresh)
@@ -617,7 +622,7 @@ func (s *Server) spa(c *gin.Context) {
 			return
 		}
 		c.Header("Cache-Control", "no-cache")
-		c.Data(200, "text/html; charset=utf-8", b)
+		c.Data(200, "text/html; charset=utf-8", s.withMeta(b, s.metaFor(c.Request.Context(), c.Request.URL)))
 		return
 	}
 	if strings.HasPrefix(p, "_app/immutable/") {

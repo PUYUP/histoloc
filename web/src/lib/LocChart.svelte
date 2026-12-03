@@ -1,6 +1,7 @@
 <script>
   import { goto } from '$app/navigation';
   import { KINDS, docsAsLines, kindMetric, num, short, day, sumKinds } from './fmt.js';
+  import { dateTicks, niceScale } from './ticks.js';
 
   /** points: [{id, series, kind, ref, at, major, by_kind: {src: {code,...}}}] */
   let { points = [], metric = 'code', visible = new Set(KINDS) } = $props();
@@ -65,48 +66,14 @@
   let t1 = $derived(Math.max(...all.map((p) => p.t)));
   let yMax = $derived(Math.max(1, ...all.flatMap((p) => shown.map((k) => val(p, k)))));
 
-  function nice(max) {
-    const step = 10 ** Math.floor(Math.log10(max / 4));
-    const m = [1, 2, 2.5, 5, 10].find((f) => max / (step * f) <= 5) * step;
-    return { top: Math.ceil(max / m) * m, step: m };
-  }
-  let yScale = $derived(nice(yMax));
+  let yScale = $derived(niceScale(yMax));
   let iw = $derived(Math.max(100, W - M.left - M.right));
   let ih = H - M.top - M.bottom;
   const x = (t) => M.left + (t1 === t0 ? iw / 2 : ((t - t0) / (t1 - t0)) * iw);
   const y = (v) => M.top + ih - (v / yScale.top) * ih;
 
   let yTicks = $derived(Array.from({ length: Math.round(yScale.top / yScale.step) + 1 }, (_, i) => i * yScale.step));
-  // pick the finest calendar unit that still leaves ~80px per label
-  const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-  let xTicks = $derived.by(() => {
-    if (!isFinite(t0) || t1 <= t0) return [];
-    const room = Math.max(2, Math.floor(iw / 80));
-    const DAY = 86400000;
-    const units = [
-      { months: 0, days: 7, label: (d) => `${d.getUTCDate()} ${MON[d.getUTCMonth()]}` },
-      { months: 1, label: (d) => (d.getUTCMonth() === 0 ? `${MON[0]} ${d.getUTCFullYear()}` : MON[d.getUTCMonth()]) },
-      { months: 3, label: (d) => `${MON[d.getUTCMonth()]} ${d.getUTCFullYear()}` },
-      { months: 12, label: (d) => `${d.getUTCFullYear()}` }
-    ];
-    for (const u of [...units, { months: 24, label: units[3].label }, { months: 60, label: units[3].label }]) {
-      const ticks = [];
-      const a = new Date(t0);
-      if (u.months === 0) {
-        // weeks: start at the next Sunday
-        let t = Date.UTC(a.getUTCFullYear(), a.getUTCMonth(), a.getUTCDate());
-        t += (7 - new Date(t).getUTCDay()) * DAY;
-        for (; t <= t1; t += 7 * DAY) ticks.push(t);
-      } else {
-        let y = a.getUTCFullYear(), m = Math.ceil((a.getUTCMonth() + 1) / u.months) * u.months;
-        if (u.months >= 12) { y = Math.ceil((y + 1) / (u.months / 12)) * (u.months / 12); m = 0; }
-        for (let t = Date.UTC(y, m, 1); t <= t1; t = Date.UTC(new Date(t).getUTCFullYear(), new Date(t).getUTCMonth() + u.months, 1))
-          if (t >= t0) ticks.push(t);
-      }
-      if (ticks.length <= room) return ticks.map((t) => ({ t, label: u.label(new Date(t)) }));
-    }
-    return [];
-  });
+  let xTicks = $derived(dateTicks(t0, t1, iw));
 
   function path(line, k) {
     return line.map((p, i) => `${i ? 'L' : 'M'}${x(p.t).toFixed(1)},${y(val(p, k)).toFixed(1)}`).join('');

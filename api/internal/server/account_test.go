@@ -294,3 +294,56 @@ func TestPlainHTTPIsRedirected(t *testing.T) {
 		}
 	}
 }
+
+func TestSharing(t *testing.T) {
+	st := testStore(t)
+	gin.SetMode(gin.TestMode)
+	ctx := context.Background()
+	for _, q := range []string{
+		`UPDATE projects SET name = '<b>"Lara" & co</b>' WHERE slug = 'laravel'`,
+		`INSERT INTO snapshots (source_id, kind, ref_name, commit_sha, committed_at, status)
+		 SELECT id, 'daily', d::text, '\\x01', d, 'done' FROM sources, generate_series(now() - interval '60 days', now() - interval '1 day', interval '1 day') d WHERE series = 'framework'`,
+		`INSERT INTO snapshots (source_id, kind, ref_name, commit_sha, committed_at, status) SELECT id, 'head', 'HEAD', '\\x02', now(), 'done' FROM sources WHERE series = 'framework'`,
+		`INSERT INTO snapshot_stats SELECT id, 'x', 'src', 'PHP', 10, CASE kind WHEN 'head' THEN 220000 ELSE 200000 END, 5, 5 FROM snapshots`,
+	} {
+		if _, err := st.DB.Exec(ctx, strings.ReplaceAll(q, `\\\\x`, `\\x`)); err != nil {
+			t.Fatal(err, q)
+		}
+	}
+	srv := New(st, Config{PublicURL: "https://h.example"}, fstest.MapFS{"index.html": {Data: []byte("<html><head></head></html>")}})
+	r := srv.Router()
+	get := func(path string) (int, string, http.Header) {
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
+		return w.Code, w.Body.String(), w.Header()
+	}
+
+	for path, want := range map[string]string{
+		"/badge/laravel.svg": ">220K<", "/badge/laravel.svg?metric=lines": ">220K<", "/badge/laravel.svg?metric=growth": ">+10%<",
+		"/badge/no/such/repo.svg": ">unknown<",
+	} {
+		if code, body, h := get(path); code != 200 || !strings.Contains(body, want) || h.Get("Content-Type") != "image/svg+xml; charset=utf-8" || h.Get("Cache-Control") == "" {
+			t.Errorf("%s: %d %s", path, code, body)
+		}
+	}
+	for path, want := range map[string]int{"/og/p/laravel.png": 200, "/og/compare.png?p=laravel&p=chromium&p=nope": 200, "/og/p/nope.png": 404, "/og/compare.png": 404} {
+		if code, body, _ := get(path); code != want || code == 200 && !strings.HasPrefix(body, "\x89PNG") {
+			t.Errorf("%s: %d", path, code)
+		}
+	}
+
+	// names are other people's text
+	_, page, _ := get("/p/laravel")
+	if strings.Contains(page, "<b>") || !strings.Contains(page, `<title>&lt;b&gt;&#34;Lara&#34; &amp; co&lt;/b&gt;: 220,000 lines of code</title>`) ||
+		!strings.Contains(page, `content="https://h.example/og/p/laravel.png"`) {
+		t.Errorf("project page: %s", page)
+	}
+	_, page, _ = get(`/compare?p=laravel&p=chromium&p="><script>&from=start`)
+	if strings.Contains(page, "<script>") || !strings.Contains(page, "vs Chromium: lines of code") ||
+		!strings.Contains(page, `content="https://h.example/og/compare.png?from=start&amp;p=laravel&amp;p=chromium"`) {
+		t.Errorf("compare page: %s", page)
+	}
+	if _, page, _ = get("/p/nope"); strings.Contains(page, "og:image\"") {
+		t.Error("picture for an unknown project")
+	}
+}

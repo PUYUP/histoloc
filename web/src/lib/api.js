@@ -13,6 +13,7 @@ export const api = {
   deleteMe: () => req('/api/me', { method: 'DELETE' }),
   projects: () => req('/api/projects'),
   resolve: (slug) => req(`/api/resolve?slug=${encodeURIComponent(slug)}`),
+  timeline: (slug) => req(`/api/timeline?slug=${encodeURIComponent(slug)}`),
   project: (id) => req(`/api/projects/${id}`),
   series: (id, kinds = 'tag,head,daily') => req(`/api/projects/${id}/series?kinds=${kinds}`),
   snapshot: (id) => req(`/api/snapshots/${id}`),

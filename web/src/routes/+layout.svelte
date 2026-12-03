@@ -13,6 +13,7 @@
   <a href="/" class="brand">histoloc</a>
   <span class="tag">Historical Line of Code</span>
   <nav>
+    <a href="/compare">Compare</a>
     {#if session.user}
       <a class="me" href={profilePath(session.user)}><Avatar user={session.user} size={24} />{session.user.name}</a>
     {:else if session.providers.length}
@@ -90,7 +91,7 @@
     max-width: 1100px; margin: 0 auto; padding: 20px 24px 8px;
   }
   .brand { font-weight: 700; font-size: 20px; color: var(--text-primary); }
-  nav { margin-left: auto; align-self: center; font-size: 14px; }
+  nav { display: flex; align-items: center; gap: 18px; margin-left: auto; align-self: center; font-size: 14px; }
   .me { display: inline-flex; align-items: center; gap: 8px; color: var(--text-primary); }
   .tag { color: var(--text-secondary); font-size: 14px; }
   main { max-width: 1100px; margin: 0 auto; padding: 8px 24px 48px; }

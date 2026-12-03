@@ -6,6 +6,7 @@
   import LocChart from '$lib/LocChart.svelte';
   import ChurnChart from '$lib/ChurnChart.svelte';
   import BarChart from '$lib/BarChart.svelte';
+  import Share from '$lib/Share.svelte';
 
   let pid = $state(null);
   let project = $state(null);
@@ -238,7 +239,7 @@
       <h1>{project.name}</h1>
       <div class="muted">{project.description || project.slug}</div>
     </div>
-    <button onclick={refresh}>Refresh</button>
+    <div class="actions"><a href="/compare?p={encodeURIComponent(project.slug)}">Compare</a><button onclick={refresh}>Refresh</button></div>
   </div>
   {#if notice}<p class="muted">{notice}</p>{/if}
 
@@ -500,6 +501,9 @@
     </table>
   </div>
 
+  <h2>Badge for your README</h2>
+  <div class="card"><Share slug={project.slug} name={project.name} /></div>
+
   <h2>Sources</h2>
   <div class="card">
     <table>
@@ -538,6 +542,7 @@
   .seg button.on { background: var(--text-primary); color: var(--surface-1); border-color: var(--text-primary); }
   .scroll { max-height: 460px; overflow: auto; }
   .stale { opacity: .45; }
+  .actions { display: flex; align-items: center; gap: 16px; }
   .part { font-size: 19px; margin-top: 34px; }
   h3 { font-size: 16px; margin: 24px 0 10px; }
   .options { display: flex; flex-direction: column; gap: 10px; }

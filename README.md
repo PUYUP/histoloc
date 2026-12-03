@@ -78,6 +78,13 @@ Verifikasi:
 - **Commits = author atau co-author** (`Co-authored-by`), dihitung sekali per commit, sama seperti halaman contributors GitHub. Kolom "As author" dan "Co-authored" memberi rinciannya. Baris kode dikreditkan ke author utama (Histogram), atau ke semua co-author juga seperti di GitHub (Myers). Cocok dengan GitHub: laravel/rust-framework Taylor Otwell 1.979 vs 1.978 dan Amp 1.726 vs 1.725 (selisih 1 commit karena waktu sinkronisasi).
 - **Hotspot:** file yang paling sering diubah (jumlah commit, jumlah orang, +/−), dari tabel `churn_files`.
 
+## Berbagi
+
+- **Badge README:** `/badge/<slug>.svg`, dengan `?metric=lines` (total baris) atau `?metric=growth` (30 hari). Markdown siap salin ada di bagian bawah halaman project.
+- **Perbandingan:** `/compare?p=<slug>&p=<slug>`, paling banyak 3 project (garis bisa bersilangan, dan hanya tiga warna pertama yang tetap terbedakan untuk semua orang). `from=start` menyejajarkan hari pertama, `count=own` hanya src + tests.
+- **Pratinjau link:** `/og/p/<slug>.png` dan `/og/compare.png?p=...` (1200×630, digambar di Go). Judul, deskripsi, dan tag Open Graph disisipkan ke `index.html` oleh API, karena perayap tidak menjalankan JavaScript. Butuh `PUBLIC_URL`.
+- **Garis waktu project** (`/api/timeline?slug=`) = jumlah semua repo dalam project; repo pendahulu (Laravel 1-3) berhenti saat penerusnya mulai.
+
 ## Login dan profil
 
 - **Penyedia:** GitHub dan GitLab.com (OAuth 2 + PKCE, `api/internal/auth`). Aktif kalau `PUBLIC_URL` dan `*_CLIENT_ID`/`*_CLIENT_SECRET` diisi di `.env`.
