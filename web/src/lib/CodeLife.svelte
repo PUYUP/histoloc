@@ -12,6 +12,8 @@
   let cols = $derived(known.length > 5 ? known.filter(({ a }) => a >= 30).slice(-5) : known);
   let long = $derived(known.filter(({ a }) => a <= 365).at(-1));
 
+  let most = $derived((report?.cohorts ?? []).reduce((m, c) => (!m || c.today > m.today ? c : m), null));
+
   // ---- layers: an ordered scale, one hue from light (old) to dark (new)
   const H = 300, M = { top: 10, right: 14, bottom: 28, left: 56 };
   let W = $state(800);
@@ -80,7 +82,7 @@
   <div class="facts">
     {#if long}<div><div class="big">{pct(report.alive[long.i])}</div><div class="muted small">of lines are still there<br />after {AGE[long.a]}</div></div>{/if}
     <div><div class="big">{pct(report.today / report.written)}</div><div class="muted small">of all lines ever written are in the<br />code today: {short(report.today)} of {short(report.written)}</div></div>
-    <div><div class="big">{pct(report.cohorts.at(-1).today / report.today)}</div><div class="muted small">of today's code was<br />written in {report.cohorts.at(-1).label}</div></div>
+    {#if most && n > 1}<div><div class="big">{most.label}</div><div class="muted small">gave the most of today's code:<br />{pct(most.today / report.today)} of it</div></div>{/if}
   </div>
 
   <div class="title">When today's code was written</div>
@@ -139,7 +141,7 @@
   {/if}
 
   <p class="muted small note">
-    Source and test lines, followed through every commit{#if multi}{' '}of {report.series.join(' and ')}{/if} up to {day(report.until)}. Renamed files keep their lines. A line that is changed, even slightly,
+    Source and test lines, with comments and blank lines, followed through every commit{#if multi}{' '}of {report.series.join(' and ')}{/if} up to {day(report.until)}. Renamed files keep their lines. A line that is changed, even slightly,
     or moved to another file counts as gone and written anew. Code that stays is not better code: it may be stable, or nobody dares to touch it.
   </p>
 {/if}
