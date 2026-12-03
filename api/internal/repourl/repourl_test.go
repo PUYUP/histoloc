@@ -32,3 +32,17 @@ func TestParse(t *testing.T) {
 		}
 	}
 }
+
+func TestFileURL(t *testing.T) {
+	for _, c := range [][3]string{
+		{"https://github.com/o/r.git", "a/b c#1.php", "https://github.com/o/r/blob/abc/a/b%20c%231.php"},
+		{"https://gitlab.com/g/s/r.git", "x.go", "https://gitlab.com/g/s/r/-/blob/abc/x.go"},
+		{"https://codeberg.org/o/r.git", "x.go", "https://codeberg.org/o/r/src/commit/abc/x.go"},
+		{"https://chromium.googlesource.com/chromium/src.git", "DEPS", "https://chromium.googlesource.com/chromium/src/+/abc/DEPS"},
+		{"https://example.com/o/r.git", "x", ""},
+	} {
+		if got := FileURL(c[0], "abc", c[1]); got != c[2] {
+			t.Errorf("%s %s: got %s", c[0], c[1], got)
+		}
+	}
+}

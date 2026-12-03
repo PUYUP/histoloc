@@ -84,3 +84,32 @@ func Parse(raw string) (Repo, error) {
 	}
 	return Repo{Host: host, Path: parts}, nil
 }
+
+// FileURL is the web page of a file at a commit; repo is a canonical clone URL. "" = unknown host.
+func FileURL(repo, sha, path string) string {
+	base := strings.TrimSuffix(repo, ".git")
+	u, err := url.Parse(base)
+	if err != nil || u.Scheme != "https" {
+		return ""
+	}
+	segs := strings.Split(path, "/")
+	for i := range segs {
+		segs[i] = url.PathEscape(segs[i])
+	}
+	mid := ""
+	switch {
+	case u.Host == "github.com":
+		mid = "/blob/"
+	case u.Host == "gitlab.com":
+		mid = "/-/blob/"
+	case u.Host == "codeberg.org":
+		mid = "/src/commit/"
+	case u.Host == "bitbucket.org":
+		mid = "/src/"
+	case strings.HasSuffix(u.Host, ".googlesource.com"):
+		mid = "/+/"
+	default:
+		return ""
+	}
+	return base + mid + sha + "/" + strings.Join(segs, "/")
+}
