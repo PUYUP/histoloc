@@ -66,10 +66,12 @@
     return days < 150 ? 'week' : days < 4 * 365 ? 'month' : 'quarter';
   }
 
+  let churnLoading = $state(false); // the numbers shown still belong to the previous choice
   let churnSeq = 0; // only the latest request may update the chart
   async function loadChurn() {
     if (!pid) return;
     const seq = ++churnSeq;
+    churnLoading = true;
     const b = bucket ?? autoBucket();
     try {
       const c = await api.churn(pid, b, [...visible].join(','), churnCount);
@@ -77,6 +79,7 @@
     } catch (e) {
       if (seq === churnSeq) churn = null;
     }
+    if (seq === churnSeq) churnLoading = false;
   }
 
   let peopleSeq = 0; // only the latest request may update the tables
@@ -292,9 +295,10 @@
         <button class:on={churnView === 'table'} onclick={() => (churnView = 'table')}>Table</button>
       </div>
     </div>
+    <div class:stale={churnLoading} aria-busy={churnLoading}>
     <p class="muted small churn-sum">
       {num(churnTotals.commits)} commits · <Delta v={churnTotals.added} kind="add" /> / <Delta v={churnTotals.removed} kind="del" /> lines
-      ({[...visible].join(', ')}){#if churn?.pending} · analysing: {num(churn.done)} of {num(churn.done + churn.pending)} commits done{/if}
+      ({[...visible].join(', ')}){#if churn?.pending} · analysing: {num(churn.done)} of {num(churn.done + churn.pending)} commits done{/if}{#if churnLoading} · <b>updating…</b>{/if}
     </p>
     {#if churnView === 'chart'}
       <ChurnChart buckets={churnBuckets} bucket={bucket ?? autoBucket()} />
@@ -314,6 +318,7 @@
         </table>
       </div>
     {/if}
+    </div>
   </div>
 
   <p class="muted small note">
@@ -469,6 +474,7 @@
   .seg button:last-child { border-radius: 0 7px 7px 0; }
   .seg button.on { background: var(--text-primary); color: var(--surface-1); border-color: var(--text-primary); }
   .scroll { max-height: 460px; overflow: auto; }
+  .stale { opacity: .45; }
   .note { margin: 8px 2px 0; }
   .since { margin: -4px 0 10px; }
   .churn-sum { margin: -4px 0 8px; }
