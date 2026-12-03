@@ -92,7 +92,7 @@ Verifikasi:
 
 ### Go public lewat Cloudflare Tunnel
 
-Arahkan hostname tunnel ke `http://localhost:8080`, lalu isi `.env`: `PUBLIC_URL=https://<hostname>`, `TRUSTED_PROXIES=172.16.0.0/12`, dan `API_PORT=127.0.0.1:8080` supaya API hanya bisa dicapai lewat tunnel. Dengan `TRUSTED_PROXIES` terisi, port 8080 tidak boleh terbuka langsung, karena header alamat IP bisa dipalsukan.
+Buat tunnel di Cloudflare, arahkan public hostname ke `http://api:8080`, lalu isi `.env`: `TUNNEL_TOKEN=...`, `COMPOSE_PROFILES=tunnel`, `PUBLIC_URL=https://<hostname>`, `TRUSTED_PROXIES=172.16.0.0/12`, dan `API_PORT=127.0.0.1:8080` supaya API hanya bisa dicapai lewat tunnel. Dengan `TRUSTED_PROXIES` terisi, port 8080 tidak boleh terbuka langsung, karena header alamat IP bisa dipalsukan.
 
 ## Hasil PoC (2 Des 2026, MacBook, koneksi rumah)
 

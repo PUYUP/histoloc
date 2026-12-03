@@ -85,6 +85,18 @@ services:
     depends_on: [api]
     mem_limit: 64m
 
+  # Cloudflare Tunnel of its own: reaches only the api container, no open router port needed.
+  # In Cloudflare, point the public hostname to  http://api:8080
+  cloudflared:
+    <<: *hardening
+    profiles: ["tunnel"]
+    image: cloudflare/cloudflared:2026.10.3
+    command: tunnel --no-autoupdate run
+    environment: { TUNNEL_TOKEN: "${TUNNEL_TOKEN:-}" }
+    read_only: true
+    depends_on: [api]
+    mem_limit: 128m
+
 volumes:
   pg:
   scanner-data:
