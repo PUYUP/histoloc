@@ -1,5 +1,6 @@
 <script>
   import { num, short } from './fmt.js';
+  import { barForKey } from './pick.js';
 
   /**
    * One measure per period. buckets: [{at, value, extra?}]; `extra` is an optional
@@ -58,8 +59,8 @@
     if (onpick && b?.value) onpick(b, (bucket === 'week' ? 'week of ' : '') + label(b.at, true));
   };
   function onKey(e) {
-    const to = { ArrowLeft: (hover ?? n) - 1, ArrowRight: (hover ?? -1) + 1, Home: 0, End: n - 1 }[e.key];
-    if (to !== undefined) hover = Math.max(0, Math.min(n - 1, to));
+    const to = barForKey(e.key, hover, n);
+    if (to !== undefined) hover = to;
     else if (e.key === 'Enter' || e.key === ' ') pick();
     else return;
     e.preventDefault();

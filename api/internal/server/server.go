@@ -84,10 +84,11 @@ func (s *Server) Router() *gin.Engine {
 	api.POST("/projects/:id/refresh", s.refresh)
 	api.GET("/projects/:id/jobs", s.jobs)
 	api.GET("/projects/:id/churn", s.churn)
+	api.GET("/projects/:id/churn/commits", s.behindBar)
 	api.GET("/projects/:id/contributors", s.contributors)
 	api.GET("/projects/:id/activity", s.activity)
-	api.GET("/projects/:id/activity/commits", s.activityList)
-	api.GET("/projects/:id/activity/people", s.activityList)
+	api.GET("/projects/:id/activity/commits", s.behindBar)
+	api.GET("/projects/:id/activity/people", s.behindBar)
 	api.GET("/projects/:id/hotspots", s.hotspots)
 	api.GET("/projects/:id/ai", s.ai)
 	api.GET("/projects/:id/risk", s.risk)
@@ -442,9 +443,10 @@ func (s *Server) activity(c *gin.Context) {
 	c.JSON(200, r)
 }
 
-// GET /api/projects/:id/activity/commits|people?bucket=quarter&at=2026-07-01&offset=50, with the
-// filters of /activity: what is behind the bar that starts on that day, 50 at a time.
-func (s *Server) activityList(c *gin.Context) {
+// GET /api/projects/:id/activity/commits|people and /churn/commits, with the parameters of
+// /activity and /churn plus ?at=2026-07-01&offset=50 (and series for churn): what is behind the
+// bar that starts on that day, 50 at a time.
+func (s *Server) behindBar(c *gin.Context) {
 	pid, ok := id(c)
 	if !ok {
 		return
@@ -453,9 +455,11 @@ func (s *Server) activityList(c *gin.Context) {
 	if !ok {
 		return
 	}
+	churn := strings.HasSuffix(c.FullPath(), "/churn/commits")
+	bucket := c.DefaultQuery("bucket", "month")
 	from, err := time.Parse(time.DateOnly, c.Query("at"))
-	to, ok := store.PeriodEnd(c.DefaultQuery("bucket", "month"), from)
-	if err != nil || !ok {
+	to, ok := store.PeriodEnd(bucket, from)
+	if err != nil || !ok || (bucket == "day" && !churn) {
 		c.JSON(400, gin.H{"error": "at must be the first day of a week (Sunday), month, quarter or year, as bucket says"})
 		return
 	}
@@ -466,9 +470,12 @@ func (s *Server) activityList(c *gin.Context) {
 	}
 	const page = 50
 	var r any
-	if strings.HasSuffix(c.FullPath(), "/people") {
+	switch {
+	case churn:
+		r, err = s.St.ChurnCommits(c, pid, f.Series, f.Kinds, c.Query("count") == "commit", f.Myers, from, to, offset, page)
+	case strings.HasSuffix(c.FullPath(), "/people"):
 		r, err = s.St.ActivityPeople(c, pid, f, from, to, offset, page)
-	} else {
+	default:
 		r, err = s.St.ActivityCommits(c, pid, f, from, to, offset, page)
 	}
 	if err != nil {

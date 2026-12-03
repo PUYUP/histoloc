@@ -90,7 +90,8 @@
   let people = $state(null);
   let activity = $state([]);
   let activityQuery = $state({ bucket: 'month' }); // what the activity charts were asked with
-  let picked = $state(null); // the bar that was clicked
+  let picked = $state(null); // the bar that was clicked, there or in the churn chart
+  let churnQuery = $state({});
   let hotspots = $state([]);
   let aiReport = $state(null);
   let riskReport = $state(null);
@@ -123,8 +124,12 @@
     churnLoading = true;
     const b = bucket ?? autoBucket();
     try {
-      const c = await api.churn(pid, b, [...changeKinds].join(','), churnCount, algo);
-      if (seq === churnSeq) churn = c;
+      const q = { bucket: b, kinds: [...changeKinds].join(','), count: churnCount, algo };
+      const c = await api.churn(pid, q.bucket, q.kinds, q.count, q.algo);
+      if (seq === churnSeq) {
+        churn = c;
+        churnQuery = q;
+      }
     } catch (e) {
       if (seq === churnSeq) churn = null;
     }
@@ -192,6 +197,9 @@
       m.set(k, t);
     }
     return [...m.values()].sort((a, b) => +new Date(a.at) - +new Date(b.at));
+  });
+  const pickChurn = (b, label) => (picked = {
+    list: 'churn/commits', at: b.at, label, query: { ...churnQuery, series: churnSeries === 'all' ? '' : churnSeries }
   });
   let churnTotals = $derived(churnBuckets.reduce((t, b) => ({
     commits: t.commits + b.commits, added: t.added + b.added, removed: t.removed + b.removed
@@ -413,7 +421,7 @@
       ({kindsText}){#if churn?.pending}{' '}· analysing: {num(churn.done)} of {num(churn.done + churn.pending)} commits done{/if}{#if churnLoading}{' '}· <b>updating…</b>{/if}
     </p>
     {#if churnView === 'chart'}
-      <ChurnChart buckets={churnBuckets} bucket={bucket ?? autoBucket()} {netLabel} />
+      <ChurnChart buckets={churnBuckets} bucket={bucket ?? autoBucket()} {netLabel} onpick={pickChurn} />
     {:else}
       <div class="scroll">
         <table>
@@ -421,7 +429,7 @@
           <tbody>
             {#each churnBuckets.slice().reverse() as b}
               <tr>
-                <td>{day(b.at)}</td><td class="num">{num(b.commits)}</td>
+                <td>{day(b.at)}</td><td class="num">{#if b.commits}<button class="link" onclick={() => pickChurn(b, `${churnQuery.bucket} from ${day(b.at)}`)}>{num(b.commits)}</button>{:else}0{/if}</td>
                 <td class="num"><Delta v={b.added} kind="add" /></td><td class="num"><Delta v={b.removed} kind="del" /></td>
                 <td class="num"><Delta v={b.net_code} kind="net" /></td>
               </tr>
@@ -497,12 +505,12 @@
   <h3>Activity</h3>
   <div class="card">
     <div class="multiples">
-      <BarChart buckets={commitBars} bucket={activityQuery.bucket} title="Commits" unit="commits" onpick={(b, label) => (picked = { what: 'commits', at: b.at, label })} />
-      <BarChart buckets={authorBars} bucket={activityQuery.bucket} title="Active contributors" unit="people" onpick={(b, label) => (picked = { what: 'people', at: b.at, label })} />
+      <BarChart buckets={commitBars} bucket={activityQuery.bucket} title="Commits" unit="commits" onpick={(b, label) => (picked = { list: 'activity/commits', query: activityQuery, at: b.at, label })} />
+      <BarChart buckets={authorBars} bucket={activityQuery.bucket} title="Active contributors" unit="people" onpick={(b, label) => (picked = { list: 'activity/people', query: activityQuery, at: b.at, label })} />
     </div>
   </div>
   {#if picked}
-    <ActivityDialog {pid} {...picked} query={activityQuery} showSeries={project.sources.length > 1 && churnSeries === 'all'} onclose={() => (picked = null)} />
+    <ActivityDialog {pid} {...picked} showSeries={project.sources.length > 1 && churnSeries === 'all'} onclose={() => (picked = null)} />
   {/if}
 
   <h3>Hotspots</h3>
@@ -584,7 +592,10 @@
 {/if}
 
 <style>
-  .head { display: flex; justify-content: space-between; align-items: flex-start; margin: 8px 0 12px; }
+  .head { display: flex; flex-wrap: wrap; gap: 8px 16px; justify-content: space-between; align-items: flex-start; margin: 8px 0 12px; }
+  .head > div:first-child { flex: 1 1 300px; min-width: 0; overflow-wrap: anywhere; }
+  .link { padding: 0; border: 0; background: none; color: var(--accent); font-size: inherit; }
+  .link:hover { text-decoration: underline; }
   h1 { margin: 0; font-size: 26px; }
   h2 { font-size: 16px; margin: 28px 0 10px; }
   .err { color: var(--danger); }

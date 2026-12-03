@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"net/http/httptest"
+	"strconv"
+	"strings"
 	"testing"
 	"testing/fstest"
 
@@ -37,7 +39,7 @@ INSERT INTO churn_pairs (source_id, kind, new_sha, base_sha, committed_at, statu
 	get := func(path string, code int, v any) {
 		t.Helper()
 		w := httptest.NewRecorder()
-		r.ServeHTTP(w, httptest.NewRequest("GET", "/api/projects/901/activity"+path, nil))
+		r.ServeHTTP(w, httptest.NewRequest("GET", strings.Replace("/api/projects/901/activity"+path, "/activity/..", "", 1), nil))
 		if w.Code != code {
 			t.Fatalf("%s: %d %s", path, w.Code, w.Body)
 		}
@@ -63,6 +65,41 @@ INSERT INTO churn_pairs (source_id, kind, new_sha, base_sha, committed_at, statu
 				get("/people"+q+at, 200, &p)
 				if c.Total != b.Commits || p.Total != b.Authors || int64(len(p.People)) != b.Authors {
 					t.Errorf("%s: bar %+v, lists %d commits and %d people", q+at, b, c.Total, p.Total)
+				}
+			}
+		}
+	}
+
+	// churn: merges and bots count there, and the lines of the commits add up to the bar
+	if _, err := st.DB.Exec(ctx, `
+INSERT INTO churn_stats (pair_id, component, kind, language, files_added, files_removed, files_modified, files_moved, lines_added, lines_removed, net_code, net_comment, net_blank)
+SELECT p.id, 'x', k, 'Go', 0, 0, 1, 0, 3 + p.id % 5, p.id % 3, 0, 0, 0 FROM churn_pairs p, unnest(ARRAY['src', 'docs']) k WHERE p.source_id = 901 AND p.new_sha <> '\xad';
+INSERT INTO commit_lines (source_id, sha, day, added, removed) SELECT 901, new_sha, (committed_at AT TIME ZONE 'UTC')::date - 1, 9, 1 FROM churn_pairs WHERE source_id = 901 AND NOT is_merge;
+INSERT INTO commit_files (source_id, sha, path, component, kind, language, status, added, removed) SELECT 901, sha, 'a.go', 'x', 'src', 'Go', 'M', 9, 1 FROM commit_lines WHERE source_id = 901;`); err != nil {
+		t.Fatal(err)
+	}
+	for _, bucket := range []string{"day", "week", "month", "quarter", "year"} {
+		for _, filter := range []string{"&count=pr", "&count=commit", "&count=pr&kinds=src", "&algo=myers", "&algo=myers&kinds=docs"} {
+			var ch store.ChurnSeries
+			q := "?bucket=" + bucket + filter
+			get("/../churn"+q, 200, &ch)
+			if len(ch.Buckets) == 0 {
+				t.Fatal("no bars")
+			}
+			for _, b := range ch.Buckets {
+				var n, added, removed int64
+				for {
+					var c store.ActivityCommits
+					get("/../churn/commits"+q+"&series=main&at="+b.At.UTC().Format("2006-01-02")+"&offset="+strconv.FormatInt(n, 10), 200, &c)
+					for _, x := range c.Commits {
+						added, removed = added+*x.Added, removed+*x.Removed
+					}
+					if n += int64(len(c.Commits)); len(c.Commits) == 0 || n >= c.Total {
+						break
+					}
+				}
+				if n != b.Commits || added != b.Added || removed != b.Removed {
+					t.Errorf("%s: bar %+v, list %d commits +%d -%d", q, b, n, added, removed)
 				}
 			}
 		}

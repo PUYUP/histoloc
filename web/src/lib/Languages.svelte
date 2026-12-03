@@ -43,18 +43,19 @@
   </div>
   <div class="legend">{#each series as s}<span><i style="background: {s.color}"></i>{s.label}</span>{/each}</div>
   <StackedArea times={report.points.map((p) => p.at)} {series} {percent} label="Code by language over time; the table below has today's numbers" />
-  <table>
+  <div class="wide"><table>
     <thead><tr><th>Language</th><th class="num">Lines of code</th><th class="num">Share</th>{#if before}<th class="num">In 12 months</th>{/if}</tr></thead>
     <tbody>
       {#each all ? report.today : report.today.slice(0, 8) as l}
         <tr><td>{l.language}</td><td class="num">{num(l.lines)}</td><td class="num">{((100 * l.lines) / total).toFixed(1)}%</td>{#if before}<td class="num">{delta(l)}</td>{/if}</tr>
       {/each}
     </tbody>
-  </table>
+  </table></div>
   {#if report.today.length > 8}<button class="more" onclick={() => (all = !all)}>{all ? 'Show fewer' : `Show all ${report.today.length} languages`}</button>{/if}
 {/if}
 
 <style>
+  .wide { overflow-x: auto; }
   .none { margin: 0; }
   .controls { display: flex; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
   .legend { display: flex; gap: 16px; flex-wrap: wrap; font-size: 13px; margin-bottom: 6px; }

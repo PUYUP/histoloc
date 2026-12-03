@@ -1,14 +1,16 @@
 <script>
   import { api } from './api.js';
   import { num, day } from './fmt.js';
+  import Delta from './Delta.svelte';
 
   /**
-   * What is behind one bar of the activity charts.
-   * what: 'commits' | 'people', at: first day of the period, label: its name,
-   * query: the filters of the charts (bucket, series, bots, ai, algo)
+   * What is behind one bar of the activity and churn charts.
+   * list: 'activity/commits' | 'activity/people' | 'churn/commits', at: first day of the period,
+   * label: its name, query: what the chart was asked with
    */
-  let { pid, what, at, label, query, showSeries = false, onclose } = $props();
+  let { pid, list, at, label, query, showSeries = false, onclose } = $props();
 
+  let what = $derived(list.split('/')[1]);
   let dialog;
   let rows = $state([]);
   let total = $state(null);
@@ -20,7 +22,7 @@
     loading = true;
     error = '';
     try {
-      const r = await api.activityList(pid, what, { ...query, at: day(at), offset: rows.length });
+      const r = await api.behind(pid, list, { ...query, at: day(at), offset: rows.length });
       if (total === null || r[what].length) total = r.total;
       if (!r[what].length) total = rows.length; // nothing left, whatever was said before
       rows = [...rows, ...r[what]];
@@ -58,7 +60,7 @@
             <li>
               <svelte:element this={c.url ? 'a' : 'div'} class="row" href={c.url || undefined} target={c.url ? '_blank' : undefined} rel={c.url ? 'noopener noreferrer' : undefined}>
                 <span class="title">{c.title || c.sha.slice(0, 10)}</span>
-                <span class="muted small">{names(c).slice(0, 3).join(', ')}{names(c).length > 3 ? ` and ${names(c).length - 3} more` : ''} · {day(c.at)} · <code>{c.sha.slice(0, 7)}</code>{showSeries ? ` · ${c.series}` : ''}</span>
+                <span class="muted small">{names(c).slice(0, 3).join(', ')}{names(c).length > 3 ? ` and ${names(c).length - 3} more` : ''} · {day(c.at)} · <code>{c.sha.slice(0, 7)}</code>{showSeries ? ` · ${c.series}` : ''}{#if c.added !== undefined}{' · '}<Delta v={c.added} kind="add" /> <Delta v={c.removed} kind="del" />{/if}</span>
               </svelte:element>
             </li>
           {/each}

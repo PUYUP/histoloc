@@ -1,9 +1,11 @@
 <script>
   import Delta from './Delta.svelte';
   import { num, short } from './fmt.js';
+  import { barForKey } from './pick.js';
 
-  /** buckets: [{at, commits, added, removed, net_code}] already summed over the chosen series */
-  let { buckets = [], bucket = 'month', netLabel = 'Net code' } = $props();
+  /** buckets: [{at, commits, added, removed, net_code}] already summed over the chosen series.
+   *  onpick(bucket, label): a period was clicked, or chosen with the arrows and Enter */
+  let { buckets = [], bucket = 'month', netLabel = 'Net code', onpick = () => {} } = $props();
 
   const H = 300;
   const M = { top: 14, right: 16, bottom: 30, left: 56 };
@@ -71,6 +73,17 @@
     const i = Math.floor((e.clientX - r.left - M.left) / band);
     hover = i >= 0 && i < n ? i : null;
   }
+  const pick = () => {
+    const b = buckets[hover];
+    if (b?.commits) onpick(b, (bucket === 'week' ? 'week of ' : '') + label(b.at, true));
+  };
+  function onKey(e) {
+    const to = barForKey(e.key, hover, n);
+    if (to !== undefined) hover = to;
+    else if (e.key === 'Enter' || e.key === ' ') pick();
+    else return;
+    e.preventDefault();
+  }
 </script>
 
 <div class="chart" bind:clientWidth={W}>
@@ -104,8 +117,12 @@
         <circle cx={bx(hover) + bw / 2} cy={y(buckets[hover].net_code)} r="4.5" class="net-dot" />
       {/if}
 
-      <rect x={M.left} y={M.top} width={iw} height={ih} fill="transparent" role="presentation"
-        onmousemove={onMove} onmouseleave={() => (hover = null)} />
+      <rect x={M.left} y={M.top} width={iw} height={ih} fill="transparent" class="pick" role="slider" tabindex="0"
+        aria-label="Code churn: arrow keys choose a period, Enter lists its commits"
+        aria-valuemin="0" aria-valuemax={n - 1} aria-valuenow={hover ?? n - 1}
+        aria-valuetext="{label(buckets[hover ?? n - 1].at, true)}: {num(buckets[hover ?? n - 1].commits)} commits, {num(buckets[hover ?? n - 1].added)} lines added, {num(buckets[hover ?? n - 1].removed)} removed"
+        onmousemove={onMove} onmouseleave={() => (hover = null)} onblur={() => (hover = null)}
+        onclick={(e) => { onMove(e); pick(); }} onkeydown={onKey} />
     </svg>
 
     {#if hover !== null}
@@ -115,6 +132,7 @@
         <div class="row"><i style="background: var(--add)"></i>Added<b class="num"><Delta v={b.added} kind="add" /></b></div>
         <div class="row"><i style="background: var(--del)"></i>Removed<b class="num"><Delta v={b.removed} kind="del" /></b></div>
         <div class="row total"><i class="line"></i>{netLabel}<b class="num"><Delta v={b.net_code} kind="net" /></b></div>
+        {#if b.commits}<div class="muted">Click for the commits</div>{/if}
       </div>
     {/if}
   {/if}
@@ -138,6 +156,9 @@
   .axis { fill: var(--text-secondary); font-size: 11px; font-variant-numeric: tabular-nums; }
   .net { fill: none; stroke: var(--text-primary); stroke-width: 2; stroke-linejoin: round; }
   .net-dot { fill: var(--text-primary); stroke: var(--surface-1); stroke-width: 2; }
+  .pick { cursor: pointer; }
+  .pick:focus { outline: none; }
+  .pick:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .empty { padding: 60px 0; text-align: center; }
   .tip {
     position: absolute; top: 40px; width: 186px; pointer-events: none;

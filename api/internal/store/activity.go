@@ -10,8 +10,8 @@ import (
 	"histoloc/api/internal/repourl"
 )
 
-// What is behind one bar of the activity charts. Both lists use the same commits and people as
-// Activity, so their totals are the numbers on the bars.
+// What is behind one bar of the activity and churn charts. Every list selects what its chart
+// counts, so the totals are the numbers on the bars.
 
 type ActivityCommit struct {
 	Series    string    `json:"series"`
@@ -21,6 +21,8 @@ type ActivityCommit struct {
 	Author    string    `json:"author"`
 	CoAuthors []string  `json:"co_authors,omitempty"`
 	URL       string    `json:"url,omitempty"`
+	Added     *int64    `json:"added,omitempty"` // lines of the chosen kinds; only behind the churn chart
+	Removed   *int64    `json:"removed,omitempty"`
 }
 
 type ActivityCommits struct {
@@ -45,6 +47,8 @@ type ActivityPeople struct {
 // (weeks from Sunday); false when no such period starts then.
 func PeriodEnd(bucket string, t time.Time) (time.Time, bool) {
 	switch bucket {
+	case "day":
+		return t.AddDate(0, 0, 1), true
 	case "week":
 		return t.AddDate(0, 0, 7), t.Weekday() == time.Sunday
 	case "month":
@@ -69,20 +73,65 @@ func (s *Store) ActivityCommits(ctx context.Context, project int64, f PeopleFilt
 ids AS (SELECT DISTINCT id, committed_at FROM pf),
 page AS (SELECT id, committed_at FROM ids ORDER BY committed_at DESC, id DESC LIMIT $5 OFFSET $6)
 SELECT (SELECT count(*) FROM ids), so.series, p.new_sha, COALESCE(p.title, ''), page.committed_at, p.author_name, r.url,
-       ARRAY(SELECT DISTINCT ON (x.k) x.n FROM unnest(p.coauthor_keys, p.coauthor_names) x(k, n) WHERE x.k <> p.author_key ORDER BY x.k)
+       `+coAuthors+`, NULL::bigint, NULL::bigint
   FROM page JOIN churn_pairs p ON p.id = page.id JOIN sources so ON so.id = p.source_id JOIN repos r ON r.id = so.repo_id
  ORDER BY page.committed_at DESC, page.id DESC`, project, nil, f.Series, f.Bots, limit, offset)
 	if err != nil {
 		return nil, err
 	}
 	out.Commits, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (ActivityCommit, error) {
-		var c ActivityCommit
-		var sha []byte
-		var repo string
-		err := r.Scan(&out.Total, &c.Series, &sha, &c.Title, &c.At, &c.Author, &repo, &c.CoAuthors)
-		c.SHA = hex.EncodeToString(sha)
-		c.URL = repourl.CommitURL(repo, c.SHA)
-		return c, err
+		return scanCommit(r, &out.Total)
+	})
+	return out, err
+}
+
+const coAuthors = `ARRAY(SELECT DISTINCT ON (x.k) x.n FROM unnest(p.coauthor_keys, p.coauthor_names) x(k, n) WHERE x.k <> p.author_key ORDER BY x.k)`
+
+func scanCommit(r pgx.CollectableRow, total *int64) (ActivityCommit, error) {
+	var c ActivityCommit
+	var sha []byte
+	var repo string
+	err := r.Scan(total, &c.Series, &sha, &c.Title, &c.At, &c.Author, &repo, &c.CoAuthors, &c.Added, &c.Removed)
+	c.SHA = hex.EncodeToString(sha)
+	c.URL = repourl.CommitURL(repo, c.SHA)
+	return c, err
+}
+
+// ChurnCommits lists the commits behind one bar of Churn (perCommit as there) or, with myers, of
+// ChurnMyers: the same selection, so nobody is left out and merges count as the chart says.
+func (s *Store) ChurnCommits(ctx context.Context, project int64, series string, kinds []string, perCommit, myers bool, from, to time.Time, offset, limit int) (*ActivityCommits, error) {
+	src, err := s.sourceIDs(ctx, project)
+	if err != nil {
+		return nil, err
+	}
+	which := "p.kind = 'commit'"
+	if perCommit {
+		which = authored
+	}
+	ids := `SELECT p.id, p.source_id, p.new_sha sha, p.committed_at at, p.committed_at
+  FROM churn_pairs p WHERE p.source_id IN (` + src + `) AND ` + which + ` AND p.status = 'done' AND p.committed_at >= $1 AND p.committed_at < $2`
+	lines := `SELECT COALESCE(sum(cs.lines_added), 0)::bigint a, COALESCE(sum(cs.lines_removed), 0)::bigint r
+                FROM churn_stats cs WHERE cs.pair_id = page.id AND ` + kindCase + ` = ANY($4)`
+	if myers {
+		ids = `SELECT p.id, cl.source_id, cl.sha, cl.day::timestamp AT TIME ZONE 'UTC' at, p.committed_at
+  FROM commit_lines cl LEFT JOIN LATERAL (
+       SELECT id, committed_at FROM churn_pairs p WHERE p.source_id = cl.source_id AND p.new_sha = cl.sha AND p.kind IN ('commit', 'side') LIMIT 1) p ON true
+ WHERE cl.source_id IN (` + src + `) AND cl.day >= ($1::timestamptz AT TIME ZONE 'UTC')::date AND cl.day < ($2::timestamptz AT TIME ZONE 'UTC')::date`
+		lines = `SELECT COALESCE(sum(cs.added), 0)::bigint a, COALESCE(sum(cs.removed), 0)::bigint r
+                FROM commit_files cs WHERE cs.source_id = page.source_id AND cs.sha = page.sha AND ` + kindCase + ` = ANY($4)`
+	}
+	out := &ActivityCommits{Commits: []ActivityCommit{}}
+	rows, err := s.DB.Query(ctx, `WITH ids AS (SELECT i.*, so.series, so.repo_id FROM (`+ids+`) i JOIN sources so ON so.id = i.source_id WHERE $3 = '' OR so.series = $3),
+page AS (SELECT * FROM ids ORDER BY at DESC, committed_at DESC, sha LIMIT $5 OFFSET $6)
+SELECT (SELECT count(*) FROM ids), page.series, page.sha, COALESCE(p.title, ''), page.at, COALESCE(p.author_name, ''), r.url,
+       `+coAuthors+`, l.a, l.r
+  FROM page JOIN repos r ON r.id = page.repo_id LEFT JOIN churn_pairs p ON p.id = page.id CROSS JOIN LATERAL (`+lines+`) l
+ ORDER BY page.at DESC, page.committed_at DESC, page.sha`, from, to, series, kinds, limit, offset)
+	if err != nil {
+		return nil, err
+	}
+	out.Commits, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (ActivityCommit, error) {
+		return scanCommit(r, &out.Total)
 	})
 	return out, err
 }
