@@ -531,6 +531,7 @@ impl Worker {
     /// merged over the whole history, so they do not depend on how far churn goes back.
     fn update_authors(&mut self, sid: i64, mirror: &Scratch, branch: &str, wanted: &std::collections::HashSet<Oid>) -> Result<()> {
         let mut authors = mirror.commit_authors(branch)?;
+        let marks = mirror.ai_marks(branch)?;
         // merge identities over the whole history (bots stay separate)
         // co-authors take part too, so "Claude Opus 5.5" under two emails becomes one person
         let people: Vec<(&str, &str)> = authors
@@ -539,13 +540,12 @@ impl Worker {
             .filter(|(n, e)| !git::is_bot(n, e) && !git::is_ai(n, e))
             .collect();
         let ids = crate::identity::Identities::build(people.into_iter());
-        // bots and AI agents never merge with people; an agent is one identity per email
-        // ("Claude" and "Claude Opus 5.5" both commit as noreply@anthropic.com)
+        // bots and AI agents never merge with people; every model and address of a tool is one identity
         let key = |name: &str, email: &str| {
-            if git::is_bot(name, email) {
+            if let Some(tool) = git::ai_tool(name, email) {
+                format!("ai:{tool}") // before is_bot: "claude[bot]" is an AI agent
+            } else if git::is_bot(name, email) {
                 format!("bot:{}", email.to_lowercase())
-            } else if git::is_ai(name, email) {
-                format!("ai:{}", email.trim().to_lowercase())
             } else {
                 ids.key(name, email)
             }
@@ -555,13 +555,18 @@ impl Worker {
             let shas: Vec<&[u8]> = chunk.iter().map(|a| a.sha.as_slice()).collect();
             let keys: Vec<String> = chunk.iter().map(|a| key(&a.name, &a.email)).collect();
             let names: Vec<&str> = chunk.iter().map(|a| a.name.as_str()).collect();
-            let bots: Vec<bool> = chunk.iter().map(|a| git::is_bot(&a.name, &a.email)).collect();
+            let bots: Vec<bool> = chunk.iter().map(|a| git::is_bot(&a.name, &a.email) && !git::is_ai(&a.name, &a.email)).collect();
             let co: Vec<serde_json::Value> = chunk
                 .iter()
                 .map(|a| {
                     serde_json::json!({
                         "k": a.coauthors.iter().map(|c| key(&c.0, &c.1)).collect::<Vec<_>>(),
                         "n": a.coauthors.iter().map(|c| c.0.clone()).collect::<Vec<_>>(),
+                        // every tool the commit credits in whatever way, each once
+                        "ai": std::iter::once((&a.name, &a.email)).chain(a.coauthors.iter().map(|c| (&c.0, &c.1)))
+                            .filter_map(|(n, e)| git::ai_tool(n, e))
+                            .chain(marks.get(&a.sha).into_iter().flatten().copied())
+                            .collect::<std::collections::BTreeSet<_>>(),
                     })
                 })
                 .collect();
@@ -569,11 +574,13 @@ impl Worker {
                 "UPDATE churn_pairs p
                     SET author_key = t.k, author_name = t.n, author_bot = t.b,
                         coauthor_keys = ARRAY(SELECT jsonb_array_elements_text(t.c->'k')),
-                        coauthor_names = ARRAY(SELECT jsonb_array_elements_text(t.c->'n'))
+                        coauthor_names = ARRAY(SELECT jsonb_array_elements_text(t.c->'n')),
+                        ai_tools = ARRAY(SELECT jsonb_array_elements_text(t.c->'ai'))
                    FROM unnest($2::bytea[], $3::text[], $4::text[], $5::bool[], $6::jsonb[]) AS t(s, k, n, b, c)
                   WHERE p.source_id = $1 AND p.kind IN ('commit', 'side') AND p.new_sha = t.s
                     AND (p.author_key IS DISTINCT FROM t.k OR p.author_name IS DISTINCT FROM t.n
-                         OR p.author_bot <> t.b OR p.coauthor_keys <> ARRAY(SELECT jsonb_array_elements_text(t.c->'k')))",
+                         OR p.author_bot <> t.b OR p.coauthor_keys <> ARRAY(SELECT jsonb_array_elements_text(t.c->'k'))
+                         OR p.ai_tools <> ARRAY(SELECT jsonb_array_elements_text(t.c->'ai')))",
                 &[&sid, &shas, &keys, &names, &bots, &co],
             )?;
         }

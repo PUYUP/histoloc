@@ -7,6 +7,7 @@
   import ChurnChart from '$lib/ChurnChart.svelte';
   import BarChart from '$lib/BarChart.svelte';
   import Share from '$lib/Share.svelte';
+  import AIShare from '$lib/AIShare.svelte';
 
   let pid = $state(null);
   let project = $state(null);
@@ -84,6 +85,7 @@
   let people = $state(null);
   let activity = $state([]);
   let hotspots = $state([]);
+  let aiReport = $state(null);
 
   async function load() {
     try {
@@ -126,6 +128,7 @@
     const kinds = [...changeKinds].join(',');
     const b = bucket ?? autoBucket();
     try {
+      api.ai(pid, { bucket: b === 'day' ? 'week' : b, series, kinds, algo }).then((r) => { if (seq === peopleSeq) aiReport = r; }).catch(() => {});
       const [c, a, h] = await Promise.all([
         api.contributors(pid, { period, series, kinds, bots: bots ? 1 : 0, ai: ai ? 1 : 0, algo, sort: peopleSort, limit: 25 }),
         api.activity(pid, { bucket: b === 'day' ? 'week' : b, series, bots: bots ? 1 : 0, ai: ai ? 1 : 0, algo }),
@@ -337,7 +340,7 @@
         Moving a file without changing it counts as 0 lines, files without a known language are left out, and days are in UTC.
         {#if !project.myers}Myers is offered for whole repositories with fewer than 10,000 commits, as on GitHub.{/if}
       {/if}
-      Applies to code churn, contributors, activity and hotspots.{#if churnSince}{' '}They cover commits since {churnSince}, not the whole history.{/if}
+      Applies to code churn, AI contribution, contributors, activity and hotspots.{#if churnSince}{' '}They cover commits since {churnSince}, not the whole history.{/if}
     </p>
   </div>
 
@@ -394,6 +397,9 @@
     {/if}
     Weeks start on Sunday.
   </p>
+
+  <h3>AI contribution</h3>
+  <div class="card"><AIShare report={aiReport} bucket={bucket ?? autoBucket()} {kindsText} /></div>
 
   <h3>Contributors</h3>
   <div class="card">

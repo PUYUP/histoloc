@@ -2,7 +2,7 @@
   /** README badge of a project, ready to copy */
   let { slug, name } = $props();
 
-  const METRICS = [['code', 'Lines of code'], ['lines', 'Total lines'], ['growth', 'Growth in 30 days']];
+  const METRICS = [['code', 'Lines of code'], ['lines', 'Total lines'], ['growth', 'Growth in 30 days'], ['ai', 'Commits crediting AI']];
   let metric = $state('code');
   let copied = $state(false);
   let path = $derived(`/badge/${slug.split('/').map(encodeURIComponent).join('/')}.svg${metric === 'code' ? '' : `?metric=${metric}`}`);

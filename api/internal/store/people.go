@@ -62,7 +62,7 @@ func commitsCTE(f PeopleFilter) string {
 	}
 	return `
 c AS (
-    SELECT p.id, p.author_key, p.author_name, p.author_bot, p.coauthor_keys, p.coauthor_names, ` + at + `
+    SELECT p.id, p.author_key, p.author_name, p.author_bot, p.coauthor_keys, p.coauthor_names, p.ai_tools, ` + at + `
       FROM churn_pairs p JOIN sources so ON so.id = p.source_id ` + join + `
      WHERE so.project_id = $1 AND ` + authored + ` AND p.status = 'done' AND p.author_key IS NOT NULL
        AND ($2::timestamptz IS NULL OR p.committed_at >= $2)

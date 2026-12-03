@@ -5,7 +5,7 @@
    * One measure per period. buckets: [{at, value, extra?}]; `extra` is an optional
    * second line for the tooltip (e.g. "3 new contributors").
    */
-  let { buckets = [], bucket = 'month', title = '', unit = '' } = $props();
+  let { buckets = [], bucket = 'month', title = '', unit = '', percent = false } = $props();
 
   const H = 180;
   const M = { top: 10, right: 10, bottom: 26, left: 44 };
@@ -29,6 +29,7 @@
   let gap = $derived(band > 6 ? 2 : 0);
   let bw = $derived(Math.max(1, band - gap));
   let scale = $derived.by(() => {
+    if (percent) return { top: 100, step: 25 };
     const max = Math.max(1, ...buckets.map((b) => b.value));
     const step = 10 ** Math.floor(Math.log10(max / 3));
     const s = [1, 2, 2.5, 5, 10].find((f) => max / (step * f) <= 4) * step;
@@ -61,7 +62,7 @@
     <svg width={W} height={H} role="img" aria-label={title}>
       {#each ticks as v}
         <line x1={M.left} x2={M.left + iw} y1={y(v)} y2={y(v)} class={v === 0 ? 'zero' : 'grid'} />
-        <text x={M.left - 6} y={y(v)} class="axis" text-anchor="end" dominant-baseline="middle">{short(v)}</text>
+        <text x={M.left - 6} y={y(v)} class="axis" text-anchor="end" dominant-baseline="middle">{percent ? `${v}%` : short(v)}</text>
       {/each}
       {#each buckets as b, i}
         <path d={bar(bx(i), bw, b.value)} class="bar" opacity={hover === null || hover === i ? 1 : 0.45} />
@@ -76,7 +77,7 @@
       {@const b = buckets[hover]}
       <div class="tip" style="left: {Math.min(bx(hover) + bw + 8, W - 170)}px">
         <div class="tip-h">{label(b.at, true)}</div>
-        <div><b class="num">{num(b.value)}</b> {unit}</div>
+        <div><b class="num">{percent ? `${b.value.toFixed(b.value && b.value < 10 ? 1 : 0)}%` : num(b.value)}</b> {unit}</div>
         {#if b.extra}<div class="muted">{b.extra}</div>{/if}
       </div>
     {/if}

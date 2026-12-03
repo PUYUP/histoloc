@@ -40,7 +40,7 @@ func (s *Server) timeline(c *gin.Context) {
 	c.JSON(200, t)
 }
 
-// GET /badge/<slug>.svg?metric=code|lines|growth
+// GET /badge/<slug>.svg?metric=code|lines|growth|ai
 func (s *Server) badge(c *gin.Context) {
 	slug, ok := strings.CutSuffix(strings.Trim(c.Param("slug"), "/"), ".svg")
 	if !ok {
@@ -60,6 +60,12 @@ func (s *Server) badge(c *gin.Context) {
 				if g, ok := t.Growth(30 * 24 * time.Hour); ok {
 					value = share.Percent(g)
 				}
+			}
+		case "ai": // same filter as the page, so it comes from the same cached result
+			label = "commits crediting AI"
+			var r *store.AIReport
+			if r, err = s.aiResult(c.Request.Context(), t.ID, store.PeopleFilter{Kinds: []string{"src", "tests"}}, "month"); err == nil && r.Commits > 0 {
+				value = fmt.Sprintf("%.0f%%", 100*float64(r.AICommits)/float64(r.Commits))
 			}
 		default:
 			value = share.Short(t.Latest.Code)

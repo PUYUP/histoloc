@@ -216,6 +216,28 @@ impl Scratch {
         Ok(v)
     }
 
+    /// AI tools that commits credit other than as author or co-author: by trailer, or by the line
+    /// Claude Code adds to messages. Only since such tools exist, which keeps it quick.
+    pub fn ai_marks(&self, branch: &str) -> Result<std::collections::HashMap<Oid, Vec<&'static str>>> {
+        let log = |args: &[&str]| -> Result<String> {
+            let mut c = self.cmd();
+            c.args(["log", "--no-merges", "--since=2022-01-01"]).args(args).arg(format!("refs/heads/{branch}"));
+            run(c)
+        };
+        let mut m: std::collections::HashMap<Oid, Vec<&'static str>> = Default::default();
+        let out = log(&["--format=%H%x1f%(trailers:key=Assisted-by,key=Generated-by,key=AI-Assisted,key=Amp-Thread-ID,key=Claude-Session,unfold,separator=%x1e)"])?;
+        for line in out.lines() {
+            let Some((sha, trailers)) = line.split_once('\x1f') else { continue };
+            for tool in trailers.split('\x1e').filter_map(ai_trailer) {
+                m.entry(oid_from_hex(sha)?).or_default().push(tool);
+            }
+        }
+        for sha in log(&["--format=%H", "--fixed-strings", "--grep=Generated with [Claude Code]"])?.lines() {
+            m.entry(oid_from_hex(sha)?).or_default().push("claude");
+        }
+        Ok(m)
+    }
+
     /// (commit, author name, author email, co-authors) for every commit of the branch, with the
     /// repository's .mailmap applied so one person with several names/emails becomes one.
     pub fn commit_authors(&self, branch: &str) -> Result<Vec<CommitAuthor>> {
@@ -756,23 +778,87 @@ pub struct CommitLine {
     pub ts: i64,
 }
 
-/// AI coding agents (Amp, Claude, Copilot, Cursor, ...): real contributors on GitHub's
-/// pages, but labelled so they can be told apart from people.
-pub fn is_ai(name: &str, email: &str) -> bool {
+/// The AI coding tool behind an author or co-author, None for people and for other automation.
+/// Goes by the address the tool itself commits with. A name alone is never enough: Claude is a
+/// first name, and people work at openai.com.
+pub fn ai_tool(name: &str, email: &str) -> Option<&'static str> {
     let (n, e) = (name.trim().to_lowercase(), email.trim().to_lowercase());
-    let domain = e.rsplit('@').next().unwrap_or("");
-    ["ampcode.com", "anthropic.com", "cursor.com", "cursor.sh", "all-hands.dev", "openai.com", "sweep.dev", "factory.ai"]
-        .iter()
-        .any(|d| domain == *d || domain.ends_with(&format!(".{d}")))
-        || e.ends_with("+copilot@users.noreply.github.com")
-        || n == "copilot"
-        || n == "amp"
-        || n == "claude"
-        || n.starts_with("claude ")
-        || n == "cursor agent"
-        || n == "codex"
-        || n == "openhands"
-        || n.ends_with("(aider)")
+    let (local, domain) = e.rsplit_once('@').unwrap_or((e.as_str(), ""));
+    let account = if domain == "users.noreply.github.com" { local.rsplit('+').next().unwrap_or("") } else { "" };
+    let app = n.strip_suffix("[bot]").or_else(|| account.strip_suffix("[bot]")).unwrap_or("");
+    let no_person = local == "noreply" || local == "no-reply" || local == "bot" || local.ends_with("agent");
+    Some(match (local, domain) {
+        (_, "anthropic.com") if no_person => "claude",
+        ("amp", "ampcode.com") => "amp",
+        (_, "ampcode.com") if no_person => "amp",
+        ("cursoragent", _) => "cursor",
+        (_, "cursor.com" | "cursor.sh") if no_person => "cursor",
+        ("codex", "openai.com") => "codex",
+        (_, "openai.com") if no_person => "codex",
+        (_, "all-hands.dev" | "openhands.dev") => "openhands",
+        (_, "aider.chat") => "aider",
+        (_, "factory.ai") if no_person || local.contains("droid") => "droid",
+        (_, "google.com") if no_person && n.starts_with("gemini") => "gemini",
+        (l, "google.com") if l.starts_with("corpagent-") => "google-agent",
+        _ if account == "copilot" || app == "copilot-swe-agent" || app == "github-copilot" || app == "copilot" => "copilot",
+        _ if account == "claude" || app == "claude" || app == "claude-code" => "claude",
+        _ if app == "cursor" || app == "cursoragent" => "cursor",
+        _ if app.contains("codex") => "codex",
+        _ if app.starts_with("devin-ai") => "devin",
+        _ if app.contains("jules") => "jules",
+        _ if app.starts_with("gemini") => "gemini",
+        _ if app.contains("openhands") => "openhands",
+        _ if app.contains("droid") => "droid",
+        _ if app.starts_with("sweep-ai") || app == "sweep-nightly" => "sweep",
+        _ if n.ends_with("(aider)") => "aider",
+        _ if n.starts_with("ai (") && no_person => ai_in_text(&n),
+        _ => return None,
+    })
+}
+
+/// The tool named in free text such as "Claude Opus 5.5 (Medium)"; "other" when none is known.
+pub fn ai_in_text(text: &str) -> &'static str {
+    let t = text.to_lowercase();
+    let word = |w: &str| t.split(|c: char| !c.is_alphanumeric()).any(|x| x == w);
+    for (tool, words) in [
+        ("claude", &["claude", "anthropic"][..]),
+        ("copilot", &["copilot"]),
+        ("cursor", &["cursor"]),
+        ("codex", &["codex", "chatgpt", "gpt", "openai"]),
+        ("gemini", &["gemini"]),
+        ("amp", &["amp", "ampcode"]),
+        ("devin", &["devin"]),
+        ("jules", &["jules"]),
+        ("openhands", &["openhands"]),
+        ("aider", &["aider"]),
+    ] {
+        if words.iter().any(|w| word(w)) {
+            return tool;
+        }
+    }
+    "other"
+}
+
+/// The tool a commit trailer gives credit to (Assisted-by: Gemini, Ai-Assisted: true, ...).
+fn ai_trailer(line: &str) -> Option<&'static str> {
+    let (key, value) = line.split_once(':')?;
+    let value = value.trim();
+    match key.trim().to_lowercase().as_str() {
+        "amp-thread-id" => Some("amp"),
+        "claude-session" => Some("claude"),
+        "assisted-by" | "generated-by" | "ai-assisted" => {
+            let v = value.to_lowercase();
+            let says_no = v.is_empty() || ["no", "none", "false", "n/a", "0"].contains(&v.as_str());
+            // "Assisted-by: Jane Doe <jane@example.com>" thanks a person
+            let person = value.contains('@') && ai_in_text(value) == "other";
+            (!says_no && !person).then(|| ai_in_text(value))
+        }
+        _ => None,
+    }
+}
+
+pub fn is_ai(name: &str, email: &str) -> bool {
+    ai_tool(name, email).is_some()
 }
 
 /// "<sha> <parents...> <unix time>"; a root commit has no parent ("<sha>  <time>").
@@ -915,12 +1001,44 @@ mod tests {
         ] {
             assert!(!is_bot(n, e), "{n} <{e}>");
         }
-        assert!(is_ai("Amp", "amp@ampcode.com"));
-        assert!(is_ai("Claude Opus 5.5", "noreply@anthropic.com"));
-        assert!(is_ai("Copilot", "198982749+Copilot@users.noreply.github.com"));
-        assert!(is_ai("Paul Gauthier (aider)", "paul@example.com"));
-        assert!(!is_ai("Taylor Otwell", "taylor@laravel.com"));
-        assert!(!is_ai("Ampère Dupont", "ampere@example.com"));
+for (n, e, tool) in [
+            ("Amp", "amp@ampcode.com", "amp"),
+            ("Claude Opus 5.5", "noreply@anthropic.com", "claude"),
+            ("claude[bot]", "209825114+claude[bot]@users.noreply.github.com", "claude"),
+            ("Copilot", "198982749+Copilot@users.noreply.github.com", "copilot"),
+            ("copilot-swe-agent[bot]", "198982749+Copilot@users.noreply.github.com", "copilot"),
+            ("Cursor", "cursoragent@cursor.com", "cursor"),
+            ("Gemini", "noreply@google.com", "gemini"),
+            ("corpagent-eng-x (Agent)", "corpagent-eng-x@google.com", "google-agent"),
+            ("AI (Claude Opus 4.7 via Pi)", "noreply@pi.dev", "claude"),
+            ("devin-ai-integration[bot]", "158243242+devin-ai-integration[bot]@users.noreply.github.com", "devin"),
+            ("Paul Gauthier (aider)", "paul@example.com", "aider"),
+        ] {
+            assert_eq!(ai_tool(n, e), Some(tool), "{n} <{e}>");
+        }
+        for (n, e) in [
+            ("Taylor Otwell", "taylor@laravel.com"),
+            ("Ampère Dupont", "ampere@example.com"),
+            ("Claude van der Merwe", "cvandermerwe@google.com"),
+            ("Claude", "claude@example.fr"),
+            ("Brett Wilson", "brettw@openai.com"),
+            ("Googler", "noreply@google.com"),
+            ("Devin Rousso", "devinrousso@microsoft.com"),
+            ("dependabot[bot]", "49699333+dependabot[bot]@users.noreply.github.com"),
+        ] {
+            assert_eq!(ai_tool(n, e), None, "{n} <{e}>");
+        }
+        for (line, tool) in [
+            ("Assisted-by: Gemini", Some("gemini")),
+            ("Assisted-by: Claude Opus 5.5 (Medium)", Some("claude")),
+            ("Ai-Assisted: true", Some("other")),
+            ("AI-assisted: no", None),
+            ("Assisted-by: Jane Doe <jane@example.com>", None),
+            ("Amp-Thread-ID: https://ampcode.com/threads/T-1", Some("amp")),
+            ("Reviewed-by: Claude <c@example.com>", None),
+        ] {
+            assert_eq!(ai_trailer(line), tool, "{line}");
+        }
     }
 
     #[test]

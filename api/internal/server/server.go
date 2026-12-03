@@ -87,6 +87,7 @@ func (s *Server) Router() *gin.Engine {
 	api.GET("/projects/:id/contributors", s.contributors)
 	api.GET("/projects/:id/activity", s.activity)
 	api.GET("/projects/:id/hotspots", s.hotspots)
+	api.GET("/projects/:id/ai", s.ai)
 	api.GET("/projects/:id/events", s.events)
 	api.GET("/snapshots/:id", s.snapshot)
 
@@ -239,6 +240,18 @@ func (s *Server) activityResult(ctx context.Context, pid int64, f store.PeopleFi
 		})
 }
 
+func (s *Server) aiResult(ctx context.Context, pid int64, f store.PeopleFilter, bucket string) (*store.AIReport, error) {
+	f.Bots, f.HideAI = false, false
+	r, err := s.people(ctx, "ai|"+bucket, pid, f, "all",
+		func(ctx context.Context, f store.PeopleFilter) (any, error) {
+			return s.St.AIReport(ctx, pid, bucket, f)
+		})
+	if err != nil {
+		return nil, err
+	}
+	return r.(*store.AIReport), nil
+}
+
 func (s *Server) hotspotsResult(ctx context.Context, pid int64, f store.PeopleFilter, period string, limit int) (any, error) {
 	return s.people(ctx, fmt.Sprintf("hotspots|%d", limit), pid, f, period,
 		func(ctx context.Context, f store.PeopleFilter) (any, error) { return s.St.Hotspots(ctx, pid, f, limit) })
@@ -295,6 +308,9 @@ func (s *Server) warm(ctx context.Context, pid int64) error {
 		return err
 	}
 	if _, err := s.activityResult(ctx, pid, f(), bucket); err != nil {
+		return err
+	}
+	if _, err := s.aiResult(ctx, pid, f(), bucket); err != nil {
 		return err
 	}
 	_, err = s.hotspotsResult(ctx, pid, f(), "all", 25)
@@ -405,6 +421,31 @@ func (s *Server) activity(c *gin.Context) {
 		return
 	}
 	r, err := s.activityResult(c.Request.Context(), pid, f, bucket)
+	if err != nil {
+		fail(c, err)
+		return
+	}
+	c.JSON(200, r)
+}
+
+// GET /api/projects/:id/ai?bucket=month&series=&kinds=&algo=
+func (s *Server) ai(c *gin.Context) {
+	pid, ok := id(c)
+	if !ok {
+		return
+	}
+	f, _, ok := peopleFilter(c)
+	if !ok {
+		return
+	}
+	bucket := c.DefaultQuery("bucket", "month")
+	switch bucket {
+	case "week", "month", "quarter", "year":
+	default:
+		c.JSON(400, gin.H{"error": "bucket must be week, month, quarter or year"})
+		return
+	}
+	r, err := s.aiResult(c.Request.Context(), pid, f, bucket)
 	if err != nil {
 		fail(c, err)
 		return
