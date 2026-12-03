@@ -53,7 +53,7 @@ func (s *Server) Router() *gin.Engine {
 	}
 	// callbacks carry sign-in codes, which do not belong in a log
 	skip := []string{"/api/health", "/auth/github/callback", "/auth/gitlab/callback"}
-	r.Use(gin.Recovery(), gin.LoggerWithConfig(gin.LoggerConfig{SkipPaths: skip}), s.securityHeaders(), s.forceHTTPS, sameOrigin)
+	r.Use(gin.Recovery(), gin.LoggerWithConfig(gin.LoggerConfig{SkipPaths: skip}), s.securityHeaders(), s.forceHTTPS, sameOrigin, compress)
 
 	r.GET("/auth/:provider/login", s.signIn)
 	r.GET("/auth/:provider/callback", s.callback)

@@ -220,16 +220,28 @@ type Point struct {
 }
 
 func (s *Store) Series(ctx context.Context, project int64, kinds []string) ([]Point, error) {
-	rows, err := s.DB.Query(ctx, `
+	src, err := s.sourceIDs(ctx, project)
+	if err != nil {
+		return nil, err
+	}
+	// thousands of cheap index lookups: compiling the query took longer than running it
+	tx, err := s.DB.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SET LOCAL jit = off`); err != nil {
+		return nil, err
+	}
+	rows, err := tx.Query(ctx, `
 SELECT sn.id, so.series, sn.kind, sn.ref_name, sn.committed_at, sn.v_major, sn.prerelease,
-       COALESCE(jsonb_object_agg(k.kind, jsonb_build_array(k.files, k.code, k.comment, k.blank))
-                FILTER (WHERE k.kind IS NOT NULL), '{}'),
-       ch.added, ch.removed, ch.base_ref
+       k.by_kind, ch.added, ch.removed, ch.base_ref
   FROM snapshots sn
   JOIN sources so ON so.id = sn.source_id
   LEFT JOIN LATERAL (
-        SELECT kind, sum(files) files, sum(code) code, sum(comment) comment, sum(blank) blank
-          FROM snapshot_stats WHERE snapshot_id = sn.id GROUP BY kind) k ON true
+        SELECT COALESCE(jsonb_object_agg(kind, jsonb_build_array(files, code, comment, blank)), '{}') by_kind
+          FROM (SELECT kind, sum(files) files, sum(code) code, sum(comment) comment, sum(blank) blank
+                  FROM snapshot_stats WHERE snapshot_id = sn.id GROUP BY kind) x) k ON true
   LEFT JOIN LATERAL (
         SELECT COALESCE(sum(cs.lines_added), 0)::bigint added, COALESCE(sum(cs.lines_removed), 0)::bigint removed,
                max(b.ref_name) base_ref
@@ -238,9 +250,8 @@ SELECT sn.id, so.series, sn.kind, sn.ref_name, sn.committed_at, sn.v_major, sn.p
           LEFT JOIN snapshots b ON b.id = cp.base_snapshot_id
          WHERE cp.snapshot_id = sn.id AND cp.kind = 'prev' AND cp.status = 'done' AND cp.new_sha = sn.commit_sha
          GROUP BY cp.id LIMIT 1) ch ON true
- WHERE so.project_id = $1 AND sn.status = 'done' AND sn.kind = ANY($2)
- GROUP BY sn.id, so.series, ch.added, ch.removed, ch.base_ref
- ORDER BY sn.committed_at NULLS LAST, sn.id`, project, kinds)
+ WHERE sn.source_id IN (`+src+`) AND sn.status = 'done' AND sn.kind = ANY($1)
+ ORDER BY sn.committed_at NULLS LAST, sn.id`, kinds)
 	if err != nil {
 		return nil, err
 	}
