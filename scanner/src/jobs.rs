@@ -329,10 +329,10 @@ impl Worker {
             done += pairs.len() as i64;
             self.progress(job.id, &format!("churn: {}/{} pairs", done.min(total), total));
         }
-        self.myers_source(job, sid, &mirror, &branch, &opts.path_prefixes, since.max(churn_since), until)
+        self.myers_source(job, sid, &mirror, &branch, &opts, since.max(churn_since), until)
     }
 
-    /// Fill commit_lines (see db/migrations/009_commit_lines.sql). GitHub offers these numbers for
+    /// Fill commit_lines and commit_files (see db/migrations/009 and 010). GitHub offers these numbers for
     /// repositories with fewer than 10,000 commits; larger ones would only cost downloads. Once
     /// complete, a repository keeps being updated when it grows past that.
     #[allow(clippy::too_many_arguments)]
@@ -342,7 +342,7 @@ impl Worker {
         sid: i64,
         mirror: &Scratch,
         branch: &str,
-        prefixes: &[String],
+        opts: &churn::ChurnOpts,
         since: Option<NaiveDate>,
         until: Option<NaiveDate>,
     ) -> Result<()> {
@@ -350,7 +350,8 @@ impl Worker {
         const ROUND_BLOBS: usize = 5000;
         let ready: bool = self.main.query_one("SELECT myers FROM sources WHERE id = $1", &[&sid])?.get(0);
         // part of a repository cannot be compared with anything
-        let whole = prefixes.iter().all(|p| p.is_empty());
+        let whole = opts.path_prefixes.iter().all(|p| p.is_empty());
+        let comp_segs: Vec<String> = opts.component_root.split('/').filter(|s| !s.is_empty()).map(str::to_string).collect();
         if !whole || (!ready && mirror.commit_count(branch)? >= MAX_COMMITS) {
             return Ok(());
         }
@@ -374,14 +375,14 @@ impl Worker {
         let mut done = 0;
         for group in todo.chunks(500) {
             let pairs: Vec<(Oid, Option<Oid>)> = group.iter().map(|c| (c.0, None)).collect();
-            let blobs = churn::blobs_per_commit(&mirror.diff_tree(&pairs)?)?;
+            let changes = churn::commit_changes(&mirror.diff_tree(&pairs)?)?;
             let mut rest = group;
             while !rest.is_empty() {
                 // as many commits as fit in one download round, at least one
                 let mut need: std::collections::HashSet<Oid> = Default::default();
                 let mut n = 0;
                 while n < rest.len() {
-                    let b = blobs.get(&rest[n].0).map(Vec::as_slice).unwrap_or_default();
+                    let b = changes.get(&rest[n].0).map(|c| c.blobs.as_slice()).unwrap_or_default();
                     if n > 0 && need.len() + b.len() > ROUND_BLOBS {
                         break;
                     }
@@ -399,14 +400,42 @@ impl Worker {
                 };
                 let shas: Vec<&[u8]> = rest[..n].iter().map(|c| c.0.as_slice()).collect();
                 let days: Vec<NaiveDate> = rest[..n].iter().map(|c| c.1).collect();
-                let added: Vec<i64> = rest[..n].iter().map(|c| counts[&c.0].0).collect();
-                let removed: Vec<i64> = rest[..n].iter().map(|c| counts[&c.0].1).collect();
-                self.main.execute(
+                let added: Vec<i64> = rest[..n].iter().map(|c| counts[&c.0].iter().map(|f| f.1).sum()).collect();
+                let removed: Vec<i64> = rest[..n].iter().map(|c| counts[&c.0].iter().map(|f| f.2).sum()).collect();
+                let files: Vec<(&[u8], &(String, i64, i64), churn::ChurnKey, String)> = rest[..n]
+                    .iter()
+                    .flat_map(|(c, _)| counts[c].iter().map(move |f| (c, f)))
+                    .map(|(c, f)| {
+                        let st = changes.get(c).and_then(|x| x.status.get(&f.0)).copied().unwrap_or('M');
+                        (c.as_slice(), f, churn::bucket_of(&f.0, &comp_segs, opts.markdown_docs), st.to_string())
+                    })
+                    .collect();
+                let mut tx = self.main.transaction()?;
+                tx.execute(
                     "INSERT INTO commit_lines (source_id, sha, day, added, removed)
                      SELECT $1, s, d, a, r FROM unnest($2::bytea[], $3::date[], $4::int8[], $5::int8[]) AS t(s, d, a, r)
                      ON CONFLICT DO NOTHING",
                     &[&sid, &shas, &days, &added, &removed],
                 )?;
+                for part in files.chunks(20_000) {
+                    tx.execute(
+                        "INSERT INTO commit_files (source_id, sha, path, component, kind, language, status, added, removed)
+                         SELECT $1, * FROM unnest($2::bytea[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::int8[], $9::int8[])
+                         ON CONFLICT DO NOTHING",
+                        &[
+                            &sid,
+                            &part.iter().map(|f| f.0).collect::<Vec<_>>(),
+                            &part.iter().map(|f| f.1 .0.as_str()).collect::<Vec<_>>(),
+                            &part.iter().map(|f| f.2 .0.as_str()).collect::<Vec<_>>(),
+                            &part.iter().map(|f| f.2 .1.as_str()).collect::<Vec<_>>(),
+                            &part.iter().map(|f| f.2 .2.as_str()).collect::<Vec<_>>(),
+                            &part.iter().map(|f| f.3.as_str()).collect::<Vec<_>>(),
+                            &part.iter().map(|f| f.1 .1).collect::<Vec<_>>(),
+                            &part.iter().map(|f| f.1 .2).collect::<Vec<_>>(),
+                        ],
+                    )?;
+                }
+                tx.commit()?;
                 done += n;
                 rest = &rest[n..];
                 self.progress(job.id, &format!("churn (Myers): {done}/{} commits", todo.len()));

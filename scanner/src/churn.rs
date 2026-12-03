@@ -186,9 +186,17 @@ fn parse_raw(out: &[u8], prefixes: &[String]) -> Result<HashMap<Oid, Vec<Change>
     Ok(map)
 }
 
-/// Every blob (files and symlinks, not submodules) in `diff-tree --stdin -z --raw` output, per commit.
-pub fn blobs_per_commit(out: &[u8]) -> Result<HashMap<Oid, Vec<Oid>>> {
-    let mut map: HashMap<Oid, Vec<Oid>> = HashMap::new();
+/// What a commit does to its files: blobs needed to diff them (files and symlinks, not
+/// submodules) and the status (A, D or M) per path.
+#[derive(Default)]
+pub struct CommitChanges {
+    pub blobs: Vec<Oid>,
+    pub status: HashMap<String, char>,
+}
+
+/// From `diff-tree --stdin -z --raw` output.
+pub fn commit_changes(out: &[u8]) -> Result<HashMap<Oid, CommitChanges>> {
+    let mut map: HashMap<Oid, CommitChanges> = HashMap::new();
     let mut cur: Option<Oid> = None;
     let mut it = out.split(|&b| b == 0);
     while let Some(tok) = it.next() {
@@ -200,17 +208,32 @@ pub fn blobs_per_commit(out: &[u8]) -> Result<HashMap<Oid, Vec<Oid>>> {
             cur = Some(git::oid_from_hex(std::str::from_utf8(tok)?)?);
             continue;
         }
-        it.next(); // path
+        let path = it.next().ok_or_else(|| anyhow!("raw entry without path"))?;
         let meta: Vec<&[u8]> = tok[1..].split(|&b| b == b' ').collect();
         let (Some(c), true) = (cur, meta.len() >= 5) else { continue };
+        let e = map.entry(c).or_default();
         for (mode, sha) in [(meta[0], meta[2]), (meta[1], meta[3])] {
             let oid = git::oid_from_hex(std::str::from_utf8(sha)?)?;
             if oid != ZERO && mode != b"160000" {
-                map.entry(c).or_default().push(oid);
+                e.blobs.push(oid);
             }
         }
+        let st = match meta[4].first() {
+            Some(b'A') => 'A',
+            Some(b'D') => 'D',
+            _ => 'M', // also type changes
+        };
+        e.status.insert(String::from_utf8_lossy(path).into_owned(), st);
     }
     Ok(map)
+}
+
+/// (component, kind, language) of a path, as in the LOC statistics.
+pub fn bucket_of(path: &str, comp_segs: &[String], markdown_docs: bool) -> ChurnKey {
+    let (comp, kind) = classify_path(path, comp_segs);
+    let lang = lang_of(path).map(|x| x.1).unwrap_or_else(|| UNKNOWN_LANG.to_string());
+    let kind = classify::report_kind(kind, &lang, markdown_docs).to_string();
+    (comp, kind, lang)
 }
 
 fn strip_prefix(path: &str, prefixes: &[String]) -> Option<String> {
@@ -503,7 +526,9 @@ mod tests {
         let raw = format!(
             "{a}\0:100644 100644 {a} {b} M\0laravel/x.php\0:000000 100644 {z} {b} A\0README\0\n:160000 160000 {a} {b} M\0laravel/sub\0"
         );
-        assert_eq!(blobs_per_commit(raw.as_bytes()).unwrap().values().map(Vec::len).sum::<usize>(), 3); // M: 2, A: 1, submodule: 0
+        let cc = &commit_changes(raw.as_bytes()).unwrap()[&git::oid_from_hex(a).unwrap()];
+        assert_eq!(cc.blobs.len(), 3); // M: 2, A: 1, submodule: 0
+        assert_eq!((cc.status["laravel/x.php"], cc.status["README"]), ('M', 'A'));
         let m = parse_raw(raw.as_bytes(), &["laravel".into()]).unwrap();
         let list = &m[&git::oid_from_hex(a).unwrap()];
         assert_eq!(list.len(), 1); // README outside prefix, submodule not a regular file

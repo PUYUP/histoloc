@@ -266,26 +266,29 @@ impl Scratch {
         self.diff_tree_with(&["-z", "--raw", "--no-abbrev"], pairs)
     }
 
-    /// (added, removed) lines of non-merge commits vs their parent, as `git log --numstat`
-    /// counts them with Myers and without rename detection. Needs the blobs to be present.
-    pub fn numstat(&self, commits: &[Oid]) -> Result<std::collections::HashMap<Oid, (i64, i64)>> {
+    /// (path, added, removed) of every file changed by non-merge commits vs their parent, as
+    /// `git log --numstat` counts them with Myers and without rename detection; binary files are
+    /// 0, 0. Needs the blobs to be present.
+    pub fn numstat(&self, commits: &[Oid]) -> Result<std::collections::HashMap<Oid, Vec<(String, i64, i64)>>> {
         let pairs: Vec<(Oid, Option<Oid>)> = commits.iter().map(|c| (*c, None)).collect();
-        let out = self.diff_tree_with(&["--numstat", "--diff-algorithm=myers"], &pairs)?;
+        let out = self.diff_tree_with(&["-z", "--numstat", "--diff-algorithm=myers"], &pairs)?;
         // commits without any change are not listed at all
-        let mut m: std::collections::HashMap<Oid, (i64, i64)> = commits.iter().map(|c| (*c, (0, 0))).collect();
+        let mut m: std::collections::HashMap<Oid, Vec<(String, i64, i64)>> = commits.iter().map(|c| (*c, Vec::new())).collect();
         let mut cur = None;
-        for line in String::from_utf8_lossy(&out).lines() {
-            let mut f = line.split('\t');
-            match (f.next(), f.next()) {
-                (Some(sha), None) => cur = Some(oid_from_hex(sha)?),
-                (Some(a), Some(r)) => {
-                    // binary files are "-\t-"
-                    if let (Ok(a), Ok(r), Some(c)) = (a.parse::<i64>(), r.parse::<i64>(), cur) {
-                        let e = m.entry(c).or_default();
-                        *e = (e.0 + a, e.1 + r);
-                    }
+        for tok in out.split(|&b| b == 0) {
+            let tok = tok.strip_prefix(b"\n").unwrap_or(tok);
+            if tok.is_empty() {
+                continue;
+            }
+            let mut f = tok.splitn(3, |&b| b == b'\t');
+            match (f.next(), f.next(), f.next()) {
+                (Some(sha), None, None) => cur = Some(oid_from_hex(std::str::from_utf8(sha)?)?),
+                (Some(a), Some(r), Some(path)) => {
+                    let n = |b: &[u8]| std::str::from_utf8(b).ok().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0); // "-" = binary
+                    let c = cur.ok_or_else(|| anyhow!("numstat entry without commit"))?;
+                    m.entry(c).or_default().push((String::from_utf8_lossy(path).into_owned(), n(a), n(r)));
                 }
-                _ => {}
+                _ => bail!("unexpected numstat output {:?}", String::from_utf8_lossy(tok)),
             }
         }
         Ok(m)
@@ -818,7 +821,10 @@ mod tests {
         let shas: Vec<Oid> = days.iter().map(|c| c.0).collect();
         let m = s.numstat(&shas).unwrap();
         // newest first: empty, a move is removed + added, unknown languages count, binaries do not
-        assert_eq!(shas.iter().map(|c| m[c]).collect::<Vec<_>>(), [(0, 0), (3, 3), (5, 0)]);
+        let sums: Vec<_> = shas.iter().map(|c| m[c].iter().fold((0, 0), |t, f| (t.0 + f.1, t.1 + f.2))).collect();
+        assert_eq!(sums, [(0, 0), (3, 3), (5, 0)]);
+        assert_eq!(m[&shas[1]], [("a.rs".to_string(), 0, 3), ("b.rs".to_string(), 3, 0)]);
+        assert_eq!(m[&shas[2]].len(), 3);
     }
 
     #[test]

@@ -156,8 +156,8 @@ func (s *Server) churn(c *gin.Context) {
 	}
 	switch c.DefaultQuery("algo", "histogram") {
 	case "histogram":
-	case "myers": // always every commit and all files
-		ch, err := s.St.ChurnMyers(c.Request.Context(), pid, bucket)
+	case "myers": // always every commit
+		ch, err := s.St.ChurnMyers(c.Request.Context(), pid, bucket, kinds)
 		if err != nil {
 			fail(c, err)
 			return
@@ -190,7 +190,7 @@ func (s *Server) churnResult(ctx context.Context, pid int64, bucket string, kind
 func (s *Server) people(ctx context.Context, what string, pid int64, f store.PeopleFilter, period string,
 	run func(context.Context, store.PeopleFilter) (any, error)) (any, error) {
 	slices.Sort(f.Kinds)
-	key := fmt.Sprintf("%s|%d|%s|%q|%q|%t|%t", what, pid, period, f.Series, f.Kinds, f.Bots, f.HideAI)
+	key := fmt.Sprintf("%s|%d|%s|%q|%q|%t|%t|%t", what, pid, period, f.Series, f.Kinds, f.Bots, f.HideAI, f.Myers)
 	return s.cache.get(ctx, pid, key, func(ctx context.Context) (any, error) {
 		f := f
 		f.Since, _ = periodStart(period)
@@ -289,13 +289,14 @@ func periodStart(period string) (*time.Time, bool) {
 	return &t, true
 }
 
-// peopleFilter reads ?period=all|5y|1y|90d&series=&kinds=&bots=1
+// peopleFilter reads ?period=all|5y|1y|90d&series=&kinds=&bots=1&ai=0&algo=myers
 func peopleFilter(c *gin.Context) (store.PeopleFilter, string, bool) {
 	f := store.PeopleFilter{
 		Series: c.Query("series"),
 		Kinds:  strings.Split(c.DefaultQuery("kinds", "src,tests,vendor,docs,other"), ","),
 		Bots:   c.Query("bots") == "1",
 		HideAI: c.Query("ai") == "0",
+		Myers:  c.Query("algo") == "myers",
 	}
 	if f.Series == "all" {
 		f.Series = ""

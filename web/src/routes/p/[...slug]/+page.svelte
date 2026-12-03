@@ -23,9 +23,40 @@
   let bucket = $state(null); // chosen automatically from the time span until the user picks one
   let churnSeries = $state('all');
   let churnView = $state('chart');
-  // git's own counts (Myers) are what people know from GitHub, so they come first where available
-  let algoChoice = $state(null);
-  let algo = $derived(project?.myers ? (algoChoice ?? 'myers') : 'histogram');
+  // One choice for everything below "Changes", remembered in the browser. Until something is
+  // chosen: git's own counts (Myers) of all files where available, as people know them from GitHub.
+  const savedText = (k) => {
+    try {
+      return localStorage.getItem(`histoloc.${k}`);
+    } catch {
+      return null;
+    }
+  };
+  function remember(k, v) {
+    try {
+      localStorage.setItem(`histoloc.${k}`, v);
+    } catch {}
+  }
+  let algoChoice = $state(savedText('algo')); // null | 'myers' | 'histogram'
+  let kindsChoice = $state(savedText('changeKinds')?.split(',').filter((k) => KINDS.includes(k)) ?? null);
+  let algo = $derived(project?.myers && algoChoice !== 'histogram' ? 'myers' : 'histogram');
+  let changeKinds = $derived(new Set(kindsChoice?.length ? kindsChoice : algo === 'myers' ? KINDS : ['src', 'tests']));
+  let allChangeKinds = $derived(KINDS.every((k) => changeKinds.has(k)));
+  let kindsText = $derived(allChangeKinds ? 'all files' : KINDS.filter((k) => changeKinds.has(k)).join(', '));
+  function setAlgo(a) {
+    algoChoice = a;
+    remember('algo', a);
+  }
+  function setChangeKinds(set) {
+    if (!set.size) return; // at least one
+    kindsChoice = KINDS.filter((k) => set.has(k));
+    remember('changeKinds', kindsChoice.join(','));
+  }
+  function toggleChangeKind(k) {
+    const set = new Set(changeKinds);
+    set.has(k) ? set.delete(k) : set.add(k);
+    setChangeKinds(set);
+  }
   let netLabel = $derived(algo === 'myers' ? 'Net lines' : 'Net code');
   let churnCount = $state('pr'); // pr = main line, a merge counts once; commit = every commit, like GitHub
 
@@ -78,7 +109,7 @@
     churnLoading = true;
     const b = bucket ?? autoBucket();
     try {
-      const c = await api.churn(pid, b, [...visible].join(','), churnCount, algo);
+      const c = await api.churn(pid, b, [...changeKinds].join(','), churnCount, algo);
       if (seq === churnSeq) churn = c;
     } catch (e) {
       if (seq === churnSeq) churn = null;
@@ -91,13 +122,13 @@
     if (!pid) return;
     const seq = ++peopleSeq;
     const series = churnSeries === 'all' ? '' : churnSeries;
-    const kinds = [...visible].join(',');
+    const kinds = [...changeKinds].join(',');
     const b = bucket ?? autoBucket();
     try {
       const [c, a, h] = await Promise.all([
-        api.contributors(pid, { period, series, kinds, bots: bots ? 1 : 0, ai: ai ? 1 : 0, sort: peopleSort, limit: 25 }),
-        api.activity(pid, { bucket: b === 'day' ? 'week' : b, series, bots: bots ? 1 : 0, ai: ai ? 1 : 0 }),
-        api.hotspots(pid, { period, series, kinds, bots: bots ? 1 : 0, ai: ai ? 1 : 0, limit: 25 })
+        api.contributors(pid, { period, series, kinds, bots: bots ? 1 : 0, ai: ai ? 1 : 0, algo, sort: peopleSort, limit: 25 }),
+        api.activity(pid, { bucket: b === 'day' ? 'week' : b, series, bots: bots ? 1 : 0, ai: ai ? 1 : 0, algo }),
+        api.hotspots(pid, { period, series, kinds, bots: bots ? 1 : 0, ai: ai ? 1 : 0, algo, limit: 25 })
       ]);
       if (seq !== peopleSeq) return; // a newer filter choice is already on its way
       people = c;
@@ -109,7 +140,7 @@
   }
 
   $effect(() => {
-    period; peopleSort; bots; ai; churnSeries; visible; bucket;
+    period; peopleSort; bots; ai; churnSeries; changeKinds; algo; bucket;
     if (pid && points.length) loadPeople();
   });
 
@@ -126,7 +157,7 @@
   // refetch when the bucket or the kind filter changes
   $effect(() => {
     bucket;
-    visible;
+    changeKinds;
     churnCount;
     algo;
     if (pid && points.length) loadChurn();
@@ -186,7 +217,6 @@
     visible = s;
   }
 
-  let allKinds = $derived(KINDS.every((k) => visible.has(k)));
 
   let releases = $derived(
     points.filter((p) => p.kind !== 'daily').slice().reverse()
@@ -195,16 +225,6 @@
     points.filter((p) => p.kind === 'head').at(-1) ?? points.at(-1)
   );
 </script>
-
-<!-- one choice for the whole page, offered at both charts -->
-{#snippet kindButtons()}
-  <div class="seg" role="group" aria-label="kinds">
-    <button class:on={allKinds} onclick={() => (visible = new Set(allKinds ? ['src', 'tests'] : KINDS))}>All</button>
-    {#each KINDS as k}
-      <button class:on={visible.has(k)} onclick={() => toggle(k)}>{k}</button>
-    {/each}
-  </div>
-{/snippet}
 
 <svelte:head><title>{project?.name ?? 'Project'} · histoloc</title></svelte:head>
 
@@ -246,7 +266,11 @@
           <button class:on={metric === m} onclick={() => (metric = m)}>{l}</button>
         {/each}
       </div>
-      {@render kindButtons()}
+      <div class="seg" role="group" aria-label="kinds">
+        {#each KINDS as k}
+          <button class:on={visible.has(k)} onclick={() => toggle(k)}>{k}</button>
+        {/each}
+      </div>
       <div class="seg" role="group" aria-label="view">
         <button class:on={view === 'chart'} onclick={() => (view = 'chart')}>Chart</button>
         <button class:on={view === 'table'} onclick={() => (view = 'table')}>Table</button>
@@ -272,10 +296,49 @@
     {/if}
   </div>
 
-  <h2>Code churn</h2>
-  {#if churnSince}
-    <p class="muted small since">Churn, contributors, activity and hotspots cover commits since {churnSince}, not the whole history.</p>
-  {/if}
+  <h2 class="part">Changes</h2>
+  <div class="card options">
+    <div class="opt">
+      <span class="muted">Diff</span>
+      <div class="seg" role="group" aria-label="diff algorithm">
+        <button class:on={algo === 'myers'} disabled={!project.myers} onclick={() => setAlgo('myers')}
+          title={project.myers ? '' : 'Only for whole repositories with fewer than 10,000 commits'}>Myers (Git default, GitHub)</button>
+        <button class:on={algo === 'histogram'} onclick={() => setAlgo('histogram')}>Histogram (Gitea, Gerrit)</button>
+      </div>
+    </div>
+    <div class="opt">
+      <span class="muted">Files</span>
+      <div class="seg" role="group" aria-label="changed files">
+        <button class:on={allChangeKinds} onclick={() => setChangeKinds(new Set(allChangeKinds ? ['src', 'tests'] : KINDS))}>All</button>
+        {#each KINDS as k}
+          <button class:on={changeKinds.has(k)} onclick={() => toggleChangeKind(k)}>{k}</button>
+        {/each}
+      </div>
+    </div>
+    {#if churnSeriesNames.length > 1}
+      <div class="opt">
+        <span class="muted">Series</span>
+        <div class="seg" role="group" aria-label="series">
+          {#each ['all', ...churnSeriesNames] as sname}
+            <button class:on={churnSeries === sname} onclick={() => (churnSeries = sname)}>{sname}</button>
+          {/each}
+        </div>
+      </div>
+    {/if}
+    <p class="muted small opt-note">
+      {#if algo === 'myers'}
+        Lines as <code>git log --numstat</code> counts them: a moved file is removed and added, and days are the author's own.
+        {#if allChangeKinds}Code churn then equals GitHub's code frequency page, except for rare commits that GitHub leaves out.
+        {:else}<b>GitHub counts all files:</b> choose All to compare.{/if}
+      {:else}
+        Moving a file without changing it counts as 0 lines, files without a known language are left out, and days are in UTC.
+        {#if !project.myers}Myers is offered for whole repositories with fewer than 10,000 commits, as on GitHub.{/if}
+      {/if}
+      Applies to code churn, contributors, activity and hotspots.{#if churnSince} They cover commits since {churnSince}, not the whole history.{/if}
+    </p>
+  </div>
+
+  <h3>Code churn</h3>
   <div class="card">
     <div class="controls">
       <div class="seg" role="group" aria-label="bucket">
@@ -283,23 +346,10 @@
           <button class:on={(bucket ?? autoBucket()) === b} onclick={() => (bucket = b)}>{l}</button>
         {/each}
       </div>
-      <div class="seg" role="group" aria-label="diff algorithm">
-        <button class:on={algo === 'histogram'} onclick={() => (algoChoice = 'histogram')}>Histogram (Gitea, Gerrit)</button>
-        <button class:on={algo === 'myers'} disabled={!project.myers} onclick={() => (algoChoice = 'myers')}
-          title={project.myers ? '' : 'Only for whole repositories with fewer than 10,000 commits'}>Myers (Git default, GitHub)</button>
-      </div>
       {#if algo === 'histogram'}
         <div class="seg" role="group" aria-label="count">
           <button class:on={churnCount === 'pr'} onclick={() => (churnCount = 'pr')}>Per PR</button>
           <button class:on={churnCount === 'commit'} onclick={() => (churnCount = 'commit')}>Per commit</button>
-        </div>
-        {@render kindButtons()}
-      {/if}
-      {#if churnSeriesNames.length > 1}
-        <div class="seg" role="group" aria-label="series">
-          {#each ['all', ...churnSeriesNames] as sname}
-            <button class:on={churnSeries === sname} onclick={() => (churnSeries = sname)}>{sname}</button>
-          {/each}
         </div>
       {/if}
       <div class="seg" role="group" aria-label="view">
@@ -310,7 +360,7 @@
     <div class:stale={churnLoading} aria-busy={churnLoading}>
     <p class="muted small churn-sum">
       {num(churnTotals.commits)} commits · <Delta v={churnTotals.added} kind="add" /> / <Delta v={churnTotals.removed} kind="del" /> lines
-      ({algo === 'myers' ? 'all files' : [...visible].join(', ')}){#if churn?.pending} · analysing: {num(churn.done)} of {num(churn.done + churn.pending)} commits done{/if}{#if churnLoading} · <b>updating…</b>{/if}
+      ({kindsText}){#if churn?.pending} · analysing: {num(churn.done)} of {num(churn.done + churn.pending)} commits done{/if}{#if churnLoading} · <b>updating…</b>{/if}
     </p>
     {#if churnView === 'chart'}
       <ChurnChart buckets={churnBuckets} bucket={bucket ?? autoBucket()} {netLabel} />
@@ -334,23 +384,15 @@
   </div>
 
   <p class="muted small note">
-    {#if algo === 'myers'}
-      Counted by <code>git log --numstat</code>: every commit except merges, all files, and a moved file counts as removed and added.
-      Days are the author's own. This gives the same numbers as GitHub's code frequency page, except for rare commits that GitHub leaves out.
+    {#if algo === 'histogram' && churnCount === 'pr'}
+      A merged pull request counts once, with its end result; commits made directly on the main branch count one by one.
     {:else}
-      {#if churnCount === 'pr'}
-        A merged pull request counts once, with its end result; commits made directly on the main branch count one by one.
-      {:else}
-        Every commit except merges counts, including those inside merged pull requests.
-      {/if}
-      Moving a file without changing it counts as 0 lines, and files without a known language are left out.
-      {#if !allKinds}Only {[...visible].join(', ') || 'nothing'} is included.{/if}
-      Days are in UTC.
+      Every commit except merges counts, including those inside merged pull requests.
     {/if}
-    Weeks start on Sunday. Contributors and hotspots always use Histogram.
+    Weeks start on Sunday.
   </p>
 
-  <h2>Contributors</h2>
+  <h3>Contributors</h3>
   <div class="card">
     <div class="controls">
       <div class="seg" role="group" aria-label="period">
@@ -367,13 +409,13 @@
     </div>
     {#if people}
       <p class="muted small churn-sum">
-        {num(people.total)} people · {num(people.commits)} commits{churnSeries !== 'all' ? ` · ${churnSeries}` : ''} · lines count {[...visible].join(', ')}
+        {num(people.total)} people · {num(people.commits)} commits{churnSeries !== 'all' ? ` · ${churnSeries}` : ''} · lines count {kindsText}
         · a commit counts for its author and every co-author (like GitHub); lines are credited to the author
         · every non-merge commit, including those inside merged pull requests
       </p>
       <div class="scroll">
         <table>
-          <thead><tr><th class="num">#</th><th>Name</th><th class="num">Commits</th><th class="num">As author</th><th class="num">Co-authored</th><th class="num">Added</th><th class="num">Removed</th><th class="num">Net code</th><th>Active</th><th>Mostly in</th></tr></thead>
+          <thead><tr><th class="num">#</th><th>Name</th><th class="num">Commits</th><th class="num">As author</th><th class="num">Co-authored</th><th class="num">Added</th><th class="num">Removed</th><th class="num">{netLabel}</th><th>Active</th><th>Mostly in</th></tr></thead>
           <tbody>
             {#each people.people as p, i}
               <tr>
@@ -399,7 +441,7 @@
     {/if}
   </div>
 
-  <h2>Activity</h2>
+  <h3>Activity</h3>
   <div class="card">
     <div class="multiples">
       <BarChart buckets={commitBars} bucket={bucket ?? autoBucket()} title="Commits" unit="commits" />
@@ -407,7 +449,7 @@
     </div>
   </div>
 
-  <h2>Hotspots</h2>
+  <h3>Hotspots</h3>
   <div class="card scroll">
     <p class="muted small churn-sum">Files changed by the most commits{period === 'all' ? '' : ' in the selected period'}.</p>
     <table>
@@ -430,7 +472,8 @@
     </table>
   </div>
 
-  <h2>Releases</h2>
+  <h2 class="part">Releases</h2>
+  <p class="muted small since">Lines vs previous always use the Histogram diff, over all kinds of files.</p>
   <div class="card scroll">
     <table>
       <thead><tr><th>Release</th><th>Series</th><th>Date</th><th class="num">Code</th><th class="num">Total lines</th><th class="num">Comments</th><th class="num">Files</th><th class="num">Lines vs previous</th></tr></thead>
@@ -493,6 +536,12 @@
   .seg button.on { background: var(--text-primary); color: var(--surface-1); border-color: var(--text-primary); }
   .scroll { max-height: 460px; overflow: auto; }
   .stale { opacity: .45; }
+  .part { font-size: 19px; margin-top: 34px; }
+  h3 { font-size: 16px; margin: 24px 0 10px; }
+  .options { display: flex; flex-direction: column; gap: 10px; }
+  .opt { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; font-size: 13px; }
+  .opt > span { width: 42px; }
+  .opt-note { margin: 0; }
   .note { margin: 8px 2px 0; }
   .since { margin: -4px 0 10px; }
   .churn-sum { margin: -4px 0 8px; }

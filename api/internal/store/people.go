@@ -19,6 +19,7 @@ type PeopleFilter struct {
 	Kinds  []string   // src, tests, vendor, docs, other (lines only)
 	Bots   bool       // include automation accounts
 	HideAI bool       // leave out AI coding agents (Amp, Claude, Copilot, ...)
+	Myers  bool       // git's own line counts instead of ours; see ChurnMyers
 }
 
 // personID hides the identity key (derived from an email) behind an opaque hash.
@@ -50,15 +51,41 @@ const kindCase = `CASE WHEN cs.kind IN ('src', 'tests', 'vendor', 'docs') THEN c
 // person who merged a PR is not credited with its contents.
 const authored = `((p.kind = 'commit' AND NOT p.is_merge) OR p.kind = 'side')`
 
-// commitsCTE selects the project's analysed authored commits matching the filter as "c".
-const commitsCTE = `
+// commitsCTE selects the project's analysed authored commits matching the filter as "c". With
+// Myers a commit belongs to its author's calendar day, as in ChurnMyers.
+func commitsCTE(f PeopleFilter) string {
+	at, join := "p.committed_at", ""
+	if f.Myers {
+		at = "COALESCE(cl.day::timestamp AT TIME ZONE 'UTC', p.committed_at) committed_at"
+		join = "LEFT JOIN commit_lines cl ON cl.source_id = p.source_id AND cl.sha = p.new_sha"
+	}
+	return `
 c AS (
-    SELECT p.id, p.author_key, p.author_name, p.author_bot, p.coauthor_keys, p.coauthor_names, p.committed_at
-      FROM churn_pairs p JOIN sources so ON so.id = p.source_id
+    SELECT p.id, p.author_key, p.author_name, p.author_bot, p.coauthor_keys, p.coauthor_names, ` + at + `
+      FROM churn_pairs p JOIN sources so ON so.id = p.source_id ` + join + `
      WHERE so.project_id = $1 AND ` + authored + ` AND p.status = 'done' AND p.author_key IS NOT NULL
        AND ($2::timestamptz IS NULL OR p.committed_at >= $2)
        AND ($3 = '' OR so.series = $3)
        AND ($4 OR NOT p.author_bot))`
+}
+
+// statsTable and filesTable are churn_stats and churn_files, or the same columns from git's own
+// counts ($1 = project). There net_code is added - removed lines.
+func statsTable(f PeopleFilter) string {
+	if !f.Myers {
+		return "churn_stats"
+	}
+	return `(SELECT pair_id, component, kind, lines_added, lines_removed, lines_added - lines_removed net_code FROM ` + filesTable(f) + ` x)`
+}
+
+func filesTable(f PeopleFilter) string {
+	if !f.Myers {
+		return "churn_files"
+	}
+	return `(SELECT mp.id pair_id, mf.path, mf.component, mf.kind, mf.status, mf.added lines_added, mf.removed lines_removed
+               FROM commit_files mf JOIN churn_pairs mp ON mp.source_id = mf.source_id AND mp.new_sha = mf.sha AND mp.kind IN ('commit', 'side')
+              WHERE mf.source_id IN (SELECT id FROM sources WHERE project_id = $1))`
+}
 
 type Contributor struct {
 	ID         string    `json:"id"`
@@ -91,13 +118,13 @@ func (s *Store) Contributors(ctx context.Context, project int64, f PeopleFilter,
 	}
 	out := &Contributors{People: []Contributor{}}
 	keys := []string{}
-	rows, err := s.DB.Query(ctx, `WITH `+commitsCTE+partCTE(f)+`,
+	rows, err := s.DB.Query(ctx, `WITH `+commitsCTE(f)+partCTE(f)+`,
 lines AS (
     SELECT cs.pair_id,
            sum(cs.lines_added) FILTER (WHERE `+kindCase+` = ANY($5)) a,
            sum(cs.lines_removed) FILTER (WHERE `+kindCase+` = ANY($5)) r,
            sum(cs.net_code) FILTER (WHERE `+kindCase+` = ANY($5)) n
-      FROM churn_stats cs WHERE cs.pair_id IN (SELECT id FROM c) GROUP BY 1),
+      FROM `+statsTable(f)+` cs WHERE cs.pair_id IN (SELECT id FROM c) GROUP BY 1),
 names AS (  -- the name a person used most often over ALL history, as author or co-author
     SELECT DISTINCT ON (k) k, name FROM (
         SELECT p.author_key k, p.author_name name, count(*) n
@@ -145,10 +172,10 @@ SELECT agg.k, names.name, agg.k LIKE 'bot:%', agg.k LIKE 'ai:%', agg.commits, ag
 		return out, nil
 	}
 	// top 3 components per person by lines touched
-	crows, err := s.DB.Query(ctx, `WITH `+commitsCTE+partCTE(f)+`
+	crows, err := s.DB.Query(ctx, `WITH `+commitsCTE(f)+partCTE(f)+`
 SELECT k, component FROM (
     SELECT pf.k, cs.component, row_number() OVER (PARTITION BY pf.k ORDER BY sum(cs.lines_added + cs.lines_removed) DESC) rn
-      FROM pf JOIN churn_stats cs ON cs.pair_id = pf.id
+      FROM pf JOIN `+statsTable(f)+` cs ON cs.pair_id = pf.id
      WHERE pf.k = ANY($5) AND cs.lines_added + cs.lines_removed > 0
      GROUP BY pf.k, cs.component) x
  WHERE rn <= 3 ORDER BY k, rn`, project, f.Since, f.Series, f.Bots, keys)
@@ -180,7 +207,7 @@ type ActivityBucket struct {
 }
 
 func (s *Store) Activity(ctx context.Context, project int64, bucket string, f PeopleFilter) ([]ActivityBucket, error) {
-	rows, err := s.DB.Query(ctx, `WITH `+commitsCTE+partCTE(f)+`,
+	rows, err := s.DB.Query(ctx, `WITH `+commitsCTE(f)+partCTE(f)+`,
 firsts AS (SELECT k, min(committed_at) f FROM pf GROUP BY 1),
 b AS (SELECT `+truncTo("$5", "committed_at AT TIME ZONE 'UTC'")+` t, count(DISTINCT id) commits, count(DISTINCT k) authors FROM pf GROUP BY 1),
 n AS (SELECT `+truncTo("$5", "f AT TIME ZONE 'UTC'")+` t, count(*) n FROM firsts GROUP BY 1)
@@ -223,20 +250,20 @@ const movedRule = `regexp_replace(m.path, '^.*/', '') = regexp_replace(l.path, '
                        AND substring(l.path from '([^/]+)/[^/]+$') NOT IN ('src', 'lib', 'app', 'include')))`
 
 func (s *Store) Hotspots(ctx context.Context, project int64, f PeopleFilter, limit int) ([]Hotspot, error) {
-	rows, err := s.DB.Query(ctx, `WITH `+commitsCTE+partCTE(f)+`,
+	rows, err := s.DB.Query(ctx, `WITH `+commitsCTE(f)+partCTE(f)+`,
 files AS (
     SELECT so.series, cf.path, max(cf.component) component, count(DISTINCT cf.pair_id) commits,
            sum(cf.lines_added)::bigint added, sum(cf.lines_removed)::bigint removed,
            max(c.committed_at) last,
            (array_agg(cf.status ORDER BY c.committed_at DESC))[1] last_status
-      FROM c JOIN churn_files cf ON cf.pair_id = c.id
+      FROM c JOIN `+filesTable(f)+` cf ON cf.pair_id = c.id
       JOIN churn_pairs p ON p.id = c.id JOIN sources so ON so.id = p.source_id
      WHERE (CASE WHEN cf.kind IN ('src', 'tests', 'vendor', 'docs') THEN cf.kind ELSE 'other' END) = ANY($5)
      GROUP BY so.series, cf.path
      ORDER BY count(DISTINCT cf.pair_id) DESC, sum(cf.lines_added) + sum(cf.lines_removed) DESC LIMIT $6),
 people AS (  -- authors and co-authors who touched each of the top files
     SELECT so.series, cf.path, count(DISTINCT pf.k) n
-      FROM pf JOIN churn_files cf ON cf.pair_id = pf.id
+      FROM pf JOIN `+filesTable(f)+` cf ON cf.pair_id = pf.id
       JOIN churn_pairs p ON p.id = pf.id JOIN sources so ON so.id = p.source_id
      WHERE (so.series, cf.path) IN (SELECT series, path FROM files)
      GROUP BY 1, 2),

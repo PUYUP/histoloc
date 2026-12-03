@@ -446,15 +446,18 @@ SELECT COALESCE(extract(epoch FROM max(sn.committed_at) - min(sn.committed_at)) 
 	return
 }
 
-// ChurnMyers is churn as `git log --numstat` counts it: every non-merge commit, all files, moved
-// files as removed and added, on the author's calendar day. Equal to GitHub's code frequency.
-// NetCode holds added - removed lines.
-func (s *Store) ChurnMyers(ctx context.Context, project int64, bucket string) (*ChurnSeries, error) {
+// ChurnMyers is churn as `git log --numstat` counts it: every non-merge commit, moved files as
+// removed and added, on the author's calendar day. With all kinds it equals GitHub's code
+// frequency. NetCode holds added - removed lines.
+func (s *Store) ChurnMyers(ctx context.Context, project int64, bucket string, kinds []string) (*ChurnSeries, error) {
 	rows, err := s.DB.Query(ctx, `
 SELECT so.series, `+truncTo("$2", "c.day::timestamp")+` AT TIME ZONE 'UTC' b, count(*),
-       sum(c.added)::bigint, sum(c.removed)::bigint, sum(c.added - c.removed)::bigint
+       COALESCE(sum(f.a), 0)::bigint, COALESCE(sum(f.r), 0)::bigint, COALESCE(sum(f.a - f.r), 0)::bigint
   FROM commit_lines c JOIN sources so ON so.id = c.source_id
- WHERE so.project_id = $1 GROUP BY 1, 2 ORDER BY 2, 1`, project, bucket)
+  LEFT JOIN (SELECT cs.source_id, cs.sha, sum(cs.added) a, sum(cs.removed) r FROM commit_files cs
+              WHERE cs.source_id IN (SELECT id FROM sources WHERE project_id = $1) AND `+kindCase+` = ANY($3)
+              GROUP BY 1, 2) f ON f.source_id = c.source_id AND f.sha = c.sha
+ WHERE so.project_id = $1 GROUP BY 1, 2 ORDER BY 2, 1`, project, bucket, kinds)
 	if err != nil {
 		return nil, err
 	}
