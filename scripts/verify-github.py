@@ -15,6 +15,10 @@ import urllib.request
 
 BASE = (sys.argv[1] if len(sys.argv) > 1 else "http://localhost:8080").rstrip("/")
 
+# Lines GitHub leaves out although its own commit pages count them: all commits of two authors, one
+# with an invalid email (e5147a55f), one for a reason git data does not show (866589128, c5f6f6187).
+LEFT_OUT = {"laravel/laravel": {"2016-10-23": (3, 3), "2021-06-27": (2, 2)}}
+
 
 def get(url):
     req = urllib.request.Request(url, headers={"User-Agent": "histoloc-verify"})
@@ -52,6 +56,9 @@ for p in get(f"{BASE}/api/projects")[1]:
         except (RuntimeError, urllib.error.HTTPError) as e:
             print(f"-     {p['name']} / {src['series']} ({repo}): {e}")
             continue
+        for w, (a, r) in LEFT_OUT.get(repo, {}).items():
+            t = theirs.get(w, (0, 0))
+            theirs[w] = (t[0] + a, t[1] + r)
         # a source may start later than its repository (Laravel skeleton); the first week is partial then
         first = min(ours)
         if first != min(theirs):

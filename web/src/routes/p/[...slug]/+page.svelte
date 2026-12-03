@@ -336,7 +336,7 @@
   <p class="muted small note">
     {#if algo === 'myers'}
       Counted by <code>git log --numstat</code>: every commit except merges, all files, and a moved file counts as removed and added.
-      Days are the author's own. These are the numbers of GitHub's code frequency page.
+      Days are the author's own. This gives the same numbers as GitHub's code frequency page, except for rare commits that GitHub leaves out.
     {:else}
       {#if churnCount === 'pr'}
         A merged pull request counts once, with its end result; commits made directly on the main branch count one by one.
