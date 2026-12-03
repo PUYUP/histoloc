@@ -94,5 +94,7 @@
   nav { display: flex; align-items: center; gap: 18px; margin-left: auto; align-self: center; font-size: 14px; }
   .me { display: inline-flex; align-items: center; gap: 8px; color: var(--text-primary); }
   .tag { color: var(--text-secondary); font-size: 14px; }
+  nav { white-space: nowrap; }
+  @media (max-width: 560px) { .tag { display: none; } }
   main { max-width: 1100px; margin: 0 auto; padding: 8px 24px 48px; }
 </style>

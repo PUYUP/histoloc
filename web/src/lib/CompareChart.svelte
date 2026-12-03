@@ -105,7 +105,7 @@
   .grid { stroke: var(--grid); stroke-width: 1; }
   .axis { fill: var(--text-secondary); font-size: 11px; font-variant-numeric: tabular-nums; }
   .line { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
-  .end { fill: var(--text-primary); font-size: 12px; }
+  .end { fill: var(--text-primary); font-size: 12px; paint-order: stroke; stroke: var(--surface-1); stroke-width: 4px; stroke-linejoin: round; }
   .endv { fill: var(--text-secondary); }
   .cross { stroke: var(--text-secondary); stroke-width: 1; }
   .dot { stroke: var(--surface-1); stroke-width: 2; }
