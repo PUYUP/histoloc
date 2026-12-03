@@ -59,7 +59,7 @@
   <StackedArea times={report.layers.map((l) => l.at)} {series} rest="older" label="Lines of code over time by when they were written; the table below has the numbers" />
 
   <div class="scroll">
-    <table>
+    <div class="wide"><table>
       <thead><tr><th>Written in</th><th class="num">Lines</th><th class="num">In the code today</th>{#each cols as c}<th class="num">After {AGE[c.a]}</th>{/each}</tr></thead>
       <tbody>
         {#each report.cohorts.map((c, i) => ({ ...c, i })).reverse() as c}
@@ -71,20 +71,20 @@
           </tr>
         {/each}
       </tbody>
-    </table>
+    </table></div>
   </div>
 
   {#if cmp}
     <div class="title ai">Do lines of commits crediting AI last as long?</div>
     <p class="verdict">{cmp.verdict}</p>
-    <table class="cmp">
+    <div class="wide"><table class="cmp">
       <thead><tr><th>Still there after</th><th>Commits crediting AI <span class="muted">({num(cmp.with.commits)})</span></th><th>Other commits <span class="muted">({num(cmp.others.commits)})</span></th></tr></thead>
       <tbody>
         {#each cmp.rows as r}
           <tr><td class="nowrap">{AGE[r.a]}</td><td>{@render range(cmp.with, r.i, 'var(--series-1)')}</td><td>{@render range(cmp.others, r.i, 'var(--series-2)')}</td></tr>
         {/each}
       </tbody>
-    </table>
+    </table></div>
     <p class="muted small note">
       Commits since {day(cmp.since)}, the first one crediting a tool; merges and bots left out. The bars are 95% ranges. This compares what commits say, not who typed:
       other commits may have used AI too, and the two groups may do different kinds of work.

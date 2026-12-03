@@ -55,7 +55,6 @@
 {/if}
 
 <style>
-  .wide { overflow-x: auto; }
   .none { margin: 0; }
   .controls { display: flex; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
   .legend { display: flex; gap: 16px; flex-wrap: wrap; font-size: 13px; margin-bottom: 6px; }

@@ -31,22 +31,22 @@
     <BarChart buckets={lines} {bucket} percent title="Added lines in those commits" unit="of added lines" />
   </div>
   <div class="tables">
-    <table>
+    <div class="wide"><table>
       <thead><tr><th>Tool</th><th class="num">Commits</th><th class="num">Lines added</th><th>Active</th></tr></thead>
       <tbody>
         {#each report.tools as t}
           <tr><td>{TOOL[t.tool] ?? t.tool}</td><td class="num">{num(t.commits)}</td><td class="num">{num(t.added)}</td><td class="nowrap">{day(t.first)} – {day(t.last)}</td></tr>
         {/each}
       </tbody>
-    </table>
-    <table>
+    </table></div>
+    <div class="wide"><table>
       <thead><tr><th>Component</th><th class="num">Lines added</th><th class="num">In commits crediting AI</th></tr></thead>
       <tbody>
         {#each report.components as c}
           <tr><td>{c.component}</td><td class="num">{num(c.added)}</td><td class="num">{show(pct(c.ai_added, c.added))}</td></tr>
         {/each}
       </tbody>
-    </table>
+    </table></div>
   </div>
   <p class="muted small note">
     Counted is what commits say: an AI tool as author or co-author, or a line such as Assisted-by. Work done with AI without saying so cannot be seen,
@@ -60,7 +60,7 @@
   .small { font-size: 12px; }
   .none { margin: 0; }
   .note { margin: 14px 0 0; }
-  .multiples { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
-  .tables { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; margin-top: 18px; align-items: start; overflow-x: auto; }
-  @media (max-width: 800px) { .multiples, .tables { grid-template-columns: 1fr; } }
+  .multiples { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }
+  .tables { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; margin-top: 18px; align-items: start; overflow-x: auto; }
+  @media (max-width: 800px) { .multiples, .tables { grid-template-columns: minmax(0, 1fr); } }
 </style>

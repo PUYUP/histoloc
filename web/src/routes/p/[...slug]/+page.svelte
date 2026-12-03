@@ -624,8 +624,8 @@
   .churn-sum { margin: -4px 0 8px; }
   .check { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--text-secondary); }
   .tagbot { font-size: 11px; color: var(--text-secondary); border: 1px solid var(--border); border-radius: 4px; padding: 0 4px; }
-  .multiples { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+  .multiples { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }
   .path { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; word-break: break-all; }
-  @media (max-width: 800px) { .multiples { grid-template-columns: 1fr; } }
+  @media (max-width: 800px) { .multiples { grid-template-columns: minmax(0, 1fr); } }
   @media (max-width: 700px) { .tiles { grid-template-columns: repeat(2, 1fr); } }
 </style>

@@ -76,6 +76,7 @@
   }
   :global(.muted) { color: var(--text-secondary); }
   :global(.num) { font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
+  :global(.wide) { overflow-x: auto; min-width: 0; } /* a table wider than a phone scrolls by itself */
   :global(.nowrap) { white-space: nowrap; }
   :global(table) { border-collapse: collapse; width: 100%; font-size: 14px; }
   :global(th), :global(td) { padding: 6px 10px; border-bottom: 1px solid var(--border); text-align: left; }

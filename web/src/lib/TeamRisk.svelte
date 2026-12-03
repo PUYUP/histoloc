@@ -39,7 +39,7 @@
     <div><div class="big">{gone.length}</div><div class="muted small">components whose main author has not<br />committed for {AWAY} days</div></div>
   </div>
   <div class="scroll">
-    <table>
+    <div class="wide"><table>
       <thead><tr><th>Component</th><th>Depends on</th><th>Main author</th><th class="share">Share</th><th>Next</th><th class="num">People</th><th>Last change</th></tr></thead>
       <tbody>
         {#each shown as r}
@@ -54,7 +54,7 @@
           </tr>
         {/each}
       </tbody>
-    </table>
+    </table></div>
   </div>
   {#if rows.length > 12}<button class="more" onclick={() => (all = !all)}>{all ? 'Show fewer' : `Show all ${rows.length} components`}</button>{/if}
   <p class="muted small note">
