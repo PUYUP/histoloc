@@ -89,7 +89,7 @@
   });
   let people = $state(null);
   let activity = $state([]);
-  let activityQuery = $state({ bucket: 'month' }); // what the activity charts were asked with
+  let activityQuery = $state({ bucket: 'month', kinds: '' }); // what the activity charts were asked with
   let picked = $state(null); // the bar that was clicked, there or in the churn chart
   let churnQuery = $state({});
   let hotspots = $state([]);
@@ -143,7 +143,7 @@
     const series = churnSeries === 'all' ? '' : churnSeries;
     const kinds = [...changeKinds].join(',');
     const b = bucket ?? autoBucket();
-    const aq = { bucket: b === 'day' ? 'week' : b, series, bots: bots ? 1 : 0, ai: ai ? 1 : 0, algo };
+    const aq = { bucket: b === 'day' ? 'week' : b, series, bots: bots ? 1 : 0, ai: ai ? 1 : 0, algo, kinds };
     try {
       api.ai(pid, { bucket: b === 'day' ? 'week' : b, series, kinds, algo }).then((r) => { if (seq === peopleSeq) aiReport = r; }).catch(() => {});
       const [c, a, h] = await Promise.all([

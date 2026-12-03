@@ -21,8 +21,8 @@ type ActivityCommit struct {
 	Author    string    `json:"author"`
 	CoAuthors []string  `json:"co_authors,omitempty"`
 	URL       string    `json:"url,omitempty"`
-	Added     *int64    `json:"added,omitempty"` // lines of the chosen kinds; only behind the churn chart
-	Removed   *int64    `json:"removed,omitempty"`
+	Added     int64     `json:"added"` // lines of the chosen kinds
+	Removed   int64     `json:"removed"`
 }
 
 type ActivityCommits struct {
@@ -73,9 +73,10 @@ func (s *Store) ActivityCommits(ctx context.Context, project int64, f PeopleFilt
 ids AS (SELECT DISTINCT id, committed_at FROM pf),
 page AS (SELECT id, committed_at FROM ids ORDER BY committed_at DESC, id DESC LIMIT $5 OFFSET $6)
 SELECT (SELECT count(*) FROM ids), so.series, p.new_sha, COALESCE(p.title, ''), page.committed_at, p.author_name, r.url,
-       `+coAuthors+`, NULL::bigint, NULL::bigint
+       `+coAuthors+`, l.a, l.r
   FROM page JOIN churn_pairs p ON p.id = page.id JOIN sources so ON so.id = p.source_id JOIN repos r ON r.id = so.repo_id
- ORDER BY page.committed_at DESC, page.id DESC`, project, nil, f.Series, f.Bots, limit, offset)
+ CROSS JOIN LATERAL (`+linesOf(f.Myers, "p.id", "p.source_id", "p.new_sha", "$7")+`) l
+ ORDER BY page.committed_at DESC, page.id DESC`, project, nil, f.Series, f.Bots, limit, offset, f.Kinds)
 	if err != nil {
 		return nil, err
 	}
@@ -83,6 +84,16 @@ SELECT (SELECT count(*) FROM ids), so.series, p.new_sha, COALESCE(p.title, ''), 
 		return scanCommit(r, &out.Total)
 	})
 	return out, err
+}
+
+// linesOf is the query for the lines one commit added (a) and removed (r) in the given kinds of files.
+func linesOf(myers bool, pair, source, sha, kinds string) string {
+	if myers {
+		return `SELECT COALESCE(sum(cs.added), 0)::bigint a, COALESCE(sum(cs.removed), 0)::bigint r
+  FROM commit_files cs WHERE cs.source_id = ` + source + ` AND cs.sha = ` + sha + ` AND ` + kindCase + ` = ANY(` + kinds + `)`
+	}
+	return `SELECT COALESCE(sum(cs.lines_added), 0)::bigint a, COALESCE(sum(cs.lines_removed), 0)::bigint r
+  FROM churn_stats cs WHERE cs.pair_id = ` + pair + ` AND ` + kindCase + ` = ANY(` + kinds + `)`
 }
 
 const coAuthors = `ARRAY(SELECT DISTINCT ON (x.k) x.n FROM unnest(p.coauthor_keys, p.coauthor_names) x(k, n) WHERE x.k <> p.author_key ORDER BY x.k)`
@@ -110,22 +121,18 @@ func (s *Store) ChurnCommits(ctx context.Context, project int64, series string, 
 	}
 	ids := `SELECT p.id, p.source_id, p.new_sha sha, p.committed_at at, p.committed_at
   FROM churn_pairs p WHERE p.source_id IN (` + src + `) AND ` + which + ` AND p.status = 'done' AND p.committed_at >= $1 AND p.committed_at < $2`
-	lines := `SELECT COALESCE(sum(cs.lines_added), 0)::bigint a, COALESCE(sum(cs.lines_removed), 0)::bigint r
-                FROM churn_stats cs WHERE cs.pair_id = page.id AND ` + kindCase + ` = ANY($4)`
 	if myers {
 		ids = `SELECT p.id, cl.source_id, cl.sha, cl.day::timestamp AT TIME ZONE 'UTC' at, p.committed_at
   FROM commit_lines cl LEFT JOIN LATERAL (
        SELECT id, committed_at FROM churn_pairs p WHERE p.source_id = cl.source_id AND p.new_sha = cl.sha AND p.kind IN ('commit', 'side') LIMIT 1) p ON true
  WHERE cl.source_id IN (` + src + `) AND cl.day >= ($1::timestamptz AT TIME ZONE 'UTC')::date AND cl.day < ($2::timestamptz AT TIME ZONE 'UTC')::date`
-		lines = `SELECT COALESCE(sum(cs.added), 0)::bigint a, COALESCE(sum(cs.removed), 0)::bigint r
-                FROM commit_files cs WHERE cs.source_id = page.source_id AND cs.sha = page.sha AND ` + kindCase + ` = ANY($4)`
 	}
 	out := &ActivityCommits{Commits: []ActivityCommit{}}
 	rows, err := s.DB.Query(ctx, `WITH ids AS (SELECT i.*, so.series, so.repo_id FROM (`+ids+`) i JOIN sources so ON so.id = i.source_id WHERE $3 = '' OR so.series = $3),
 page AS (SELECT * FROM ids ORDER BY at DESC, committed_at DESC, sha LIMIT $5 OFFSET $6)
 SELECT (SELECT count(*) FROM ids), page.series, page.sha, COALESCE(p.title, ''), page.at, COALESCE(p.author_name, ''), r.url,
        `+coAuthors+`, l.a, l.r
-  FROM page JOIN repos r ON r.id = page.repo_id LEFT JOIN churn_pairs p ON p.id = page.id CROSS JOIN LATERAL (`+lines+`) l
+  FROM page JOIN repos r ON r.id = page.repo_id LEFT JOIN churn_pairs p ON p.id = page.id CROSS JOIN LATERAL (`+linesOf(myers, "page.id", "page.source_id", "page.sha", "$4")+`) l
  ORDER BY page.at DESC, page.committed_at DESC, page.sha`, from, to, series, kinds, limit, offset)
 	if err != nil {
 		return nil, err

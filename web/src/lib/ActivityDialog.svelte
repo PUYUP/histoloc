@@ -49,7 +49,7 @@
     <div class="top">
       <div>
         <h2 id="activity-title">{what === 'commits' ? 'Commits' : 'Active contributors'} · {label}</h2>
-        <div class="muted small" role="status">{total === null ? (error ? '' : 'Loading…') : what === 'commits' ? `${num(total)} ${total === 1 ? 'commit' : 'commits'}, newest first` : `${num(total)} ${total === 1 ? 'person' : 'people'}, most commits first`}</div>
+        <div class="muted small" role="status">{total === null ? (error ? '' : 'Loading…') : what === 'commits' ? `${num(total)} ${total === 1 ? 'commit' : 'commits'}, newest first · lines count ${query.kinds.split(',').length === 5 ? 'all files' : query.kinds.replaceAll(',', ', ')}` : `${num(total)} ${total === 1 ? 'person' : 'people'}, most commits first`}</div>
       </div>
       <button onclick={() => dialog.close()} aria-label="Close">✕</button>
     </div>
@@ -60,7 +60,7 @@
             <li>
               <svelte:element this={c.url ? 'a' : 'div'} class="row" href={c.url || undefined} target={c.url ? '_blank' : undefined} rel={c.url ? 'noopener noreferrer' : undefined}>
                 <span class="title">{c.title || c.sha.slice(0, 10)}</span>
-                <span class="muted small">{names(c).slice(0, 3).join(', ')}{names(c).length > 3 ? ` and ${names(c).length - 3} more` : ''} · {day(c.at)} · <code>{c.sha.slice(0, 7)}</code>{showSeries ? ` · ${c.series}` : ''}{#if c.added !== undefined}{' · '}<Delta v={c.added} kind="add" /> <Delta v={c.removed} kind="del" />{/if}</span>
+                <span class="muted small">{names(c).slice(0, 3).join(', ')}{names(c).length > 3 ? ` and ${names(c).length - 3} more` : ''} · {day(c.at)} · <code>{c.sha.slice(0, 7)}</code>{showSeries ? ` · ${c.series}` : ''}{' · '}<Delta v={c.added} kind="add" /> <Delta v={c.removed} kind="del" /></span>
               </svelte:element>
             </li>
           {/each}
@@ -81,8 +81,8 @@
       {#if error || (total !== null && rows.length < total)}
         <p class="more"><button onclick={more} disabled={loading}>{loading ? 'Loading…' : error ? 'Try again' : `Show more (${num(total - rows.length)} left)`}</button></p>
       {/if}
-      {#if what === 'people' && rows.some((p) => !p.login)}
-        <p class="muted small foot">No link: GitHub does not connect this person's commits to an account.</p>
+      {#if what === 'people' && rows.some((p) => !p.login && !p.ai && !p.bot)}
+        <p class="muted small foot">Names without a link: GitHub does not connect their commits to an account.</p>
       {/if}
     </div>
   </div>

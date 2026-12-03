@@ -92,7 +92,7 @@ INSERT INTO commit_files (source_id, sha, path, component, kind, language, statu
 					var c store.ActivityCommits
 					get("/../churn/commits"+q+"&series=main&at="+b.At.UTC().Format("2006-01-02")+"&offset="+strconv.FormatInt(n, 10), 200, &c)
 					for _, x := range c.Commits {
-						added, removed = added+*x.Added, removed+*x.Removed
+						added, removed = added+x.Added, removed+x.Removed
 					}
 					if n += int64(len(c.Commits)); len(c.Commits) == 0 || n >= c.Total {
 						break
@@ -102,6 +102,29 @@ INSERT INTO commit_files (source_id, sha, path, component, kind, language, statu
 					t.Errorf("%s: bar %+v, list %d commits +%d -%d", q, b, n, added, removed)
 				}
 			}
+		}
+	}
+
+	// the same commit has the same lines in both lists
+	for _, filter := range []string{"&kinds=src", "&kinds=src,docs", "&algo=myers"} {
+		lines := map[string][2]int64{}
+		var a, b store.ActivityCommits
+		get("/../churn/commits?bucket=year&count=commit&at=2026-01-01"+filter, 200, &a)
+		get("/commits?bucket=year&at=2026-01-01"+filter, 200, &b)
+		for _, x := range a.Commits {
+			lines[x.SHA] = [2]int64{x.Added, x.Removed}
+		}
+		same := 0
+		for _, x := range b.Commits {
+			if l, ok := lines[x.SHA]; ok {
+				same++
+				if l != [2]int64{x.Added, x.Removed} {
+					t.Errorf("%s %s: +%d -%d in activity, %v in churn", filter, x.SHA, x.Added, x.Removed, l)
+				}
+			}
+		}
+		if same < 40 || b.Commits[5].Added == 0 {
+			t.Errorf("%s: compared %d commits, %+v", filter, same, b.Commits[5])
 		}
 	}
 
