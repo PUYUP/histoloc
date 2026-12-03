@@ -21,6 +21,16 @@ type PeopleFilter struct {
 	Bots   bool       // include automation accounts
 	HideAI bool       // leave out AI coding agents (Amp, Claude, Copilot, ...)
 	Myers  bool       // git's own line counts instead of ours; see ChurnMyers
+	src    string     // ids of the project's sources, see sourceIDs
+}
+
+// sourceIDs lists the sources of a project for use in SQL text ("4,5"; numbers from our own
+// database). With the numbers in front of it Postgres knows how few rows a small project has and
+// uses an index; with a join it expected an average project and read all of Chromium every time.
+func (s *Store) sourceIDs(ctx context.Context, project int64) (string, error) {
+	var ids string
+	err := s.DB.QueryRow(ctx, `SELECT COALESCE(string_agg(id::text, ',' ORDER BY id), '0') FROM sources WHERE project_id = $1`, project).Scan(&ids)
+	return ids, err
 }
 
 // personID hides the identity key (derived from an email) behind an opaque hash.
@@ -64,7 +74,7 @@ func commitsCTE(f PeopleFilter) string {
 c AS (
     SELECT p.id, p.author_key, p.author_name, p.author_bot, p.coauthor_keys, p.coauthor_names, p.ai_tools, ` + at + `
       FROM churn_pairs p JOIN sources so ON so.id = p.source_id ` + join + `
-     WHERE so.project_id = $1 AND ` + authored + ` AND p.status = 'done' AND p.author_key IS NOT NULL
+     WHERE p.source_id IN (` + f.src + `) AND so.project_id = $1 AND ` + authored + ` AND p.status = 'done' AND p.author_key IS NOT NULL
        AND ($2::timestamptz IS NULL OR p.committed_at >= $2)
        AND ($3 = '' OR so.series = $3)
        AND ($4 OR NOT p.author_bot))`
@@ -85,7 +95,7 @@ func filesTable(f PeopleFilter) string {
 	}
 	return `(SELECT mp.id pair_id, mf.path, mf.component, mf.kind, mf.status, mf.added lines_added, mf.removed lines_removed
                FROM commit_files mf JOIN churn_pairs mp ON mp.source_id = mf.source_id AND mp.new_sha = mf.sha AND mp.kind IN ('commit', 'side')
-              WHERE mf.source_id IN (SELECT id FROM sources WHERE project_id = $1))`
+              WHERE mf.source_id IN (` + f.src + `) AND mp.source_id IN (` + f.src + `))`
 }
 
 type Contributor struct {
@@ -133,6 +143,10 @@ func (c *Contributors) SetKeys(keys []string) error {
 }
 
 func (s *Store) Contributors(ctx context.Context, project int64, f PeopleFilter, sortBy string, limit int) (*Contributors, error) {
+	var err error
+	if f.src, err = s.sourceIDs(ctx, project); err != nil {
+		return nil, err
+	}
 	order := "commits DESC, added DESC"
 	if sortBy == "lines" {
 		order = "added + removed DESC, commits DESC"
@@ -155,12 +169,12 @@ names AS (  -- the name a person used most often over ALL history, as author or 
     SELECT DISTINCT ON (k) k, name FROM (
         SELECT p.author_key k, p.author_name name, count(*) n
           FROM churn_pairs p JOIN sources so ON so.id = p.source_id
-         WHERE so.project_id = $1 AND `+authored+` AND p.author_key IN (SELECT k FROM pf)
+         WHERE p.source_id IN (`+f.src+`) AND so.project_id = $1 AND `+authored+` AND p.author_key IN (SELECT k FROM pf)
          GROUP BY 1, 2
         UNION ALL
         SELECT x.ck, x.cn, count(*)
           FROM churn_pairs p JOIN sources so ON so.id = p.source_id, unnest(p.coauthor_keys, p.coauthor_names) AS x(ck, cn)
-         WHERE so.project_id = $1 AND `+authored+` AND x.ck IN (SELECT k FROM pf)
+         WHERE p.source_id IN (`+f.src+`) AND so.project_id = $1 AND `+authored+` AND x.ck IN (SELECT k FROM pf)
          GROUP BY 1, 2) y
      ORDER BY k, n DESC),
 agg AS (
@@ -233,6 +247,10 @@ type ActivityBucket struct {
 }
 
 func (s *Store) Activity(ctx context.Context, project int64, bucket string, f PeopleFilter) ([]ActivityBucket, error) {
+	var err error
+	if f.src, err = s.sourceIDs(ctx, project); err != nil {
+		return nil, err
+	}
 	rows, err := s.DB.Query(ctx, `WITH `+commitsCTE(f)+partCTE(f)+`,
 firsts AS (SELECT k, min(committed_at) f FROM pf GROUP BY 1),
 b AS (SELECT `+truncTo("$5", "committed_at AT TIME ZONE 'UTC'")+` t, count(DISTINCT id) commits, count(DISTINCT k) authors FROM pf GROUP BY 1),
@@ -276,6 +294,10 @@ const movedRule = `regexp_replace(m.path, '^.*/', '') = regexp_replace(l.path, '
                        AND substring(l.path from '([^/]+)/[^/]+$') NOT IN ('src', 'lib', 'app', 'include')))`
 
 func (s *Store) Hotspots(ctx context.Context, project int64, f PeopleFilter, limit int) ([]Hotspot, error) {
+	var err error
+	if f.src, err = s.sourceIDs(ctx, project); err != nil {
+		return nil, err
+	}
 	rows, err := s.DB.Query(ctx, `WITH `+commitsCTE(f)+partCTE(f)+`,
 files AS (
     SELECT so.series, cf.path, max(cf.component) component, count(DISTINCT cf.pair_id) commits,
@@ -298,7 +320,7 @@ latest AS (  -- the last change on the main line by anyone, whatever the filter:
            CASE WHEN cf.status = 'D' THEN p.base_sha ELSE p.new_sha END sha
       FROM churn_files cf JOIN churn_pairs p ON p.id = cf.pair_id
       JOIN sources so ON so.id = p.source_id JOIN repos r ON r.id = so.repo_id
-     WHERE so.project_id = $1 AND p.kind = 'commit' AND p.status = 'done'
+     WHERE p.source_id IN (`+f.src+`) AND so.project_id = $1 AND p.kind = 'commit' AND p.status = 'done'
        AND (so.series, cf.path) IN (SELECT series, path FROM files)
      ORDER BY so.series, cf.path, p.committed_at DESC, p.id),
 moved AS (  -- where the content of a deleted file went: see movedRule

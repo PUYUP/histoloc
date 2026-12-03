@@ -48,6 +48,10 @@ type AIComponent struct {
 
 func (s *Store) AIReport(ctx context.Context, project int64, bucket string, f PeopleFilter) (*AIReport, error) {
 	f.Bots, f.HideAI, f.Since = false, false, nil
+	var err error
+	if f.src, err = s.sourceIDs(ctx, project); err != nil {
+		return nil, err
+	}
 	r := &AIReport{Buckets: []AIBucket{}, Tools: []AITool{}, Components: []AIComponent{}}
 	if err := s.DB.QueryRow(ctx, `WITH `+commitsCTE(f)+`, m AS (SELECT max(committed_at) - interval '90 days' t FROM c)
 SELECT count(*), count(*) FILTER (WHERE ai_tools <> '{}'), min(committed_at) FILTER (WHERE ai_tools <> '{}'),
