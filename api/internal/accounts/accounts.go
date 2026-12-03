@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	batchPeople = 30 // x 3 commits per request
+	batchPeople = 30          // x 3 commits per request
 	sweepEvery  = time.Minute // costs one small query while nothing has changed
 	retryAfter  = 10 * time.Minute
 	fullSweep   = 24 * time.Hour // also without new commits: accounts are checked again after a while
