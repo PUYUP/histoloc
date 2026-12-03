@@ -35,7 +35,7 @@
 {:else}
   <div class="facts">
     <div><div class="big">{one.length} of {rows.length}</div><div class="muted small">components written at least 80%<br />by one person</div></div>
-    <div><div class="big">{num(report.half)}</div><div class="muted small">{report.half === 1 ? 'person' : 'people'} wrote half of the code<br />({num(report.people)} took part)</div></div>
+    <div><div class="big">{num(report.half)}</div><div class="muted small">{report.half === 1 ? 'person' : 'people'} wrote half of the recent code<br />({num(report.people)} took part)</div></div>
     <div><div class="big">{gone.length}</div><div class="muted small">components whose main author has not<br />committed for {AWAY} days</div></div>
   </div>
   <div class="scroll">
@@ -48,7 +48,7 @@
             <td class="nowrap"><span class="lv{r.level}" aria-hidden="true">{ICON[r.level]}</span> {LEVEL[r.level]}</td>
             <td>{@render who(r.top[0])}{#if r.away}<div class="away small">⚠ last commit {day(r.top[0].last)}</div>{/if}</td>
             <td class="share"><div class="track"><div class="fill" style="width: {pct(r.share)}"></div></div><span class="num">{pct(r.share)}</span></td>
-            <td class="small">{#each r.top.slice(1) as p, i}{#if i}, {/if}{@render who(p)} {pct(p.lines / r.lines)}{:else}<span class="muted">nobody</span>{/each}</td>
+            <td class="small">{#each r.top.slice(1) as p, i}{#if i},{' '}{/if}{@render who(p)}{' '}{pct(p.lines / r.lines)}{:else}<span class="muted">nobody</span>{/each}</td>
             <td class="num">{num(r.people)}</td>
             <td class="nowrap">{day(r.last)}</td>
           </tr>
@@ -60,7 +60,7 @@
   <p class="muted small note">
     Who added source and test lines since {day(report.since)}, the last two years of work. At most 1,000 lines count per commit and component, so one import
     does not decide; moved files do not count; commits by an AI agent count for the person they name. This is about how well knowledge is spread, not about how much
-    or how well anyone works: reviews, design and deleted code do not show up here.{#if report.small} {num(report.small)} components with very little change are left out.{/if}
+    or how well anyone works: reviews, design and deleted code do not show up here.{#if report.small}{' '}{num(report.small)} components with very little change are left out.{/if}
   </p>
 {/if}
 
