@@ -282,6 +282,7 @@ impl Worker {
         let wanted: std::collections::HashSet<Oid> =
             first.iter().chain(&side).filter(|c| in_range(c.ts)).map(|c| c.sha).collect();
         self.update_authors(sid, &mirror, &branch, &wanted)?;
+        let huge = first.len() > 100_000;
         drop((first, on_chain, side, wanted)); // large for repositories with millions of commits
         self.register_snapshot_pairs(sid, churn_since)?;
 
@@ -293,13 +294,17 @@ impl Worker {
         loop {
             self.check_disk()?;
             // snapshot pairs first (release table), then first-parent commits, then merged-in commits
-            let rows = self.main.query(
+            let mut rows = self.main.query(
                 "SELECT id, new_sha, base_sha, kind IN ('commit', 'side') FROM churn_pairs WHERE source_id = $1 AND status = 'pending'
                   ORDER BY CASE kind WHEN 'commit' THEN 1 WHEN 'side' THEN 2 ELSE 0 END, committed_at DESC NULLS LAST, id LIMIT 500",
                 &[&sid],
             )?;
             if rows.is_empty() {
                 break;
+            }
+            // two releases of Chromium differ in 100,000 files: a few at a time fit in memory
+            if huge && !rows[0].get::<_, bool>(3) {
+                rows.truncate(10);
             }
             let commit_ids: std::collections::HashSet<i64> =
                 rows.iter().filter(|r| r.get::<_, bool>(3)).map(|r| r.get(0)).collect();
