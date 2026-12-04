@@ -124,10 +124,6 @@ pub struct ScanResult {
     pub metrics: Metrics,
 }
 
-fn lang_key(name: &str) -> Option<(tokei::LanguageType, String)> {
-    classify::language(name).map(|l| (l, l.name().to_string()))
-}
-
 fn read_tree(cat: &mut CatFile, o: &Oid) -> Result<Vec<Entry>> {
     let obj = cat.must(o)?;
     if obj.kind != "tree" {
@@ -255,7 +251,7 @@ pub fn scan_batch(
         .flatten()
         .filter(|e| e.kind == EntryKind::Blob)
         .filter_map(|e| {
-            lang_key(&e.name).map(|(lt, n)| {
+            classify::lang_key(&e.name).map(|(lt, n)| {
                 lang_types.insert(n.clone(), lt);
                 (e.oid, n)
             })
@@ -267,12 +263,12 @@ pub fn scan_batch(
     m.blobs_needed = needs.len();
     let mut blob_known: HashMap<(Oid, String), Counts> = HashMap::new();
     for chunk in needs.chunks(5000) {
-        blob_known.extend(memo.known_blobs(chunk)?);
+        blob_known.extend(memo.known_blobs(&classify::stored_keys(chunk))?);
     }
     m.blobs_memo_hits = blob_known.len();
     // one oid may be needed under several languages (same content, different extension)
     let mut by_oid: HashMap<Oid, Vec<String>> = HashMap::new();
-    for (o, l) in needs.into_iter().filter(|k| !blob_known.contains_key(k)) {
+    for (o, l) in needs.into_iter().filter(|k| classify::find(&blob_known, &k.0, &k.1).is_none()) {
         by_oid.entry(o).or_default().push(l);
     }
     let mut oids: Vec<Oid> = by_oid.keys().copied().collect();
@@ -298,8 +294,7 @@ pub fn scan_batch(
                     let langs = by_oid.get(o).cloned().unwrap_or_default();
                     let large = data.len() > opts.max_blob_bytes;
                     langs.into_iter().map(move |l| {
-                        let (code, comment, blank) =
-                            if large { (0, 0, 0) } else { classify::count(lang_types[&l], data) };
+                        let (l, (code, comment, blank)) = classify::count_key(&l, lang_types[&l], data, large);
                         BlobRow { oid: *o, lang: l, counts: Counts { files: 1, code, comment, blank }, bytes: data.len() as i64 }
                     })
                 })
@@ -376,11 +371,8 @@ pub fn scan_batch(
 }
 
 fn blob_counts(e: &Entry, blobs: &HashMap<(Oid, String), Counts>) -> Result<(String, Counts)> {
-    Ok(match lang_key(&e.name) {
-        Some((_, l)) => {
-            let c = *blobs.get(&(e.oid, l.clone())).ok_or_else(|| anyhow!("blob {} not counted", git::hex(&e.oid)))?;
-            (l, c)
-        }
+    Ok(match classify::lang_key(&e.name) {
+        Some((_, l)) => classify::find(blobs, &e.oid, &l).ok_or_else(|| anyhow!("blob {} not counted", git::hex(&e.oid)))?,
         None => (UNKNOWN_LANG.to_string(), Counts { files: 1, ..Default::default() }),
     })
 }

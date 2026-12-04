@@ -87,7 +87,9 @@ impl Worker {
     }
 
     fn record_final_failure(&mut self, job: &Job, msg: &str) -> Result<()> {
-        if let Some(id) = job.payload.get("snapshot_id").and_then(|v| v.as_i64()) {
+        // a second count that fails leaves the first one in place
+        let again = job.payload["again"].as_bool() == Some(true);
+        if let Some(id) = job.payload.get("snapshot_id").and_then(|v| v.as_i64()).filter(|_| !again) {
             self.main.execute(
                 "UPDATE snapshots SET status = 'failed', error = $2 WHERE id = $1",
                 &[&id, &msg],
@@ -998,6 +1000,10 @@ impl Worker {
         let source_id: i64 = r.get(0);
         let sha: Vec<u8> = r.get(1);
         let status: String = r.get(2);
+        // a rule changed: count again although there is a result, which stays until the new one is there
+        if job.payload["again"].as_bool() == Some(true) {
+            return Ok(Some(Todo { job: job.clone(), snap, sha }));
+        }
         if status == "done" {
             return Ok(None);
         }

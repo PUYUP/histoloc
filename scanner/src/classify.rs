@@ -22,6 +22,76 @@ pub fn language(name: &str) -> Option<LanguageType> {
     LanguageType::from_path(p, &Config::default())
 }
 
+/// Key under which the language of a file is asked for and remembered. The name decides, except for
+/// include files: .inc is PHP, Assembly, C++ or Bitbake, and only the content tells. Their key is
+/// INC; counts are stored as "inc:<language>", so the memo still depends on nothing but the file.
+pub const INC: &str = "inc";
+const INC_LANGUAGES: [&str; 6] = ["PHP", "GNU Style Assembly", "Assembly", "C++ Header", "Bitbake", "Include file"];
+
+pub fn lang_key(name: &str) -> Option<(LanguageType, String)> {
+    if name.len() > 4 && name.to_ascii_lowercase().ends_with(".inc") {
+        return Some((LanguageType::Bitbake, INC.to_string()));
+    }
+    language(name).map(|l| (l, l.name().to_string()))
+}
+
+fn include_language(data: &[u8]) -> (LanguageType, &'static str) {
+    use regex::bytes::Regex;
+    use std::sync::LazyLock;
+    static GNU: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?m)^[ \t]*\.(macro|endm|include|text|data|globl|global|section|set|equ|if|ifdef|ifndef|ifc|else|endif|byte|short|long|word|quad|float|ascii|asciz|p2align|align|balign|type|size|rept|irp|endr|cfi_\w+|amdhsa_\w+|amdgpu_\w+)([ \t]|\r?$)").unwrap()
+    });
+    static NASM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?mi)^[ \t]*%(macro|endmacro|define|include|if|ifdef|ifndef|ifidn|elif|else|endif|assign|rep)\b").unwrap());
+    static C: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^[ \t]*#[ \t]*(include|define|undef|if|ifdef|ifndef|else|endif|pragma|error)\b|[;{}][ \t]*\r?$|^[ \t]*(/\*|//)").unwrap());
+    static BB: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?m)^(inherit|require|SRC_URI|LICENSE|LIC_FILES_CHKSUM|SUMMARY|DESCRIPTION|DEPENDS|RDEPENDS|PACKAGES|FILES|EXTRA_OECONF|do_[a-z_]+)\b").unwrap()
+    });
+    let d = &data[..data.len().min(256 << 10)];
+    if d.windows(5).any(|w| w.eq_ignore_ascii_case(b"<?php")) || d.trim_ascii_start().starts_with(b"<?") && !d.trim_ascii_start().starts_with(b"<?xml") {
+        return (LanguageType::Php, "PHP");
+    }
+    let n = |r: &Regex| r.find_iter(d).count();
+    let (gnu, nasm, c, bb) = (n(&GNU), n(&NASM), n(&C), n(&BB));
+    // Assembly has comments and preprocessor lines like C, C has nothing like its directives
+    if gnu > 0 && gnu >= nasm && gnu * 10 >= c {
+        (LanguageType::AssemblyGAS, "GNU Style Assembly")
+    } else if nasm > 0 && nasm * 10 >= c {
+        (LanguageType::Assembly, "Assembly")
+    } else if bb > 0 && bb * 2 >= c {
+        (LanguageType::Bitbake, "Bitbake")
+    } else if c > 0 {
+        (LanguageType::CppHeader, "C++ Header")
+    } else {
+        (LanguageType::Bitbake, "Include file")
+    }
+}
+
+/// Count a blob for a key: (key to store it under, (code, comment, blank)).
+pub fn count_key(key: &str, lang: LanguageType, data: &[u8], large: bool) -> (String, (i64, i64, i64)) {
+    let (key, lang) = if key == INC {
+        let (l, name) = include_language(data);
+        (format!("{INC}:{name}"), l)
+    } else {
+        (key.to_string(), lang)
+    };
+    (key, if large { (0, 0, 0) } else { count(lang, data) })
+}
+
+/// Keys to look up in the memo: for include files every language it may have turned out to be.
+pub fn stored_keys<T: Copy>(keys: &[(T, String)]) -> Vec<(T, String)> {
+    keys.iter()
+        .flat_map(|(o, k)| if k == INC { INC_LANGUAGES.iter().map(|l| (*o, format!("{INC}:{l}"))).collect() } else { vec![(*o, k.clone())] })
+        .collect()
+}
+
+/// Language and counts of a blob asked for under `key`.
+pub fn find<T: Copy + Eq + std::hash::Hash>(counts: &HashMap<(T, String), Counts>, oid: &T, key: &str) -> Option<(String, Counts)> {
+    if key != INC {
+        return counts.get(&(*oid, key.to_string())).map(|c| (key.to_string(), *c));
+    }
+    INC_LANGUAGES.iter().find_map(|l| counts.get(&(*oid, format!("{INC}:{l}"))).map(|c| (l.to_string(), *c)))
+}
+
 pub fn dir_kind(name: &str) -> Option<&'static str> {
     let n = name.to_ascii_lowercase();
     Some(match n.as_str() {
@@ -151,6 +221,28 @@ mod tests {
         assert_eq!(language("welcome.blade.php"), Some(LanguageType::Blade));
         assert_eq!(language("Makefile"), Some(LanguageType::Makefile));
         assert_eq!(language("LICENSE"), None);
+    }
+
+    #[test]
+    fn include_files_by_content() {
+        for (text, lang, comments) in [
+            ("<?php\n/* a\n   b */\n$x = 1;\n", "PHP", 2),
+            ("// Netra tactic.\n\t.include \"primitives.inc\"\n\t.macro LOAD symbol\n\tv_mov_b32 v0, 1\n\t.endm\n", "GNU Style Assembly", 1),
+            ("; comment\n%macro MOVE 2\n  mov %1, %2\n%endmacro\n", "Assembly", 1),
+            ("// Generated\n#define A 1\n{0x01, 0x02},\nint f() {\n  return 1;\n}\n", "C++ Header", 1),
+            ("SUMMARY = \"x\"\nSRC_URI = \"git://x;branch=main\"\n# note\ninherit cmake\n", "Bitbake", 1),
+            ("just some words\nand more\n", "Include file", 0),
+        ] {
+            let (t, key) = lang_key("dir.x.inc").unwrap();
+            assert_eq!(key, INC);
+            let (stored, c) = count_key(&key, t, text.as_bytes(), false);
+            let counts = HashMap::from([((7u8, stored.clone()), Counts { files: 1, code: c.0, comment: c.1, blank: c.2 })]);
+            assert!(stored_keys(&[(7u8, key.clone())]).contains(&(7, stored)), "{lang}");
+            let (found, c) = find(&counts, &7, &key).unwrap();
+            assert_eq!((found.as_str(), c.comment), (lang, comments), "{text}");
+        }
+        assert_eq!(lang_key("recipe.bb").unwrap().1, "Bitbake");
+        assert_eq!(lang_key(".inc").map(|x| x.1), language(".inc").map(|x| x.name().to_string()));
     }
 
     #[test]

@@ -42,6 +42,8 @@ Pengembangan lokal (4 terminal): `make dev-db`, `make dev-api`, `make dev-scanne
 
 Memo bersifat global lintas repo (fork dan kode vendored ikut berbagi). `classify::VER` dinaikkan bila engine hitung atau aturan klasifikasi berubah.
 
+Bahasa ditentukan dari nama file (tokei), kecuali `.inc`: PHP, Assembly, C++, dan Bitbake sama-sama memakainya, jadi bahasanya ditentukan dari isi file (`classify::include_language`).
+
 Kind: `src`, `tests`, `vendor`, `docs`, `examples`, `generated`. Aturan direktori terluar menang (`vendor/x/tests/a.php` → vendor). File `.md`/`.mdx` di luar direktori khusus = `docs` (README, changelog, halaman situs dokumentasi); kode di sekitarnya tetap `src`. Aturan ini diterapkan saat hasil dilaporkan, bukan di memo, jadi bisa diatur per source (`sources.markdown_docs`) tanpa menaikkan `VER`. Chromium masih `false`; cara mengaktifkannya ada di `006_markdown_docs.sql`. Konfigurasi per source: `path_prefixes`, `component_root`, `tag_pattern`, `tag_select` (`all|first_per_major|last_per_major`), `sample_daily`, `sample_since/until`, `max_tags`, `priority`, `markdown_docs`, `churn_since`.
 
 ## Churn (baris ditambahkan / dibuang)

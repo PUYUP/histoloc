@@ -231,7 +231,8 @@ pub fn commit_changes(out: &[u8]) -> Result<HashMap<Oid, CommitChanges>> {
 /// (component, kind, language) of a path, as in the LOC statistics.
 pub fn bucket_of(path: &str, comp_segs: &[String], markdown_docs: bool) -> ChurnKey {
     let (comp, kind) = classify_path(path, comp_segs);
-    let lang = lang_of(path).map(|x| x.1).unwrap_or_else(|| UNKNOWN_LANG.to_string());
+    // the content of an include file is not known here
+    let lang = lang_of(path).map(|x| if x.1 == classify::INC { "Include file".to_string() } else { x.1 }).unwrap_or_else(|| UNKNOWN_LANG.to_string());
     let kind = classify::report_kind(kind, &lang, markdown_docs).to_string();
     (comp, kind, lang)
 }
@@ -250,7 +251,7 @@ fn strip_prefix(path: &str, prefixes: &[String]) -> Option<String> {
 
 fn lang_of(rel: &str) -> Option<(tokei::LanguageType, String)> {
     let name = rel.rsplit('/').next().unwrap_or(rel);
-    classify::language(name).map(|l| (l, l.name().to_string()))
+    classify::lang_key(name)
 }
 
 /// Compute churn for many pairs sharing one mirror. Returns per pair id the stats map.
@@ -330,7 +331,7 @@ pub fn compute(
     let diff_keys: Vec<_> = diff_keys.into_iter().collect();
     let mut stats: HashMap<(Oid, String), Counts> = HashMap::new();
     for chunk in stat_keys.chunks(5000) {
-        stats.extend(memo.known_blobs(chunk)?);
+        stats.extend(memo.known_blobs(&classify::stored_keys(chunk))?);
     }
     let mut diffs: HashMap<(Oid, Oid), (i64, i64)> = HashMap::new();
     for chunk in diff_keys.chunks(5000) {
@@ -338,7 +339,7 @@ pub fn compute(
     }
 
     // 4. fetch only what is missing; work items keep both sides of a diff in one round
-    let missing_stats: Vec<(Oid, String)> = stat_keys.iter().filter(|k| !stats.contains_key(*k)).cloned().collect();
+    let missing_stats: Vec<(Oid, String)> = stat_keys.iter().filter(|k| classify::find(&stats, &k.0, &k.1).is_none()).cloned().collect();
     let missing_diffs: Vec<(Oid, Oid)> = diff_keys.iter().filter(|k| !diffs.contains_key(*k)).cloned().collect();
     let mut stat_langs: HashMap<Oid, Vec<String>> = HashMap::new();
     for (o, l) in &missing_stats {
@@ -384,9 +385,8 @@ pub fn compute(
             .flat_map_iter(|(o, langs)| {
                 let d = &data[o];
                 langs.iter().map(move |l| {
-                    let (code, comment, blank) =
-                        if d.len() > max { (0, 0, 0) } else { classify::count(lang_types[l], d) };
-                    BlobRow { oid: *o, lang: l.clone(), counts: Counts { files: 1, code, comment, blank }, bytes: d.len() as i64 }
+                    let (key, (code, comment, blank)) = classify::count_key(l, lang_types[l], d, d.len() > max);
+                    BlobRow { oid: *o, lang: key, counts: Counts { files: 1, code, comment, blank }, bytes: d.len() as i64 }
                 })
             })
             .collect();
@@ -421,11 +421,15 @@ pub fn compute(
         for c in changes.get(&p.id).into_iter().flatten() {
             let (comp, kind) = classify_path(&c.rel, &comp_segs);
             let lang = lang_of(&c.rel);
-            let l = lang.as_ref().map(|x| x.1.clone()).unwrap_or_else(|| UNKNOWN_LANG.to_string());
+            let l = match &lang {
+                // named after the newer content
+                Some((_, k)) => [&c.new, &c.old].into_iter().find_map(|o| classify::find(&stats, o, k)).map_or_else(|| k.clone(), |x| x.0),
+                None => UNKNOWN_LANG.to_string(),
+            };
             let kind = classify::report_kind(kind, &l, opts.markdown_docs);
             let get = |o: &Oid| -> Result<Counts> {
                 match &lang {
-                    Some((_, l)) => stats.get(&(*o, l.clone())).copied().ok_or_else(|| anyhow!("blob {} not counted", git::hex(o))),
+                    Some((_, l)) => classify::find(&stats, o, l).map(|x| x.1).ok_or_else(|| anyhow!("blob {} not counted", git::hex(o))),
                     None => Ok(Counts::default()),
                 }
             };
@@ -466,10 +470,9 @@ pub fn compute(
         }
         // a move changes no lines, but its content leaves the old bucket and joins the new one
         for (old_rel, new_rel, o) in moved.get(&p.id).into_iter().flatten() {
-            let l = lang_name(new_rel);
-            let n = match lang_of(new_rel) {
-                Some((_, ln)) => stats.get(&(*o, ln)).copied().ok_or_else(|| anyhow!("moved blob {} not counted", git::hex(o)))?,
-                None => Counts::default(),
+            let (l, n) = match lang_of(new_rel) {
+                Some((_, ln)) => classify::find(&stats, o, &ln).ok_or_else(|| anyhow!("moved blob {} not counted", git::hex(o)))?,
+                None => (UNKNOWN_LANG.to_string(), Counts::default()),
             };
             let (oc, ok) = classify_path(old_rel, &comp_segs);
             let ok = classify::report_kind(ok, &l, opts.markdown_docs);
