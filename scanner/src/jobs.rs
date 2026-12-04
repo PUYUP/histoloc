@@ -421,7 +421,9 @@ impl Worker {
             &|p| life.head.contains_key(p),
         )?;
         drop(edits);
-        let ages = life::file_ages(&life.head, &commits, &life::is_code)?;
+        let mut ages = life::file_ages(&life.head, &commits, &life::is_code)?;
+        self.progress(job.id, "life of lines: reading the oldest files");
+        self.read_old_blocks(mirror, branch, &commits, &life.head, &mut ages)?;
 
         let day = |t: i64| DateTime::from_timestamp(t, 0).map(|d| d.date_naive()).ok_or_else(|| anyhow!("commit date out of range"));
         let births: Vec<(u32, i64)> = life.births.iter().map(|(c, n)| (*c, *n)).collect();
@@ -460,8 +462,8 @@ impl Worker {
         tx.execute("DELETE FROM file_ages WHERE source_id = $1", &[&sid])?;
         for part in ages.chunks(20_000) {
             tx.execute(
-                "INSERT INTO file_ages (source_id, path, month, lines, block_start, block_lines, block_sha)
-                 SELECT $1, * FROM unnest($2::text[], $3::date[], $4::int4[], $5::int4[], $6::int4[], $7::bytea[])",
+                "INSERT INTO file_ages (source_id, path, month, lines, block_start, block_lines, block_sha, block_code)
+                 SELECT $1, * FROM unnest($2::text[], $3::date[], $4::int4[], $5::int4[], $6::int4[], $7::bytea[], $8::int4[])",
                 &[
                     &sid,
                     &part.iter().map(|a| a.path.as_str()).collect::<Vec<_>>(),
@@ -470,11 +472,34 @@ impl Worker {
                     &part.iter().map(|a| a.block.0).collect::<Vec<_>>(),
                     &part.iter().map(|a| a.block.1).collect::<Vec<_>>(),
                     &part.iter().map(|a| commits[a.block.2 as usize].sha.as_slice()).collect::<Vec<_>>(),
+                    &part.iter().map(|a| a.block_code).collect::<Vec<_>>(),
                 ],
             )?;
         }
         tx.execute("UPDATE sources SET life_head = $2, life_day = $3 WHERE id = $1", &[&sid, &head.sha.as_slice(), &day(head.time)?])?;
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Choose blocks with something to read in the files people are likely to see: those are
+    /// downloaded for it, a few MB, and dropped again.
+    fn read_old_blocks(&self, mirror: &Scratch, branch: &str, commits: &[life::Commit], head: &life::State, ages: &mut Vec<life::FileAge>) -> Result<()> {
+        let wanted: std::collections::HashSet<String> = life::files_to_read(ages, Utc::now().date_naive()).into_iter().collect();
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        let blobs: Vec<(String, Oid)> = mirror.files_at(branch)?.into_iter().filter(|f| wanted.contains(&f.0)).collect();
+        let _temp = mirror.temp_packs()?;
+        mirror.fetch_blobs(&blobs.iter().map(|b| b.1).collect::<std::collections::HashSet<_>>().into_iter().collect::<Vec<_>>())?;
+        let mut cat = mirror.cat_file()?; // dropped before _temp
+        let mut better: std::collections::HashMap<String, Vec<life::FileAge>> = Default::default();
+        for (path, oid) in &blobs {
+            if let Some(lines) = head.get(path) {
+                better.insert(path.clone(), life::ages_of(path, lines, commits, Some(&cat.must(oid)?.data))?);
+            }
+        }
+        ages.retain(|a| !better.contains_key(&a.path));
+        ages.extend(better.into_values().flatten());
         Ok(())
     }
 

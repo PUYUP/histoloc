@@ -226,8 +226,8 @@ fn edits_of(cat: &mut CatFile, raws: Vec<Raw>, max_blob: usize) -> Result<Vec<Fi
 
 // ---------------------------------------------------------------- replay
 
-type Lines = Arc<Vec<u32>>;
-type State = HashMap<String, Lines>;
+pub type Lines = Arc<Vec<u32>>;
+pub type State = HashMap<String, Lines>;
 
 #[derive(Default)]
 pub struct Life {
@@ -401,9 +401,20 @@ mod tests {
         let ages = file_ages(&head, &commits, &is_code).unwrap();
         let m = |m| chrono::NaiveDate::from_ymd_opt(1970, m, 1).unwrap();
         assert_eq!(ages, [
-            FileAge { path: "a.rs".into(), month: m(1), lines: 8, block: (4, 3, 2) },
-            FileAge { path: "a.rs".into(), month: m(3), lines: 2, block: (3, 1, 3) },
+            FileAge { path: "a.rs".into(), month: m(1), lines: 8, block: (4, 3, 2), block_code: None },
+            FileAge { path: "a.rs".into(), month: m(3), lines: 2, block: (3, 1, 3), block_code: None },
         ]);
+        // knowing the content: lines 1 and 2 say more than three lines of brackets, and the
+        // bracket at the end of the last run is left out
+        let data = b"let first = value;\nlet second = value;\n}\n    }\n  }\n}\n\nlet third = value;\nlet fourth = value;\n}";
+        let ages = ages_of("a.rs", &head["a.rs"], &commits, Some(data)).unwrap();
+        assert_eq!((ages[0].block, ages[0].block_code, ages[0].lines), ((1, 2, 1), Some(2), 8));
+        assert_eq!((ages[1].block, ages[1].block_code), ((3, 1, 3), Some(0)));
+        let ages = ages_of("a.rs", &head["a.rs"], &commits, Some(b"other content\n")).unwrap();
+        assert_eq!((ages[0].block, ages[0].block_code), ((4, 3, 2), None));
+        let read = files_to_read(&ages, m(1) + chrono::Duration::days(800));
+        assert_eq!(read, ["a.rs"]);
+        assert!(files_to_read(&ages, m(6)).is_empty(), "nothing is a year old");
     }
 
     #[test]
@@ -500,41 +511,91 @@ mod tests {
 }
 
 /// Lines of one file at the head that were written in one month.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 pub struct FileAge {
     pub path: String,
     pub month: chrono::NaiveDate,
     pub lines: i32,
-    /// longest run of neighbouring lines from one commit of that month: first line (from 1),
-    /// length, commit; the first one when several are as long
+    /// neighbouring lines from one commit of that month: first line (from 1), length, commit.
+    /// The longest run or, when the content is known, the one with the most to read
     pub block: (i32, i32, u32),
+    /// lines of the block that say something; None = content not read
+    pub block_code: Option<i32>,
 }
 
 /// What is left at the head from which month, for the files that count.
 pub fn file_ages(head: &State, commits: &[Commit], counts: &dyn Fn(&str) -> bool) -> Result<Vec<FileAge>> {
-    use chrono::Datelike;
     let mut out = Vec::new();
     let mut paths: Vec<&String> = head.iter().filter(|(p, l)| !l.is_empty() && counts(p)).map(|(p, _)| p).collect();
     paths.sort();
     for path in paths {
-        let lines = &head[path];
-        let mut months: std::collections::BTreeMap<chrono::NaiveDate, FileAge> = Default::default();
-        let mut start = 0;
-        for run in lines.chunk_by(|a, b| a == b) {
-            let (origin, n) = (run[0], run.len() as i32);
-            let month = chrono::DateTime::from_timestamp(commits[origin as usize].time, 0)
-                .and_then(|d| d.date_naive().with_day(1))
-                .ok_or_else(|| anyhow!("commit date out of range"))?;
-            let a = months.entry(month).or_insert_with(|| FileAge { path: path.clone(), month, lines: 0, block: (0, 0, 0) });
-            a.lines += n;
-            if n > a.block.1 {
-                a.block = (start + 1, n, origin);
-            }
-            start += n;
-        }
-        out.extend(months.into_values());
+        out.extend(ages_of(path, &head[path], commits, None)?);
     }
     Ok(out)
+}
+
+/// Brackets, blanks, "endif;" and the like are not worth pointing at.
+fn says_something(line: &[u8]) -> bool {
+    String::from_utf8_lossy(line).chars().filter(|c| c.is_alphanumeric()).count() >= 8
+}
+
+pub fn ages_of(path: &str, lines: &[u32], commits: &[Commit], data: Option<&[u8]>) -> Result<Vec<FileAge>> {
+    use chrono::Datelike;
+    let says: Option<Vec<bool>> = data.map(|d| d.split_inclusive(|&b| b == b'\n').map(says_something).collect());
+    // another content than the one the lines were counted on would point at the wrong place
+    let says = says.filter(|s: &Vec<bool>| s.len() == lines.len());
+    let mut months: std::collections::BTreeMap<chrono::NaiveDate, FileAge> = Default::default();
+    let mut start = 0;
+    for run in lines.chunk_by(|a, b| a == b) {
+        let (origin, n) = (run[0], run.len());
+        let month = chrono::DateTime::from_timestamp(commits[origin as usize].time, 0)
+            .and_then(|d| d.date_naive().with_day(1))
+            .ok_or_else(|| anyhow!("commit date out of range"))?;
+        // without the brackets and blanks around it
+        let (mut from, mut len, mut code) = (start, n, None);
+        if let Some(s) = says.as_ref().map(|s| &s[start..start + n]) {
+            code = Some(s.iter().filter(|x| **x).count() as i32);
+            if let (Some(first), Some(last)) = (s.iter().position(|x| *x), s.iter().rposition(|x| *x)) {
+                (from, len) = (start + first, last - first + 1);
+            }
+        }
+        let a = months.entry(month).or_insert_with(|| FileAge { path: path.to_string(), month, lines: 0, block: (0, 0, 0), block_code: None });
+        a.lines += n as i32;
+        if (code, len as i32) > (a.block_code, a.block.1) {
+            a.block = (from as i32 + 1, len as i32, origin);
+            a.block_code = code;
+        }
+        start += n;
+    }
+    Ok(months.into_values().collect())
+}
+
+/// Files worth reading for a good block: the oldest ones, and those with the most old lines for
+/// every age the website offers.
+pub fn files_to_read(ages: &[FileAge], today: chrono::NaiveDate) -> Vec<String> {
+    const OLDEST: usize = 300;
+    const MOST: usize = 40;
+    let mut pick: std::collections::BTreeSet<&str> = Default::default();
+    let mut first: HashMap<&str, chrono::NaiveDate> = HashMap::new();
+    for a in ages {
+        let m = first.entry(&a.path).or_insert(a.month);
+        *m = a.month.min(*m);
+    }
+    let year_ago = today - chrono::Duration::days(365);
+    let mut by_age: Vec<_> = first.iter().filter(|(_, m)| **m < year_ago).map(|(p, m)| (*m, *p)).collect();
+    by_age.sort();
+    pick.extend(by_age.iter().take(OLDEST).map(|x| x.1));
+    for years in [1, 2, 5, 10, 15, 20] {
+        let cut = today - chrono::Duration::days(years * 365);
+        let mut old: HashMap<&str, i32> = HashMap::new();
+        for a in ages.iter().filter(|a| a.month < cut) {
+            *old.entry(&a.path).or_default() += a.lines;
+        }
+        let mut old: Vec<_> = old.into_iter().map(|(p, n)| (-n, p)).collect();
+        old.sort();
+        pick.extend(old.iter().take(MOST).map(|x| x.1));
+    }
+    pick.into_iter().map(str::to_string).collect()
 }
 
 /// Old name -> today's name (or the last one) of every file that was moved. `renames(i)` gives the

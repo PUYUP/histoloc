@@ -380,6 +380,20 @@ impl Scratch {
     }
 
     /// Number of commits reachable from the branch, merges included.
+    /// (path, blob) of every regular file at the head of the branch.
+    pub fn files_at(&self, branch: &str) -> Result<Vec<(String, Oid)>> {
+        let mut c = self.cmd();
+        c.args(["ls-tree", "-r", "-z", "--full-tree"]).arg(format!("refs/heads/{branch}"));
+        let out = run(c)?;
+        let mut v = Vec::new();
+        for rec in out.split('\0').filter(|r| r.starts_with("100")) {
+            let (meta, path) = rec.split_once('\t').ok_or_else(|| anyhow!("unexpected ls-tree output"))?;
+            let sha = meta.split(' ').nth(2).ok_or_else(|| anyhow!("ls-tree entry without id"))?;
+            v.push((path.to_string(), oid_from_hex(sha)?));
+        }
+        Ok(v)
+    }
+
     pub fn commit_count(&self, branch: &str) -> Result<u64> {
         let mut c = self.cmd();
         c.args(["rev-list", "--count"]).arg(format!("refs/heads/{branch}"));

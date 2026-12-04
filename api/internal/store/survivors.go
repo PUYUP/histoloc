@@ -3,7 +3,6 @@ package store
 import (
 	"context"
 	"encoding/hex"
-	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -80,20 +79,20 @@ SELECT COALESCE(sum(lines), 0)::bigint, COALESCE(sum(lines) FILTER (WHERE month 
        count(DISTINCT (source_id, path)) FILTER (WHERE month < $1) FROM a`, out.Before).Scan(&out.Lines, &out.Old, &out.Files); err != nil {
 		return nil, err
 	}
-	// a block says more than single lines, which are often just brackets
-	const block = 3
+	const good = `COALESCE(block_code >= 2, block_lines >= 3)`
+	// a block should have something to read; where its content is not known, three lines must do
 	list := func(order string, limit int) ([]OldFile, error) {
 		rows, err := s.DB.Query(ctx, `WITH `+ages+`,
 f AS (SELECT source_id, path, sum(lines)::bigint lines, sum(lines) FILTER (WHERE month < $1)::bigint old FROM a GROUP BY 1, 2),
-b AS (SELECT DISTINCT ON (source_id, path) * FROM a WHERE month < $1 ORDER BY source_id, path, (block_lines >= $2) DESC, month),
-top AS (SELECT f.source_id, f.path, f.old, f.lines, b.month, b.block_start, b.block_lines, b.block_sha
-          FROM f JOIN b USING (source_id, path) ORDER BY `+order+`, f.source_id, f.path LIMIT $3)
+b AS (SELECT DISTINCT ON (source_id, path) * FROM a WHERE month < $1 ORDER BY source_id, path, `+good+` DESC, month),
+top AS (SELECT f.source_id, f.path, f.old, f.lines, b.month, b.block_start, b.block_lines, b.block_sha, b.block_code
+          FROM f JOIN b USING (source_id, path) ORDER BY `+order+`, f.source_id, f.path LIMIT $2)
 SELECT so.series, top.path, top.old, top.lines, top.month, top.block_start, top.block_start + top.block_lines - 1,
        COALESCE(p.title, ''), COALESCE(p.author_name, ''), r.url, so.life_head, top.block_sha
   FROM top JOIN sources so ON so.id = top.source_id JOIN repos r ON r.id = so.repo_id
   LEFT JOIN LATERAL (SELECT title, author_name FROM churn_pairs p WHERE p.source_id = top.source_id AND p.kind IN ('commit', 'side')
                         AND p.snapshot_id IS NULL AND p.new_sha = top.block_sha LIMIT 1) p ON true
- ORDER BY `+order+`, top.source_id, top.path`, out.Before, block, limit)
+ ORDER BY `+order+`, top.source_id, top.path`, out.Before, limit)
 		if err != nil {
 			return nil, err
 		}
@@ -109,7 +108,7 @@ SELECT so.series, top.path, top.old, top.lines, top.month, top.block_start, top.
 			return f, err
 		})
 	}
-	oldest := fmt.Sprintf("(block_lines >= %d) DESC, month, block_lines DESC", block)
+	const oldest = good + ` DESC, month, block_code DESC NULLS LAST, block_lines DESC`
 	order := "old DESC, month"
 	if oldestFirst {
 		order = oldest

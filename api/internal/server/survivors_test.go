@@ -16,12 +16,12 @@ INSERT INTO projects (id, slug, name) VALUES (902, 'github.com/o/old', 'old'), (
 INSERT INTO sources (id, project_id, repo_id, life_head) VALUES (902, 902, 902, '\xbb'), (903, 903, 902, '\xbb');
 INSERT INTO churn_pairs (source_id, kind, new_sha, base_sha, status, title, author_name) VALUES (902, 'commit', '\xaa', '', 'done', 'First version', 'Ann');
 INSERT INTO file_ages VALUES
- (902, 'a.php', '2010-03-01',  40, 11,  6, '\xaa'),
- (902, 'a.php', '2020-01-01',  60, 30, 20, '\xac'),
- (902, 'b.php', '2009-01-01',   2,  5,  1, '\xad'), -- two single lines
- (902, 'b.php', '2012-05-01', 100,  7, 90, '\xae'),
- (902, 'c.php', '2016-12-01', 800,  1, 800, '\xaf'), -- not yet ten years old
- (903, 'a.php', '2026-11-01',  10,  1, 10, '\xaf');`); err != nil {
+ (902, 'a.php', '2010-03-01',  40, 11,  6, '\xaa', 6),
+ (902, 'a.php', '2020-01-01',  60, 30, 20, '\xac', NULL),
+ (902, 'b.php', '2009-01-01',   2,  5,  4, '\xad', 0), -- nothing but brackets
+ (902, 'b.php', '2012-05-01', 100,  7, 90, '\xae', NULL),
+ (902, 'c.php', '2016-12-01', 800,  1, 800, '\xaf', NULL), -- not yet ten years old
+ (903, 'a.php', '2026-11-01',  10,  1, 10, '\xaf', NULL);`); err != nil {
 		t.Fatal(err)
 	}
 	r, err := st.Survivors(ctx, 902, 0, false, now, 25)
