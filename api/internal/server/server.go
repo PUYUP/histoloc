@@ -329,6 +329,9 @@ func (s *Server) warm(ctx context.Context, pid int64) error {
 	if _, err := s.languagesResult(ctx, pid, true); err != nil {
 		return err
 	}
+	if _, err := s.survivorsResult(ctx, pid, 0, false); err != nil {
+		return err
+	}
 	_, err = s.hotspotsResult(ctx, pid, f(), "all", 25)
 	return err
 }
@@ -526,6 +529,12 @@ func (s *Server) life(c *gin.Context) {
 	c.JSON(200, r)
 }
 
+// survivorsResult is kept for a month at most: its ages are counted from the first of the month.
+func (s *Server) survivorsResult(ctx context.Context, pid int64, years int, oldest bool) (any, error) {
+	key := fmt.Sprintf("survivors|%d|%d|%t|%s", pid, years, oldest, time.Now().UTC().Format("2006-01"))
+	return s.cache.get(ctx, pid, key, func(ctx context.Context) (any, error) { return s.St.Survivors(ctx, pid, years, oldest, time.Now(), 25) })
+}
+
 // GET /api/projects/:id/survivors?years=10&sort=lines|oldest
 func (s *Server) survivors(c *gin.Context) {
 	pid, ok := id(c)
@@ -537,7 +546,7 @@ func (s *Server) survivors(c *gin.Context) {
 		c.JSON(400, gin.H{"error": "years must be 1, 2, 5, 10, 15 or 20, sort must be lines or oldest"})
 		return
 	}
-	r, err := s.St.Survivors(c, pid, years, c.Query("sort") == "oldest", time.Now(), 25)
+	r, err := s.survivorsResult(c.Request.Context(), pid, years, c.Query("sort") == "oldest")
 	if err != nil {
 		fail(c, err)
 		return

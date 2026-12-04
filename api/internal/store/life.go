@@ -19,6 +19,26 @@ type LifeReport struct {
 	Cohorts []LifeCohort `json:"cohorts"` // by the time lines were written, oldest first
 	Layers  []LifeLayer  `json:"layers"`  // lines of every cohort over time
 	AI      *LifeCompare `json:"ai,omitempty"`
+	Own     []string     `json:"own,omitempty"`     // directories counted although the statistics elsewhere call them vendor
+	Missing *LifeMissing `json:"missing,omitempty"` // why Series is empty
+}
+
+type LifeMissing struct {
+	TooLarge bool  `json:"too_large"`
+	Done     int64 `json:"done"` // commits read so far
+	Total    int64 `json:"total"`
+}
+
+// lifeMissing explains an empty report: too many commits to follow, or not finished yet.
+func (s *Store) lifeMissing(ctx context.Context, project int64) (*LifeMissing, error) {
+	var m LifeMissing
+	err := s.DB.QueryRow(ctx, `
+SELECT COALESCE(bool_and(c.n > so.life_max), false), COALESCE(sum(c.n), 0)::bigint,
+       COALESCE(sum(CASE WHEN c.n > so.life_max THEN 0 ELSE (SELECT count(*) FROM commit_edits e WHERE e.source_id = so.id AND e.parent = 0) END), 0)::bigint
+  FROM sources so CROSS JOIN LATERAL (SELECT count(*) n FROM churn_pairs p WHERE p.source_id = so.id AND p.kind IN ('commit', 'side')) c
+ WHERE so.project_id = $1 AND so.path_prefixes = '{""}'`, project).Scan(&m.TooLarge, &m.Total, &m.Done)
+	m.Done = min(m.Done, m.Total)
+	return &m, err
 }
 
 type LifeCohort struct {
@@ -78,7 +98,7 @@ func dayTime(d int) time.Time { return time.Unix(int64(d)*86400, 0).UTC() }
 
 func (s *Store) LifeReport(ctx context.Context, project int64) (*LifeReport, error) {
 	r := &LifeReport{Series: []string{}, Ages: lifeAges, Cohorts: []LifeCohort{}, Layers: []LifeLayer{}}
-	rows, err := s.DB.Query(ctx, `SELECT id, series, life_day FROM sources WHERE project_id = $1 AND life_head IS NOT NULL ORDER BY id`, project)
+	rows, err := s.DB.Query(ctx, `SELECT id, series, life_day, life_own FROM sources WHERE project_id = $1 AND life_head IS NOT NULL ORDER BY id`, project)
 	if err != nil {
 		return nil, err
 	}
@@ -87,18 +107,24 @@ func (s *Store) LifeReport(ctx context.Context, project int64) (*LifeReport, err
 		var id int64
 		var series string
 		var day time.Time
-		if err := rows.Scan(&id, &series, &day); err != nil {
+		var own []string
+		if err := rows.Scan(&id, &series, &day, &own); err != nil {
 			rows.Close()
 			return nil, err
 		}
+		r.Own = append(r.Own, own...)
 		end[id] = int(day.Unix() / 86400)
 		r.Series = append(r.Series, series)
 		if r.Until == nil || day.After(*r.Until) {
 			r.Until = &day
 		}
 	}
-	if rows.Close(); rows.Err() != nil || len(end) == 0 {
+	if rows.Close(); rows.Err() != nil {
 		return r, rows.Err()
+	}
+	if len(end) == 0 {
+		r.Missing, err = s.lifeMissing(ctx, project)
+		return r, err
 	}
 	src, err := s.sourceIDs(ctx, project)
 	if err != nil {

@@ -23,6 +23,8 @@ pub struct Worker {
     pub batch: BatchCfg,
     /// churn stops while the disk has less free space than this
     pub min_free_bytes: u64,
+    /// the job stopped halfway to let others in: queue it again for this source
+    pub again: Option<i64>,
 }
 
 #[derive(Clone, Copy)]
@@ -61,9 +63,18 @@ impl Worker {
         match res {
             Ok(()) => {
                 db::finish(&mut self.main, job.id)?;
+                if let Some(sid) = self.again.take() {
+                    self.main.execute(
+                        "INSERT INTO jobs (type, payload, dedup_key, priority)
+                         SELECT 'churn_source', jsonb_build_object('source_id', id), 'churn:' || id, 150 + priority FROM sources WHERE id = $1
+                         ON CONFLICT (dedup_key) WHERE status IN ('queued', 'running') DO NOTHING",
+                        &[&sid],
+                    )?;
+                }
                 eprintln!("job {} done in {:.1}s", job.id, t.elapsed().as_secs_f32());
             }
             Err(e) => {
+                self.again = None;
                 let msg = format!("{e:#}");
                 eprintln!("job {} failed: {msg}", job.id);
                 let retry = db::fail(&mut self.main, &job, &msg)?;
@@ -337,95 +348,142 @@ impl Worker {
         Ok(())
     }
 
-    /// Fill line_births and line_deaths (db/migrations/014_code_life.sql). Only commits not seen
-    /// before are downloaded; the replay itself takes seconds and always covers everything.
+    /// Fill line_births, line_deaths, file_names and file_ages (db/migrations/014, 015, 017). Only
+    /// commits not seen before are downloaded; the replay always covers everything. It takes
+    /// seconds, or minutes for repositories with more than 100,000 commits (`big`). Those are
+    /// downloaded in slices of SLICE, replayed once a day and stored by week instead of commit.
     fn life_source(&mut self, job: &Job, sid: i64, mirror: &Scratch, branch: &str) -> Result<()> {
-        const MAX_COMMITS: u64 = 100_000;
-        if mirror.commit_count(branch)? > MAX_COMMITS {
+        const BIG: u64 = 100_000;
+        const SLICE: Duration = Duration::from_secs(90 * 60);
+        let r = self.main.query_one(
+            "SELECT life_head, life_ver, life_max, life_own, life_at > now() - interval '20 hours' FROM sources WHERE id = $1",
+            &[&sid],
+        )?;
+        let (done_head, ver): (Option<Vec<u8>>, i32) = (r.get(0), r.get(1));
+        let scope = life::Scope { own: r.get(3) };
+        let fresh = r.get::<_, Option<bool>>(4).unwrap_or(false);
+        let count = mirror.commit_count(branch)?;
+        if count > r.get::<_, i32>(2).max(0) as u64 {
+            return Ok(());
+        }
+        let big = count > BIG;
+        if ver == life::VER && done_head.is_some() && (done_head == mirror.head_of(branch)?.map(|h| h.to_vec()) || big && fresh) {
             return Ok(());
         }
         let commits = mirror.all_commits(branch)?;
         let Some(head) = commits.last() else { return Ok(()) };
-        let r = self.main.query_one("SELECT life_head, life_ver FROM sources WHERE id = $1", &[&sid])?;
-        let (done_head, ver): (Option<Vec<u8>>, i32) = (r.get(0), r.get(1));
         if ver != life::VER {
             self.main.execute("DELETE FROM commit_edits WHERE source_id = $1", &[&sid])?;
-        } else if done_head.as_deref() == Some(head.sha.as_slice()) {
-            return Ok(());
         }
         // set at once, so that an interrupted first run keeps what it has
         self.main.execute("UPDATE sources SET life_ver = $2 WHERE id = $1 AND life_ver <> $2", &[&sid, &life::VER])?;
 
         // a commit is complete when its last parent is there; all its rows are written together
-        let known: std::collections::HashSet<Vec<u8>> =
-            self.main.query("SELECT DISTINCT sha FROM commit_edits WHERE source_id = $1", &[&sid])?.iter().map(|r| r.get(0)).collect();
-        let todo: Vec<usize> = (0..commits.len()).filter(|&i| !known.contains(commits[i].sha.as_slice())).collect();
-        let (total, mut count) = (todo.len(), 0);
-        let max_blob = self.opts.max_blob_bytes;
-        let min_free = self.min_free_bytes;
-        let dir = self.data_dir.clone();
-        let (main, side) = (&mut self.main, &mut self.side);
-        life::compute_edits(
-            mirror,
-            &commits,
-            &todo,
-            true,
-            max_blob,
-            &mut |n| {
-                let free = git::free_bytes(&dir)?;
-                if free < min_free {
-                    bail!("only {} MB disk space left, need {} MB (MIN_FREE_GB)", free >> 20, min_free >> 20);
-                }
-                count += n;
-                let _ = db::progress(side, job.id, &format!("life of lines: {count}/{total} commits"));
-                Ok(())
-            },
-            &mut |rows| {
-                let mut tx = main.transaction()?;
-                for part in rows.chunks(1000) {
-                    let edits = part.iter().map(|r| serde_json::to_string(&r.2).map(|s| s.replace("\\u0000", ""))).collect::<Result<Vec<_>, _>>()?;
-                    tx.execute(
-                        "INSERT INTO commit_edits (source_id, sha, parent, edits)
-                         SELECT $1, s, p, e FROM unnest($2::bytea[], $3::int2[], $4::text[]) AS t(s, p, e) ON CONFLICT DO NOTHING",
-                        &[&sid, &part.iter().map(|r| r.0.as_slice()).collect::<Vec<_>>(), &part.iter().map(|r| r.1).collect::<Vec<_>>(), &edits],
-                    )?;
-                }
-                tx.commit()?;
-                Ok(())
-            },
-        )?;
-
-        self.progress(job.id, "life of lines: replaying");
-        let mut edits: std::collections::HashMap<(Oid, i16), String> = Default::default();
-        let mut rows = self.main.query_raw("SELECT sha, parent, edits FROM commit_edits WHERE source_id = $1", &[&sid])?;
+        let mut known: std::collections::HashSet<Oid> = Default::default();
+        let mut rows = self.main.query_raw("SELECT sha FROM commit_edits WHERE source_id = $1 AND parent = 0", &[&sid])?;
         while let Some(r) = rows.next()? {
-            let sha: Vec<u8> = r.get(0);
-            edits.insert((sha.as_slice().try_into()?, r.get(1)), r.get(2));
+            known.insert(r.get::<_, &[u8]>(0).try_into()?);
         }
         drop(rows);
-        let life = life::replay(
-            &commits,
-            &|i, k| {
-                let e = edits.get(&(commits[i].sha, k as i16)).ok_or_else(|| anyhow!("edits of {} missing", git::hex(&commits[i].sha)))?;
-                Ok(std::borrow::Cow::Owned(serde_json::from_str(e)?))
-            },
-            &life::is_code,
-        )?;
-        let names = life::current_names(
-            commits.len(),
-            &|i| {
-                let Some(e) = edits.get(&(commits[i].sha, 0)) else { return Ok(Vec::new()) };
-                let files: Vec<life::FileEdit> = serde_json::from_str(e)?;
-                Ok(files.into_iter().filter_map(|f| Some((f.old?, f.new?))).collect())
-            },
-            &|p| life.head.contains_key(p),
-        )?;
-        drop(edits);
-        let mut ages = life::file_ages(&life.head, &commits, &life::is_code)?;
+        let todo: Vec<usize> = (0..commits.len()).filter(|&i| !known.contains(&commits[i].sha)).collect();
+        drop(known);
+        let mut count = commits.len() - todo.len();
+        let total = commits.len();
+        let min_free = self.min_free_bytes;
+        let dir = self.data_dir.clone();
+        let counts = |p: &str| scope.counts(p);
+        let opts = life::EditOpts { fetch: true, max_blob: self.opts.max_blob_bytes, only: if big { Some(&counts) } else { None } };
+        let started = Instant::now();
+        for part in todo.chunks(6000) {
+            if big && started.elapsed() > SLICE {
+                self.again = Some(sid);
+                self.progress(job.id, &format!("life of lines: {count}/{total} commits, to be continued"));
+                return Ok(());
+            }
+            let (main, side) = (&mut self.main, &mut self.side);
+            life::compute_edits(
+                mirror,
+                &commits,
+                part,
+                &opts,
+                &mut |n| {
+                    let free = git::free_bytes(&dir)?;
+                    if free < min_free {
+                        bail!("only {} MB disk space left, need {} MB (MIN_FREE_GB)", free >> 20, min_free >> 20);
+                    }
+                    let _ = db::progress(side, job.id, &format!("life of lines: {count}/{total} commits"));
+                    count += n;
+                    Ok(())
+                },
+                &mut |rows| {
+                    let mut tx = main.transaction()?;
+                    for part in rows.chunks(1000) {
+                        let edits = part.iter().map(|r| serde_json::to_string(&r.2).map(|s| s.replace("\\u0000", ""))).collect::<Result<Vec<_>, _>>()?;
+                        tx.execute(
+                            "INSERT INTO commit_edits (source_id, sha, parent, edits)
+                             SELECT $1, s, p, e FROM unnest($2::bytea[], $3::int2[], $4::text[]) AS t(s, p, e) ON CONFLICT DO NOTHING",
+                            &[&sid, &part.iter().map(|r| r.0.as_slice()).collect::<Vec<_>>(), &part.iter().map(|r| r.1).collect::<Vec<_>>(), &edits],
+                        )?;
+                    }
+                    tx.commit()?;
+                    Ok(())
+                },
+            )?;
+        }
+
+        self.progress(job.id, "life of lines: replaying");
+        // read a stretch at a time; the renames on the way are kept for the names of files
+        let renames: std::cell::RefCell<std::collections::HashMap<usize, Vec<(String, String)>>> = Default::default();
+        let life = {
+            let main = std::cell::RefCell::new(&mut self.main);
+            let side = std::cell::RefCell::new(&mut self.side);
+            let ahead: std::cell::RefCell<std::collections::HashMap<(Oid, i16), String>> = Default::default();
+            let upto = std::cell::Cell::new(0usize);
+            life::replay(
+                &commits,
+                &|i, k| {
+                    if i >= upto.get() {
+                        let next = (i + 5000).min(commits.len());
+                        let mut a = ahead.borrow_mut();
+                        a.clear();
+                        let shas: Vec<&[u8]> = commits[i..next].iter().map(|c| c.sha.as_slice()).collect();
+                        for r in main.borrow_mut().query("SELECT sha, parent, edits FROM commit_edits WHERE source_id = $1 AND sha = ANY($2)", &[&sid, &shas])? {
+                            a.insert((r.get::<_, &[u8]>(0).try_into()?, r.get(1)), r.get(2));
+                        }
+                        upto.set(next);
+                        if big && i % 50_000 == 0 {
+                            let _ = db::progress(&mut side.borrow_mut(), job.id, &format!("life of lines: replaying {i}/{total} commits"));
+                        }
+                    }
+                    let a = ahead.borrow();
+                    let e = a.get(&(commits[i].sha, k as i16)).ok_or_else(|| anyhow!("edits of {} missing", git::hex(&commits[i].sha)))?;
+                    let files: Vec<life::FileEdit> = serde_json::from_str(e)?;
+                    if k == 0 {
+                        let moved: Vec<(String, String)> =
+                            files.iter().filter_map(|f| Some((f.old.clone()?, f.new.clone()?))).filter(|(o, n)| o != n).collect();
+                        if !moved.is_empty() {
+                            renames.borrow_mut().insert(i, moved);
+                        }
+                    }
+                    Ok(std::borrow::Cow::Owned(files))
+                },
+                &counts,
+                big,
+            )?
+        };
+        self.progress(job.id, "life of lines: files");
+        let renames = renames.into_inner();
+        let names = life::current_names(commits.len(), &|i| Ok(renames.get(&i).cloned().unwrap_or_default()), &|p| life.head.contains_key(p))?;
+        drop(renames);
+        let mut ages = life::file_ages(&life.head, &commits, &counts)?;
         self.progress(job.id, "life of lines: reading the oldest files");
         self.read_old_blocks(mirror, branch, &commits, &life.head, &mut ages)?;
 
+        self.progress(job.id, "life of lines: saving");
         let day = |t: i64| DateTime::from_timestamp(t, 0).map(|d| d.date_naive()).ok_or_else(|| anyhow!("commit date out of range"));
+        // by week there is no commit to name: the day stands in for it
+        let key = |c: u32| if big { c.to_be_bytes().to_vec() } else { commits[c as usize].sha.to_vec() };
+        let born = |c: u32| day(if big { c as i64 * 86_400 } else { commits[c as usize].time });
         let births: Vec<(u32, i64)> = life.births.iter().map(|(c, n)| (*c, *n)).collect();
         let deaths: Vec<(u32, i32, i64)> = life.deaths.iter().map(|((c, a), n)| (*c, *a, *n)).collect();
         let mut tx = self.main.transaction()?;
@@ -435,8 +493,8 @@ impl Worker {
                 "INSERT INTO line_births (source_id, sha, day, lines) SELECT $1, s, d, n FROM unnest($2::bytea[], $3::date[], $4::int8[]) AS t(s, d, n)",
                 &[
                     &sid,
-                    &part.iter().map(|b| commits[b.0 as usize].sha.as_slice()).collect::<Vec<_>>(),
-                    &part.iter().map(|b| day(commits[b.0 as usize].time)).collect::<Result<Vec<_>>>()?,
+                    &part.iter().map(|b| key(b.0)).collect::<Vec<_>>(),
+                    &part.iter().map(|b| born(b.0)).collect::<Result<Vec<_>>>()?,
                     &part.iter().map(|b| b.1).collect::<Vec<_>>(),
                 ],
             )?;
@@ -446,24 +504,26 @@ impl Worker {
                 "INSERT INTO line_deaths (source_id, sha, age, lines) SELECT $1, s, a, n FROM unnest($2::bytea[], $3::int4[], $4::int8[]) AS t(s, a, n)",
                 &[
                     &sid,
-                    &part.iter().map(|d| commits[d.0 as usize].sha.as_slice()).collect::<Vec<_>>(),
+                    &part.iter().map(|d| key(d.0)).collect::<Vec<_>>(),
                     &part.iter().map(|d| d.1).collect::<Vec<_>>(),
                     &part.iter().map(|d| d.2).collect::<Vec<_>>(),
                 ],
             )?;
         }
-        tx.execute("DELETE FROM file_names WHERE source_id = $1", &[&sid])?;
+        // names and ages hardly change from one day to the next: write only what did
+        tx.batch_execute(
+            "CREATE TEMP TABLE new_names (LIKE file_names) ON COMMIT DROP; CREATE TEMP TABLE new_ages (LIKE file_ages) ON COMMIT DROP;",
+        )?;
         for part in names.chunks(20_000) {
             tx.execute(
-                "INSERT INTO file_names (source_id, path, now_path) SELECT $1, p, n FROM unnest($2::text[], $3::text[]) AS t(p, n)",
+                "INSERT INTO new_names (source_id, path, now_path) SELECT $1, p, n FROM unnest($2::text[], $3::text[]) AS t(p, n)",
                 &[&sid, &part.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), &part.iter().map(|x| x.1.as_str()).collect::<Vec<_>>()],
             )?;
         }
-        tx.execute("DELETE FROM file_ages WHERE source_id = $1", &[&sid])?;
         let year_ago = Utc::now().date_naive() - chrono::Duration::days(365);
         for part in ages.chunks(20_000) {
             tx.execute(
-                "INSERT INTO file_ages (source_id, path, month, lines, block_start, block_lines, block_sha, block_code, block_text)
+                "INSERT INTO new_ages (source_id, path, month, lines, block_start, block_lines, block_sha, block_code, block_text)
                  SELECT $1, * FROM unnest($2::text[], $3::date[], $4::int4[], $5::int4[], $6::int4[], $7::bytea[], $8::int4[], $9::text[])",
                 &[
                     &sid,
@@ -478,7 +538,26 @@ impl Worker {
                 ],
             )?;
         }
-        tx.execute("UPDATE sources SET life_head = $2, life_day = $3 WHERE id = $1", &[&sid, &head.sha.as_slice(), &day(head.time)?])?;
+        tx.batch_execute("ANALYZE new_names; ANALYZE new_ages;")?;
+        for q in [
+            "DELETE FROM file_names f WHERE source_id = $1 AND NOT EXISTS (SELECT 1 FROM new_names n WHERE n.path = f.path)",
+            "INSERT INTO file_names SELECT * FROM new_names WHERE source_id = $1
+             ON CONFLICT (source_id, path) DO UPDATE SET now_path = EXCLUDED.now_path WHERE file_names.now_path <> EXCLUDED.now_path",
+            "DELETE FROM file_ages f WHERE source_id = $1 AND NOT EXISTS (SELECT 1 FROM new_ages n WHERE n.path = f.path AND n.month = f.month)",
+            "INSERT INTO file_ages (source_id, path, month, lines, block_start, block_lines, block_sha, block_code, block_text)
+             SELECT source_id, path, month, lines, block_start, block_lines, block_sha, block_code, block_text FROM new_ages WHERE source_id = $1
+             ON CONFLICT (source_id, path, month) DO UPDATE
+                SET lines = EXCLUDED.lines, block_start = EXCLUDED.block_start, block_lines = EXCLUDED.block_lines,
+                    block_sha = EXCLUDED.block_sha, block_code = EXCLUDED.block_code, block_text = EXCLUDED.block_text
+              WHERE (file_ages.lines, file_ages.block_start, file_ages.block_lines, file_ages.block_sha, file_ages.block_code, file_ages.block_text)
+                    IS DISTINCT FROM (EXCLUDED.lines, EXCLUDED.block_start, EXCLUDED.block_lines, EXCLUDED.block_sha, EXCLUDED.block_code, EXCLUDED.block_text)",
+        ] {
+            tx.execute(q, &[&sid])?;
+        }
+        tx.execute(
+            "UPDATE sources SET life_head = $2, life_day = $3, life_at = now() WHERE id = $1",
+            &[&sid, &head.sha.as_slice(), &day(head.time)?],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -751,7 +830,7 @@ impl Worker {
                         coauthor_names = ARRAY(SELECT jsonb_array_elements_text(t.c->'n')),
                         ai_tools = ARRAY(SELECT jsonb_array_elements_text(t.c->'ai'))
                    FROM unnest($2::bytea[], $3::text[], $4::text[], $5::bool[], $6::jsonb[], $7::text[]) AS t(s, k, n, b, c, title)
-                  WHERE p.source_id = $1 AND p.kind IN ('commit', 'side') AND p.new_sha = t.s
+                  WHERE p.source_id = $1 AND p.kind IN ('commit', 'side') AND p.snapshot_id IS NULL AND p.new_sha = t.s
                     AND (p.author_key IS DISTINCT FROM t.k OR p.author_name IS DISTINCT FROM t.n
                          OR p.author_bot <> t.b OR p.title IS DISTINCT FROM t.title OR p.coauthor_keys <> ARRAY(SELECT jsonb_array_elements_text(t.c->'k'))
                          OR p.ai_tools <> ARRAY(SELECT jsonb_array_elements_text(t.c->'ai')))",

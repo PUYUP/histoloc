@@ -380,6 +380,12 @@ impl Scratch {
     }
 
     /// Number of commits reachable from the branch, merges included.
+    pub fn head_of(&self, branch: &str) -> Result<Option<Oid>> {
+        let mut c = self.cmd();
+        c.args(["rev-parse", "--verify", "-q"]).arg(format!("refs/heads/{branch}^{{commit}}"));
+        Ok(run(c).ok().and_then(|s| oid_from_hex(s.trim()).ok()))
+    }
+
     /// (path, blob) of every regular file at the head of the branch.
     pub fn files_at(&self, branch: &str) -> Result<Vec<(String, Oid)>> {
         let mut c = self.cmd();

@@ -12,6 +12,7 @@
   let cols = $derived(known.length > 5 ? known.filter(({ a }) => a >= 30).slice(-5) : known);
   let long = $derived(known.filter(({ a }) => a <= 365).at(-1));
 
+  let own = $derived([...new Set((report?.own ?? []).map((d) => d.split('/').slice(0, 2).join('/')))]);
   let most = $derived((report?.cohorts ?? []).reduce((m, c) => (!m || c.today > m.today ? c : m), null));
 
   // ---- layers: an ordered scale, one hue from light (old) to dark (new)
@@ -47,7 +48,15 @@
 {#if !report}
   <p class="muted none">Loading…</p>
 {:else if !report.series.length || !n}
-  <p class="muted none">Not computed yet. It is available for whole repositories with up to 100,000 commits.</p>
+  <p class="muted none">
+    {#if report.missing?.too_large}
+      Not available for this project: it has {num(report.missing.total)} commits, too many to follow every line through all of them.
+    {:else if report.missing?.done}
+      Being computed: {num(report.missing.done)} of {num(report.missing.total)} commits read so far ({pct(report.missing.done / report.missing.total)}). It appears here when all of them are.
+    {:else}
+      Not computed yet. It follows once the commits have been analysed.
+    {/if}
+  </p>
 {:else}
   <div class="facts">
     {#if long}<div><div class="big">{pct(report.alive[long.i])}</div><div class="muted small">of lines are still there<br />after {AGE[long.a]}</div></div>{/if}
@@ -92,7 +101,7 @@
   {/if}
 
   <p class="muted small note">
-    Source and test lines, with comments and blank lines, followed through every commit{#if multi}{' '}of {report.series.join(' and ')}{/if} up to {day(report.until)}. Renamed files keep their lines. A line that is changed, even slightly,
+    Source and test lines{#if own.length}{' '}(here with {own.join(' and ')}, which the other statistics count as vendor){/if}, with comments and blank lines, followed through every commit{#if multi}{' '}of {report.series.join(' and ')}{/if} up to {day(report.until)}. Renamed files keep their lines. A line that is changed, even slightly,
     or moved to another file counts as gone and written anew. Code that stays is not better code: it may be stable, or nobody dares to touch it.
   </p>
 {/if}

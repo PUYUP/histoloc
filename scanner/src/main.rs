@@ -113,6 +113,9 @@ enum Cmd {
         branch: String,
         #[arg(long, default_value_t = 150)]
         files: usize,
+        /// as for repositories with more than 100,000 commits: source and test files only
+        #[arg(long)]
+        lean: bool,
     },
     /// PoC: list remote refs and count tags matching a pattern (no download)
     Refs {
@@ -164,6 +167,7 @@ fn main() -> Result<()> {
                             opts: opts(&common),
                             batch,
                             min_free_bytes: min_free_gb << 30,
+                            again: None,
                         };
                         w.run()
                     }));
@@ -201,20 +205,20 @@ fn main() -> Result<()> {
             verify(&common, &database_url, source_id, limit, batch)
         }
         Cmd::VerifyDiff { common, url, branch, limit } => verify_diff(&common, &url, &branch, limit),
-        Cmd::VerifyLife { repo, branch, files } => {
+        Cmd::VerifyLife { repo, branch, files, lean } => {
             let t = std::time::Instant::now();
             let repo = git::Scratch::open(&repo);
             let commits = repo.all_commits(&branch)?;
             let mut e: HashMap<(git::Oid, i16), Vec<life::FileEdit>> = HashMap::new();
             let todo: Vec<usize> = (0..commits.len()).collect();
-            life::compute_edits(&repo, &commits, &todo, false, 5 << 20, &mut |_| Ok(()), &mut |v| {
+            life::compute_edits(&repo, &commits, &todo, &life::EditOpts { fetch: false, max_blob: 5 << 20, only: if lean { Some(&life::is_code) } else { None } }, &mut |_| Ok(()), &mut |v| {
                 e.extend(v.into_iter().map(|(s, k, f)| ((s, k), f)));
                 Ok(())
             })?;
             let t_edits = t.elapsed().as_secs_f32();
             let bytes: usize = e.values().map(|f| serde_json::to_string(f).map(|s| s.len()).unwrap_or(0)).sum();
             let t = std::time::Instant::now();
-            let l = life::replay(&commits, &|i, k| Ok(std::borrow::Cow::Borrowed(&e[&(commits[i].sha, k as i16)][..])), &life::is_code)?;
+            let l = life::replay(&commits, &|i, k| Ok(std::borrow::Cow::Borrowed(&e[&(commits[i].sha, k as i16)][..])), &life::is_code, false)?;
             println!(
                 "{} commits, edits {t_edits:.1}s ({} MB as JSON), replay {:.1}s, {} lines born, {} died",
                 commits.len(), bytes >> 20, t.elapsed().as_secs_f32(), l.births.values().sum::<i64>(), l.deaths.values().sum::<i64>()

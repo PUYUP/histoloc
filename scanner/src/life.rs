@@ -42,6 +42,18 @@ pub struct Commit {
     pub parents: Vec<usize>,
 }
 
+/// Like `is_code`, with directories that are the project's own although a rule calls them vendor:
+/// Chromium keeps its engine in third_party/blink.
+pub struct Scope {
+    pub own: Vec<String>,
+}
+
+impl Scope {
+    pub fn counts(&self, path: &str) -> bool {
+        is_code(self.own.iter().find_map(|d| path.strip_prefix(d.as_str())?.strip_prefix('/')).unwrap_or(path))
+    }
+}
+
 /// Is this a line people write as code? Data and documentation are not.
 pub fn is_code(path: &str) -> bool {
     let (_, kind, lang) = churn::bucket_of(path, &[], true);
@@ -110,19 +122,57 @@ pub fn hunks(old: &[u8], new: &[u8]) -> Vec<Hunk> {
         .collect()
 }
 
+pub struct EditOpts<'a> {
+    /// blobs are not in the repository: fetch them per round and drop them again
+    pub fetch: bool,
+    pub max_blob: usize,
+    /// Large repositories: only files this says yes to get line ranges, the others have no lines
+    /// as far as the replay is concerned. Spares most of the download.
+    pub only: Option<&'a (dyn Fn(&str) -> bool + Sync)>,
+}
+
+/// Blobs of one commit that are needed before its renames are known: both sides of changed files
+/// and, where something was added and something else deleted, what git compares to find renames.
+fn lean_blobs(raws: &[Raw], only: &dyn Fn(&str) -> bool) -> Vec<Oid> {
+    let deleted: HashSet<Oid> = raws.iter().filter(|r| r.new.is_none()).filter_map(|r| r.old.as_ref()).map(|x| x.1).collect();
+    let added: HashSet<Oid> = raws.iter().filter(|r| r.old.is_none()).filter_map(|r| r.new.as_ref()).map(|x| x.1).collect();
+    let mut v = Vec::new();
+    for r in raws {
+        match (&r.old, &r.new) {
+            (Some(o), Some(n)) if only(&n.0) => v.extend([o.1, n.1]),
+            (None, Some(n)) if !deleted.contains(&n.1) && (only(&n.0) || !deleted.is_empty()) => v.push(n.1),
+            (Some(o), None) if !added.is_empty() && !added.contains(&o.1) => v.push(o.1),
+            _ => {} // not counted, or the same content elsewhere: a move git sees by the id
+        }
+    }
+    v
+}
+
+/// Blobs `edits_of` reads for these changes.
+fn needed_blobs<'a>(raws: impl Iterator<Item = &'a Raw>, only: &dyn Fn(&str) -> bool) -> Vec<Oid> {
+    let mut v = Vec::new();
+    for r in raws {
+        let Some(n) = r.new.as_ref().filter(|n| only(&n.0)) else { continue };
+        match r.old.as_ref().filter(|o| only(&o.0)) {
+            Some(o) if o.1 == n.1 => {}
+            Some(o) => v.extend([o.1, n.1]),
+            None => v.push(n.1),
+        }
+    }
+    v
+}
+
 /// Edits of `todo` (all parents), for whoever stores them: (commit, parent number, edits).
-/// Blobs are fetched per round and dropped again unless the repository has them anyway.
 pub fn compute_edits(
     repo: &Scratch,
     commits: &[Commit],
     todo: &[usize],
-    fetch: bool,
-    max_blob: usize,
+    opts: &EditOpts,
     before_round: &mut dyn FnMut(usize) -> Result<()>,
     done: &mut dyn FnMut(Vec<(Oid, i16, Vec<FileEdit>)>) -> Result<()>,
 ) -> Result<()> {
-    const ROUND_BLOBS: usize = 5000;
-    for group in todo.chunks(300) {
+    let (per_group, round_blobs) = if opts.only.is_some() { (1200, 24_000) } else { (300, 5000) };
+    for group in todo.chunks(per_group) {
         // what changed, without content; k = parent number
         let mut plain: Vec<HashMap<Oid, Vec<Raw>>> = Vec::new();
         for k in 0.. {
@@ -141,6 +191,9 @@ pub fn compute_edits(
         };
         let blobs_of = |i: usize| -> Vec<Oid> {
             let sha = &commits[i].sha;
+            if let Some(only) = opts.only {
+                return plain[0].get(sha).map(|r| lean_blobs(r, only)).unwrap_or_default();
+            }
             let mut v: Vec<Oid> =
                 plain[0].get(sha).into_iter().flatten().flat_map(|r| r.old.iter().chain(&r.new).map(|x| x.1)).collect();
             let t = touched(i);
@@ -153,38 +206,46 @@ pub fn compute_edits(
         let mut rest = group;
         while !rest.is_empty() {
             // as many commits as fit in one round, at least one
-            let (mut need, mut n) = (HashSet::new(), 0);
+            let (mut need, mut order, mut n) = (HashSet::new(), Vec::new(), 0);
             while n < rest.len() {
                 let b = blobs_of(rest[n]);
-                if n > 0 && need.len() + b.len() > ROUND_BLOBS {
+                if n > 0 && need.len() + b.len() > round_blobs {
                     break;
                 }
-                need.extend(b);
+                order.extend(b.into_iter().filter(|o| need.insert(*o)));
                 n += 1;
             }
             let round = &rest[..n];
             before_round(n)?;
-            let _temp = if fetch { Some(repo.temp_packs()?) } else { None };
-            if fetch {
-                let need: Vec<Oid> = need.into_iter().collect();
-                for part in need.chunks(ROUND_BLOBS) {
-                    repo.fetch_blobs(part)?;
-                }
+            let _temp = if opts.fetch { Some(repo.temp_packs()?) } else { None };
+            if opts.fetch {
+                // neighbours stay together: versions of one file travel as small differences
+                fetch_parallel(repo, &order, if opts.only.is_some() { 3 } else { 1 }, 5000)?;
             }
-            let mut cat = repo.cat_file()?; // dropped before _temp
             let pairs: Vec<(Oid, Option<Oid>)> =
                 round.iter().map(|&i| (commits[i].sha, commits[i].parents.first().map(|&p| commits[p].sha))).collect();
             let mut renamed = parse_raw(&repo.diff_tree_renames(&pairs)?)?;
+            if let (true, Some(only)) = (opts.fetch, opts.only) {
+                // what the renames turned up, and the other parents of merges
+                let more = needed_blobs(renamed.values().flatten().chain(round.iter().flat_map(|&i| {
+                    let t = touched(i);
+                    let sha = commits[i].sha;
+                    plain.iter().skip(1).flat_map(move |p| p.get(&sha).into_iter().flatten()).filter(move |r| r.new.as_ref().is_some_and(|n| t.contains(n.0.as_str())))
+                })), only);
+                let more: Vec<Oid> = more.into_iter().filter(|o| need.insert(*o)).collect();
+                fetch_parallel(repo, &more, 3, 5000)?;
+            }
+            let mut cat = repo.cat_file()?; // dropped before _temp
             let mut out = Vec::new();
             for &i in round {
                 let c = &commits[i];
                 let first = renamed.remove(&c.sha).unwrap_or_default();
                 let t = touched(i);
-                out.push((c.sha, 0, edits_of(&mut cat, first, max_blob)?));
+                out.push((c.sha, 0, edits_of(&mut cat, first, opts)?));
                 for (k, p) in plain.iter().enumerate().skip(1).take(c.parents.len().saturating_sub(1)) {
                     let rs = p.get(&c.sha).into_iter().flatten().filter(|r| r.new.as_ref().is_some_and(|n| t.contains(n.0.as_str())));
                     let rs = rs.map(|r| Raw { old: r.old.clone(), new: r.new.clone() }).collect();
-                    out.push((c.sha, k as i16, edits_of(&mut cat, rs, max_blob)?));
+                    out.push((c.sha, k as i16, edits_of(&mut cat, rs, opts)?));
                 }
             }
             drop(cat);
@@ -195,12 +256,32 @@ pub fn compute_edits(
     Ok(())
 }
 
-fn edits_of(cat: &mut CatFile, raws: Vec<Raw>, max_blob: usize) -> Result<Vec<FileEdit>> {
+/// Several requests at a time: GitHub thinks longer than it sends.
+fn fetch_parallel(repo: &Scratch, oids: &[Oid], streams: usize, most: usize) -> Result<()> {
+    if oids.is_empty() {
+        return Ok(());
+    }
+    let size = oids.len().div_ceil(streams).clamp(500, most);
+    let parts: Vec<&[Oid]> = oids.chunks(size).collect();
+    for some in parts.chunks(streams) {
+        std::thread::scope(|s| {
+            let running: Vec<_> = some.iter().map(|p| s.spawn(move || repo.fetch_blobs(p))).collect();
+            running.into_iter().try_for_each(|t| t.join().map_err(|_| anyhow!("fetch panicked"))?)
+        })?;
+    }
+    Ok(())
+}
+
+fn edits_of(cat: &mut CatFile, raws: Vec<Raw>, opts: &EditOpts) -> Result<Vec<FileEdit>> {
+    let max_blob = opts.max_blob;
+    let counts = |x: &Option<(String, Oid)>| x.as_ref().is_some_and(|x| opts.only.is_none_or(|only| only(&x.0)));
     let mut out = Vec::with_capacity(raws.len());
     for part in raws.chunks(500) {
         let mut data = Vec::with_capacity(part.len());
         for r in part {
-            let same = matches!((&r.old, &r.new), (Some(o), Some(n)) if o.1 == n.1);
+            // a file that did not count has no lines: all of it is new once it does
+            let (old_counts, new_counts) = (counts(&r.old), counts(&r.new));
+            let same = old_counts && matches!((&r.old, &r.new), (Some(o), Some(n)) if o.1 == n.1);
             let mut get = |x: &Option<(String, Oid)>| -> Result<Vec<u8>> {
                 match x {
                     Some((_, oid)) if !same => Ok(cat.must(oid)?.data),
@@ -208,7 +289,7 @@ fn edits_of(cat: &mut CatFile, raws: Vec<Raw>, max_blob: usize) -> Result<Vec<Fi
                 }
             };
             // a deleted file needs no content
-            data.push(if r.new.is_none() { (Vec::new(), Vec::new()) } else { (get(&r.old)?, get(&r.new)?) });
+            data.push(if !new_counts { (Vec::new(), Vec::new()) } else { (if old_counts { get(&r.old)? } else { Vec::new() }, get(&r.new)?) });
         }
         out.par_extend(part.par_iter().zip(data).map(|(r, (o, n))| {
             // from binary to text: the old state has no lines either
@@ -217,7 +298,7 @@ fn edits_of(cat: &mut CatFile, raws: Vec<Raw>, max_blob: usize) -> Result<Vec<Fi
             FileEdit {
                 old: r.old.as_ref().map(|x| x.0.clone()),
                 new: r.new.as_ref().map(|x| x.0.clone()),
-                hunks: (r.new.is_some() && text).then(|| hunks(old, &n)),
+                hunks: (counts(&r.new) && text).then(|| hunks(old, &n)),
             }
         }));
     }
@@ -231,9 +312,11 @@ pub type State = HashMap<String, Lines>;
 
 #[derive(Default)]
 pub struct Life {
-    /// commit -> lines it brought to the main line
+    /// commit -> lines it brought to the main line; when coarse: first day of the week they were
+    /// written in (days since 1970) -> lines
     pub births: HashMap<u32, i64>,
-    /// (commit, age in days) -> lines of it that disappeared then
+    /// (commit or week, age in days) -> lines of it that disappeared then; when coarse, ages above
+    /// 100 days are rounded down to weeks
     pub deaths: HashMap<(u32, i32), i64>,
     pub head: State,
 }
@@ -261,6 +344,7 @@ pub fn replay<'a>(
     commits: &[Commit],
     edits: &dyn Fn(usize, usize) -> Result<std::borrow::Cow<'a, [FileEdit]>>,
     counts: &dyn Fn(&str) -> bool,
+    coarse: bool,
 ) -> Result<Life> {
     let mut life = Life::default();
     if commits.is_empty() {
@@ -334,22 +418,24 @@ pub fn replay<'a>(
         if on_main[i] {
             let mut delta: HashMap<u32, i64> = HashMap::new();
             for (old, new, old_counts) in &changed {
-                if *old_counts {
-                    old.iter().for_each(|o| *delta.entry(*o).or_default() -= 1);
-                }
-                if let Some((path, lines)) = new {
-                    if is_counted(path) {
-                        lines.iter().for_each(|o| *delta.entry(*o).or_default() += 1);
-                    }
-                }
+                let new = new.as_ref().filter(|(path, _)| is_counted(path)).map(|(_, lines)| lines);
+                // nearly always a few lines of a long file change: skip what stays at both ends
+                let (a, b): (&[u32], &[u32]) = (if *old_counts { old } else { &[] }, new.map_or(&[], |l| l));
+                let start = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+                let end = a[start..].iter().rev().zip(b[start..].iter().rev()).take_while(|(x, y)| x == y).count();
+                a[start..a.len() - end].iter().for_each(|o| *delta.entry(*o).or_default() -= 1);
+                b[start..b.len() - end].iter().for_each(|o| *delta.entry(*o).or_default() += 1);
             }
             let day = c.time.div_euclid(86400);
             for (o, n) in delta {
+                let born = commits[o as usize].time.div_euclid(86400);
+                let key = if coarse { (born.max(0) / 7 * 7) as u32 } else { o };
                 if n > 0 {
-                    *life.births.entry(o).or_default() += n;
+                    *life.births.entry(key).or_default() += n;
                 } else if n < 0 {
-                    let age = (day - commits[o as usize].time.div_euclid(86400)).max(0) as i32;
-                    *life.deaths.entry((o, age)).or_default() -= n;
+                    let age = (day - born).max(0) as i32;
+                    let age = if coarse && age > 100 { age / 7 * 7 } else { age };
+                    *life.deaths.entry((key, age)).or_default() -= n;
                 }
             }
         }
@@ -389,6 +475,31 @@ mod tests {
     }
 
     /// Everything that makes this hard, and `git blame` as the judge.
+    #[test]
+    fn own_directories_count() {
+        let s = Scope { own: vec!["third_party/blink/renderer".into(), "third_party/WebKit/Source".into()] };
+        assert!(s.counts("third_party/blink/renderer/core/dom/node.cc") && s.counts("base/files/file.cc"));
+        assert!(!s.counts("third_party/blink/rendererx/a.cc") && !s.counts("third_party/zlib/a.c"));
+        assert!(!s.counts("third_party/WebKit/Source/ThirdParty/a.c") && !s.counts("third_party/blink/renderer/a.json"));
+        assert!(!is_code("third_party/blink/renderer/core/dom/node.cc"));
+    }
+
+    #[test]
+    fn lean_download() {
+        let oid = |n: u8| [n; 20];
+        let f = |p: &str, n: u8| Some((p.to_string(), oid(n)));
+        let raw = |old, new| Raw { old, new };
+        let sorted = |mut v: Vec<Oid>| { v.sort(); v.dedup(); v.iter().map(|o| o[0]).collect::<Vec<_>>() };
+        // changes of code, not of data; an added picture is nothing
+        assert_eq!(sorted(lean_blobs(&[raw(f("a.rs", 1), f("a.rs", 2)), raw(f("a.json", 3), f("a.json", 4)), raw(None, f("b.png", 5)), raw(None, f("c.rs", 6))], &is_code)), [1, 2, 6]);
+        // only deleted: nothing. Added and deleted: candidates for a rename, unless the id says it all
+        assert!(lean_blobs(&[raw(f("a.rs", 1), None)], &is_code).is_empty());
+        assert_eq!(sorted(lean_blobs(&[raw(f("a.rs", 1), None), raw(None, f("b.rs", 2)), raw(f("m.rs", 3), None), raw(None, f("n.rs", 3))], &is_code)), [1, 2]);
+        // a moved file needs no content, unless it starts to count with the move
+        assert!(needed_blobs([raw(f("m.rs", 3), f("n.rs", 3))].iter(), &is_code).is_empty());
+        assert_eq!(needed_blobs([raw(f("m.txt", 3), f("n.rs", 3))].iter(), &is_code), [oid(3)]);
+    }
+
     #[test]
     fn ages_of_files() {
         let day = 86_400;
@@ -489,7 +600,8 @@ mod tests {
         assert!(commits.iter().filter(|c| c.parents.len() == 2).count() == 2, "test setup: merges missing");
         let mut e: HashMap<(Oid, usize), Vec<FileEdit>> = HashMap::new();
         let todo: Vec<usize> = (0..commits.len()).collect();
-        compute_edits(&repo, &commits, &todo, false, 1 << 20, &mut |_| Ok(()), &mut |v| {
+        let all = EditOpts { fetch: false, max_blob: 1 << 20, only: None };
+        compute_edits(&repo, &commits, &todo, &all, &mut |_| Ok(()), &mut |v| {
             for (s, k, f) in v {
                 // what is stored must come back the same
                 let j = serde_json::to_string(&f)?;
@@ -498,7 +610,20 @@ mod tests {
             }
             Ok(())
         }).unwrap();
-        let life = replay(&commits, &|i, k| Ok(std::borrow::Cow::Borrowed(&e[&(commits[i].sha, k)][..])), &is_code).unwrap();
+        let life = replay(&commits, &|i, k| Ok(std::borrow::Cow::Borrowed(&e[&(commits[i].sha, k)][..])), &is_code, false).unwrap();
+        // the lean way of large repositories: the same lines of code, nothing about other files
+        let mut lean: HashMap<(Oid, usize), Vec<FileEdit>> = HashMap::new();
+        compute_edits(&repo, &commits, &todo, &EditOpts { fetch: false, max_blob: 1 << 20, only: Some(&is_code) }, &mut |_| Ok(()), &mut |v| {
+            lean.extend(v.into_iter().map(|(s, k, f)| ((s, k as usize), f)));
+            Ok(())
+        }).unwrap();
+        assert!(lean.values().flatten().all(|f| f.hunks.is_none() || is_code(f.new.as_ref().unwrap())));
+        let same = replay(&commits, &|i, k| Ok(std::borrow::Cow::Borrowed(&lean[&(commits[i].sha, k)][..])), &is_code, false).unwrap();
+        assert_eq!((&same.births, &same.deaths), (&life.births, &life.deaths));
+        let coarse = replay(&commits, &|i, k| Ok(std::borrow::Cow::Borrowed(&lean[&(commits[i].sha, k)][..])), &is_code, true).unwrap();
+        assert_eq!(coarse.births.values().sum::<i64>(), life.births.values().sum::<i64>());
+        assert_eq!(coarse.deaths.values().sum::<i64>(), life.deaths.values().sum::<i64>());
+        assert!(coarse.births.keys().all(|d| d % 7 == 0));
         let same = verify(&repo, "main", &commits, &life, 100).unwrap();
         assert_eq!(same.0, same.1, "lines as git blame");
         assert!(same.1 > 40);
