@@ -217,7 +217,8 @@ type Point struct {
 	Major      *int32            `json:"major"`
 	Prerelease bool              `json:"prerelease"`
 	ByKind     map[string]Totals `json:"by_kind"`
-	// churn vs the previous snapshot (previous day / previous version of the same major)
+	// churn vs the previous snapshot: previous day, previous version of the same major or, for the
+	// first release of a major, the first one of the major before
 	Added   *int64  `json:"added"`
 	Removed *int64  `json:"removed"`
 	BaseRef *string `json:"base_ref"`
@@ -252,8 +253,8 @@ SELECT sn.id, so.series, sn.kind, sn.ref_name, sn.committed_at, sn.v_major, sn.p
           FROM churn_pairs cp
           LEFT JOIN churn_stats cs ON cs.pair_id = cp.id
           LEFT JOIN snapshots b ON b.id = cp.base_snapshot_id
-         WHERE cp.snapshot_id = sn.id AND cp.kind = 'prev' AND cp.status = 'done' AND cp.new_sha = sn.commit_sha
-         GROUP BY cp.id LIMIT 1) ch ON true
+         WHERE cp.snapshot_id = sn.id AND cp.kind IN ('prev', 'major') AND cp.status = 'done' AND cp.new_sha = sn.commit_sha
+         GROUP BY cp.id ORDER BY cp.kind = 'prev' DESC LIMIT 1) ch ON true
  WHERE sn.source_id IN (`+src+`) AND sn.status = 'done' AND sn.kind = ANY($1)
  ORDER BY sn.committed_at NULLS LAST, sn.id`, kinds)
 	if err != nil {

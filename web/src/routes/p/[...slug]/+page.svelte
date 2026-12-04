@@ -566,7 +566,7 @@
   <div class="card"><TeamRisk report={riskReport} multi={project.sources.length > 1} /></div>
 
   <h2 class="part">Releases</h2>
-  <p class="muted small since">Lines vs previous always use the Histogram diff, over all kinds of files.</p>
+  <p class="muted small since">Lines vs previous compare with the release before it in the same major version; the first release of a major with the first one of the major before. They always use the Histogram diff, over all kinds of files.</p>
   <div class="card scroll">
     <table>
       <thead><tr><th>Release</th><th>Series</th><th>Date</th><th class="num">Code</th><th class="num">Total lines</th><th class="num">Comments</th><th class="num">Files</th><th class="num">Lines vs previous</th></tr></thead>
@@ -580,8 +580,8 @@
             <td class="num">{num(sumKinds(r.by_kind, 'lines'))}</td>
             <td class="num">{num(sumKinds(r.by_kind, 'comment'))}</td>
             <td class="num">{num(sumKinds(r.by_kind, 'files'))}</td>
-            <td class="num" title={r.base_ref ? `vs ${r.base_ref}` : ''}>
-              {#if r.added != null}<Delta v={r.added} kind="add" /> <span class="muted">/</span> <Delta v={r.removed} kind="del" />{:else}<span class="muted">—</span>{/if}
+            <td class="num">
+              {#if r.added != null}<Delta v={r.added} kind="add" /> <span class="muted">/</span> <Delta v={r.removed} kind="del" />{#if r.base_ref}<div class="muted small">vs {r.base_ref}</div>{/if}{:else}<span class="muted">—</span>{/if}
             </td>
           </tr>
         {:else}
