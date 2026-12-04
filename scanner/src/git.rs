@@ -831,6 +831,8 @@ pub fn is_bot(name: &str, email: &str) -> bool {
         || n == "bot"
         || n.starts_with("bot (") // WordPress: "Bot (Assets)", "Bot (Translations)"
         || ["bumpbot", "potbot"].contains(&n.as_str()) // WordPress: version bumps, translation templates
+        || ["bors", "rustbot"].contains(&n.as_str()) // Rust: merge queue, submodule updates
+        || n.ends_with(" robot") // Go: "Gopher Robot"
         || machine(&n)
         || machine(local)
         || e.contains("gserviceaccount.com") // Google Cloud service accounts are never people
@@ -1047,6 +1049,9 @@ mod tests {
         assert!(is_bot("StyleCI Bot", "bot@styleci.io"));
         assert!(is_bot("Bot (Assets)", "nobody@localhost"));
         assert!(is_bot("potbot", "potbot@1a063a9b-81f0-0310-95a4-ce76da25c4cd"));
+        assert!(is_bot("bors", "bors@rust-lang.org"));
+        assert!(is_bot("Gopher Robot", "gobot@golang.org"));
+        assert!(!is_bot("Thomas Symborski", "symborski@example.com"));
         assert!(!is_bot("Taylor Otwell", "taylorotwell@gmail.com"));
         assert!(!is_bot("Abbott", "abbott@example.com"));
         for (n, e) in [
