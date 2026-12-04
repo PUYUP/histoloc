@@ -207,7 +207,7 @@ SELECT agg.k, names.name, agg.k LIKE 'bot:%', agg.k LIKE 'ai:%', agg.commits, ag
 			rows.Close()
 			return nil, err
 		}
-		p.ID = personID(p.key)
+		p.ID, p.Name = personID(p.key), public(p.Name)
 		p.Components = []string{}
 		out.People = append(out.People, p)
 		keys = append(keys, p.key)

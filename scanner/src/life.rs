@@ -621,6 +621,16 @@ mod tests {
 
     /// Everything that makes this hard, and `git blame` as the judge.
     #[test]
+    fn comments_say_nothing() {
+        for l in ["// Copyright 2001 Someone", " * Redistribution and use in source", "/* All rights reserved */", "# Licensed under the", "    }"] {
+            assert!(!says_something(l.as_bytes()), "{l}");
+        }
+        for l in ["#include <stdio.h>", "*pointer = something;", "let total = 12;"] {
+            assert!(says_something(l.as_bytes()), "{l}");
+        }
+    }
+
+    #[test]
     fn own_directories_count() {
         let s = Scope { own: vec!["third_party/blink/renderer".into(), "third_party/WebKit/Source".into()] };
         assert!(s.counts("third_party/blink/renderer/core/dom/node.cc") && s.counts("base/files/file.cc"));
@@ -852,9 +862,15 @@ pub fn file_ages(head: &State, commits: &[Commit], counts: &dyn Fn(&str) -> bool
     Ok(out)
 }
 
-/// Brackets, blanks, "endif;" and the like are not worth pointing at.
+/// Brackets, blanks, "endif;" and the like are not worth pointing at, and neither are comments: the
+/// oldest lines of many files are their licence.
 fn says_something(line: &[u8]) -> bool {
-    String::from_utf8_lossy(line).chars().filter(|c| c.is_alphanumeric()).count() >= 8
+    let text = String::from_utf8_lossy(line);
+    let t = text.trim_start();
+    if ["//", "/*", "* ", "*/", "<!--", "# "].iter().any(|c| t.starts_with(c)) {
+        return false;
+    }
+    t.chars().filter(|c| c.is_alphanumeric()).count() >= 8
 }
 
 /// The first lines of a block for showing on a page: without the indentation they share, and

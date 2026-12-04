@@ -103,6 +103,10 @@ func scanCommit(r pgx.CollectableRow, total *int64) (ActivityCommit, error) {
 	var sha []byte
 	var repo string
 	err := r.Scan(total, &c.Series, &sha, &c.Title, &c.At, &c.Author, &repo, &c.CoAuthors, &c.Added, &c.Removed)
+	c.Title, c.Author = public(c.Title), public(c.Author)
+	for i := range c.CoAuthors {
+		c.CoAuthors[i] = public(c.CoAuthors[i])
+	}
 	c.SHA = hex.EncodeToString(sha)
 	c.URL = repourl.CommitURL(repo, c.SHA)
 	return c, err
@@ -168,6 +172,7 @@ SELECT count(*) OVER (), names.name, COALESCE(ga.login, ''), agg.k LIKE 'ai:%', 
 	out.People, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (ActivityPerson, error) {
 		var p ActivityPerson
 		err := r.Scan(&out.Total, &p.Name, &p.Login, &p.AI, &p.Bot, &p.Commits)
+		p.Name = public(p.Name)
 		return p, err
 	})
 	return out, err

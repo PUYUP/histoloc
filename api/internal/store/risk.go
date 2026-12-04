@@ -144,7 +144,7 @@ SELECT n.k, (array_agg(n.name ORDER BY n.n DESC, n.name))[1], max(n.last), COALE
 	var k string
 	var p RiskPerson
 	_, err = pgx.ForEachRow(rows, []any{&k, &p.Name, &p.Last, &p.Login}, func() error {
-		out[k] = RiskPerson{Name: p.Name, Login: p.Login, Last: p.Last}
+		out[k] = RiskPerson{Name: public(p.Name), Login: p.Login, Last: p.Last}
 		p.Last = nil
 		return nil
 	})

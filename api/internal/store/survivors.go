@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -16,6 +17,12 @@ import (
 
 // Old files are full of their authors' addresses. The page does not repeat them.
 var address = regexp.MustCompile(`[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}`)
+
+// public is a name or a title as the site may show it. Some people committed under their address
+// (thousands in Chromium, from its Subversion days): what is before the @ still tells who it was.
+func public(s string) string {
+	return address.ReplaceAllStringFunc(s, func(a string) string { return a[:strings.IndexByte(a, '@')] })
+}
 
 // SurvivorYears are the ages that can be asked for.
 var SurvivorYears = []int{1, 2, 5, 10, 15, 20}
@@ -122,6 +129,7 @@ SELECT so.series, top.path, top.old, top.lines, top.month, top.block_start, top.
 			if len(head) > 0 {
 				f.URL = repourl.LinesURL(repo, hex.EncodeToString(head), f.Path, f.From, f.To)
 			}
+			f.Title, f.Author = public(f.Title), public(f.Author)
 			f.Code = address.ReplaceAllString(f.Code, "[email]")
 			f.Commit = repourl.CommitURL(repo, hex.EncodeToString(sha))
 			return f, err
