@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"reflect"
 	"slices"
 	"testing"
 
@@ -37,6 +38,14 @@ INSERT INTO file_names VALUES (900, 'a.php', 'src/a.php');`); err != nil {
 		return hs
 	}
 	hs := get(10)
+	// the way big projects are read gives the same
+	limit := store.BigProject
+	store.BigProject = 0
+	big := get(10)
+	store.BigProject = limit
+	if !reflect.DeepEqual(hs, big) {
+		t.Errorf("as a big project: %+v, not %+v", big, hs)
+	}
 	if len(hs) != 2 {
 		t.Fatalf("%+v", hs)
 	}

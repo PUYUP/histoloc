@@ -80,7 +80,7 @@ func commitsCTE(f PeopleFilter) string {
 	}
 	return `
 c AS (
-    SELECT p.id, p.author_key, p.author_name, p.author_bot, p.coauthor_keys, p.coauthor_names, p.ai_tools, ` + at + ` committed_at
+    SELECT p.id, p.source_id, p.author_key, p.author_name, p.author_bot, p.coauthor_keys, p.coauthor_names, p.ai_tools, ` + at + ` committed_at
       FROM churn_pairs p JOIN sources so ON so.id = p.source_id ` + join + `
      WHERE p.source_id IN (` + f.src + `) AND so.project_id = $1 AND ` + authored + ` AND p.status = 'done' AND p.author_key IS NOT NULL
        AND ($2::timestamptz IS NULL OR p.committed_at >= $2)
@@ -302,43 +302,70 @@ const movedRule = `regexp_replace(m.path, '^.*/', '') = regexp_replace(l.path, '
                    OR (substring(m.path from '([^/]+)/[^/]+$') = substring(l.path from '([^/]+)/[^/]+$')
                        AND substring(l.path from '([^/]+)/[^/]+$') NOT IN ('src', 'lib', 'app', 'include')))`
 
-func (s *Store) Hotspots(ctx context.Context, project int64, f PeopleFilter, limit int) ([]Hotspot, error) {
-	var err error
-	if f.src, err = s.sourceIDs(ctx, project); err != nil {
-		return nil, err
+// BigProject: from so many commits on, Hotspots reads all changes there are instead of looking up
+// those of each commit.
+var BigProject = 300000
+
+// hotspotsSQL: what there is to count differs a thousandfold between projects, and Postgres
+// misjudges it (it expects far too many changes per commit). So the way to the changes is fixed
+// here: commit by commit through the index, or for a big project the whole table at once.
+func hotspotsSQL(f PeopleFilter, big bool) string {
+	with := func(table, id, cond string) string {
+		if big {
+			return ` JOIN ` + table + ` cf ON cf.pair_id = ` + id + ` AND ` + cond
+		}
+		return `, LATERAL (SELECT * FROM ` + table + ` cf WHERE cf.pair_id = ` + id + ` AND ` + cond + ` OFFSET 0) cf`
 	}
-	rows, err := s.DB.Query(ctx, `WITH `+commitsCTE(f)+partCTE(f)+`,
+	const kind = `(cf.kind = ANY($5) OR ('other' = ANY($5) AND cf.kind NOT IN ('src', 'tests', 'vendor', 'docs')))`
+	commits := commitsCTE(f)
+	if big { // kept aside, the list of commits can only be read by one process
+		commits = strings.Replace(commits, "c AS (", "c AS NOT MATERIALIZED (", 1)
+	}
+	return `WITH ` + commits + partCTE(f) + `,
+per_name AS (  -- changes per name a file has had, and the name it has now
+    SELECT x.source_id, x.path any_path, COALESCE(fn.now_path, x.path) path, x.n, x.lines
+      FROM (SELECT c.source_id, cf.path, count(*) n, sum(cf.lines_added) + sum(cf.lines_removed) lines
+              FROM c` + with(filesTable(f), "c.id", kind) + `
+             GROUP BY 1, 2) x
+      LEFT JOIN file_names fn ON fn.source_id = x.source_id AND fn.path = x.path AND fn.source_id IN (` + f.src + `)),
+near AS (  -- A commit that moves a file counts twice here, under both names, so this is a little too
+           -- high for some: take more than asked for and count those exactly. Counting every file
+           -- exactly means sorting all changes there are, minutes for Chromium.
+    SELECT source_id, path FROM per_name GROUP BY 1, 2 ORDER BY sum(n) DESC, sum(lines) DESC LIMIT $6 * 4 + 50),
+hits AS MATERIALIZED (  -- every change to those
+    SELECT x.*, n.path
+      FROM (SELECT c.source_id, c.committed_at, cf.pair_id, cf.path any_path, cf.component, cf.status, cf.lines_added, cf.lines_removed
+              FROM c` + with(filesTable(f), "c.id", kind) + ` OFFSET 0) x
+      JOIN (SELECT DISTINCT ON (source_id, any_path) source_id, any_path, path -- they are distinct; this tells Postgres
+              FROM per_name JOIN near USING (source_id, path)) n USING (source_id, any_path)),
 files AS (  -- a file that was moved counts under the name it has now, with everything before the move
-    SELECT so.id source_id, so.series, COALESCE(fn.now_path, cf.path) path,
-           (array_agg(cf.component ORDER BY c.committed_at DESC, fn.path NULLS FIRST))[1] component,
-           count(DISTINCT cf.pair_id) commits,
-           sum(cf.lines_added)::bigint added, sum(cf.lines_removed)::bigint removed,
-           max(c.committed_at) last,
-           (array_agg(cf.status ORDER BY c.committed_at DESC, fn.path NULLS FIRST))[1] last_status
-      FROM c JOIN `+filesTable(f)+` cf ON cf.pair_id = c.id
-      JOIN churn_pairs p ON p.id = c.id JOIN sources so ON so.id = p.source_id
-      LEFT JOIN file_names fn ON fn.source_id = p.source_id AND fn.path = cf.path AND fn.source_id IN (`+f.src+`)
-     WHERE (CASE WHEN cf.kind IN ('src', 'tests', 'vendor', 'docs') THEN cf.kind ELSE 'other' END) = ANY($5)
-     GROUP BY so.id, so.series, COALESCE(fn.now_path, cf.path)
-     ORDER BY count(DISTINCT cf.pair_id) DESC, sum(cf.lines_added) + sum(cf.lines_removed) DESC LIMIT $6),
+    SELECT so.id source_id, so.series, h.path,
+           (array_agg(h.component ORDER BY h.committed_at DESC, h.any_path <> h.path))[1] component,
+           count(DISTINCT h.pair_id) commits,
+           sum(h.lines_added)::bigint added, sum(h.lines_removed)::bigint removed,
+           max(h.committed_at) last,
+           (array_agg(h.status ORDER BY h.committed_at DESC, h.any_path <> h.path))[1] last_status
+      FROM hits h JOIN sources so ON so.id = h.source_id
+     GROUP BY so.id, so.series, h.path
+     ORDER BY count(DISTINCT h.pair_id) DESC, sum(h.lines_added) + sum(h.lines_removed) DESC LIMIT $6),
 names AS (  -- every name of the top files
     SELECT source_id, path, path any_path FROM files
     UNION ALL
     SELECT f.source_id, f.path, fn.path FROM files f JOIN file_names fn ON fn.source_id = f.source_id AND fn.now_path = f.path),
 people AS (  -- authors and co-authors who touched each of the top files
-    SELECT so.series, n.path, count(DISTINCT pf.k) n
-      FROM pf JOIN `+filesTable(f)+` cf ON cf.pair_id = pf.id
-      JOIN churn_pairs p ON p.id = pf.id JOIN sources so ON so.id = p.source_id
-      JOIN names n ON n.source_id = p.source_id AND n.any_path = cf.path
+    SELECT f.series, f.path, count(DISTINCT pf.k) n
+      FROM files f JOIN hits h USING (source_id, path) JOIN pf ON pf.id = h.pair_id
      GROUP BY 1, 2),
 latest AS (  -- the last change on the main line by anyone, whatever the filter: that version is the current one
-    SELECT DISTINCT ON (so.series, cf.path) so.series, cf.path, so.id source_id, p.id pair_id, r.url, so.path_prefixes, cf.status, p.committed_at,
-           CASE WHEN cf.status = 'D' THEN p.base_sha ELSE p.new_sha END sha
-      FROM churn_files cf JOIN churn_pairs p ON p.id = cf.pair_id
-      JOIN sources so ON so.id = p.source_id JOIN repos r ON r.id = so.repo_id
-     WHERE p.source_id IN (`+f.src+`) AND so.project_id = $1 AND p.kind = 'commit' AND p.status = 'done'
-       AND (so.series, cf.path) IN (SELECT series, path FROM files)
-     ORDER BY so.series, cf.path, p.committed_at DESC, p.id),
+    SELECT DISTINCT ON (f.series, f.path) f.series, f.path, f.source_id, x.id pair_id, r.url, so.path_prefixes, x.status, x.committed_at,
+           CASE WHEN x.status = 'D' THEN x.base_sha ELSE x.new_sha END sha
+      FROM (SELECT p.id, p.source_id, p.committed_at, p.base_sha, p.new_sha, cf.path, cf.status
+              FROM churn_pairs p` + with("churn_files", "p.id", "true") + `
+             WHERE p.source_id IN (` + f.src + `) AND p.kind = 'commit' AND p.status = 'done'
+               AND ($2::timestamptz IS NULL OR p.committed_at >= $2) -- they were changed since then
+            OFFSET 0) x
+      JOIN files f USING (source_id, path) JOIN sources so ON so.id = f.source_id JOIN repos r ON r.id = so.repo_id
+     ORDER BY f.series, f.path, x.committed_at DESC, x.id),
 moved AS (  -- where the content of a deleted file went: see movedRule
     SELECT l.series, l.path, mv.path to_path, big.committed_at moved_at,
            (SELECT CASE WHEN cf.status = 'D' THEN p.base_sha ELSE p.new_sha END
@@ -352,7 +379,7 @@ moved AS (  -- where the content of a deleted file went: see movedRule
             ORDER BY d.lines_removed DESC, p.committed_at DESC LIMIT 1) big
      CROSS JOIN LATERAL (
            SELECT min(m.path) path FROM churn_files m
-            WHERE m.pair_id = big.pair_id AND m.status = 'A' AND `+movedRule+`
+            WHERE m.pair_id = big.pair_id AND m.status = 'A' AND ` + movedRule + `
            HAVING count(*) = 1) mv
      WHERE l.status = 'D')
 SELECT f.series, f.path, f.component, f.commits, COALESCE(pe.n, 0), f.added, f.removed, f.last,
@@ -367,7 +394,36 @@ SELECT f.series, f.path, f.component, f.commits, COALESCE(pe.n, 0), f.added, f.r
        CASE WHEN l.status = 'D' THEN COALESCE(m.moved_at, l.committed_at) END, COALESCE(m.to_path, ''), m.to_sha,
        ARRAY(SELECT n.any_path FROM names n WHERE n.source_id = f.source_id AND n.path = f.path AND n.any_path <> f.path ORDER BY 1)
   FROM files f LEFT JOIN people pe USING (series, path) LEFT JOIN latest l USING (series, path) LEFT JOIN moved m USING (series, path)
- ORDER BY f.commits DESC, f.added + f.removed DESC`,
+ ORDER BY f.commits DESC, f.added + f.removed DESC`
+}
+
+func (s *Store) Hotspots(ctx context.Context, project int64, f PeopleFilter, limit int) ([]Hotspot, error) {
+	var err error
+	if f.src, err = s.sourceIDs(ctx, project); err != nil {
+		return nil, err
+	}
+	var big bool
+	if err := s.DB.QueryRow(ctx, `SELECT count(*) > $2 FROM churn_pairs WHERE source_id IN (`+f.src+`) AND kind IN ('commit', 'side')
+       AND ($1::timestamptz IS NULL OR committed_at >= $1)`, f.Since, BigProject).Scan(&big); err != nil {
+		return nil, err
+	}
+	tx, err := s.DB.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	if big { // room for two million file names
+		// and no sorting or looking up of sixteen million changes
+		for _, set := range []string{`work_mem = '64MB'`, `enable_mergejoin = off`, `enable_memoize = off`} {
+			if _, err := tx.Exec(ctx, `SET LOCAL `+set); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if _, err := tx.Exec(ctx, `SET LOCAL jit = off`); err != nil {
+		return nil, err
+	}
+	rows, err := tx.Query(ctx, hotspotsSQL(f, big),
 		project, f.Since, f.Series, f.Bots, f.Kinds, limit)
 	if err != nil {
 		return nil, err

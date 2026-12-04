@@ -54,7 +54,7 @@ const (
 	cacheKeepUnused = 7 * 24 * time.Hour
 	cacheMaxAge     = 24 * time.Hour   // "last 90 days" moves on even without new commits
 	cacheBusyAge    = 10 * time.Minute // refresh interval while churn is being computed
-	computeTimeout  = 5 * time.Minute
+	computeTimeout  = 10 * time.Minute // hotspots of Chromium: 2 to 4 minutes
 )
 
 func newResultCache(stamp func(context.Context, int64) (string, bool, error), saved resultStore) *resultCache {
