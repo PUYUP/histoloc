@@ -21,6 +21,7 @@ export const api = {
   activity: (id, q) => req(`/api/projects/${id}/activity?${new URLSearchParams(q)}`),
   languages: (id, count = 'own') => req(`/api/projects/${id}/languages?count=${count}`),
   life: (id) => req(`/api/projects/${id}/life`),
+  survivors: (id, q) => req(`/api/projects/${id}/survivors?${new URLSearchParams(q)}`),
   risk: (id) => req(`/api/projects/${id}/risk`),
   ai: (id, q) => req(`/api/projects/${id}/ai?${new URLSearchParams(q)}`),
   behind: (id, list, q) => req(`/api/projects/${id}/${list}?${new URLSearchParams(q)}`),

@@ -421,6 +421,7 @@ impl Worker {
             &|p| life.head.contains_key(p),
         )?;
         drop(edits);
+        let ages = life::file_ages(&life.head, &commits, &life::is_code)?;
 
         let day = |t: i64| DateTime::from_timestamp(t, 0).map(|d| d.date_naive()).ok_or_else(|| anyhow!("commit date out of range"));
         let births: Vec<(u32, i64)> = life.births.iter().map(|(c, n)| (*c, *n)).collect();
@@ -454,6 +455,22 @@ impl Worker {
             tx.execute(
                 "INSERT INTO file_names (source_id, path, now_path) SELECT $1, p, n FROM unnest($2::text[], $3::text[]) AS t(p, n)",
                 &[&sid, &part.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), &part.iter().map(|x| x.1.as_str()).collect::<Vec<_>>()],
+            )?;
+        }
+        tx.execute("DELETE FROM file_ages WHERE source_id = $1", &[&sid])?;
+        for part in ages.chunks(20_000) {
+            tx.execute(
+                "INSERT INTO file_ages (source_id, path, month, lines, block_start, block_lines, block_sha)
+                 SELECT $1, * FROM unnest($2::text[], $3::date[], $4::int4[], $5::int4[], $6::int4[], $7::bytea[])",
+                &[
+                    &sid,
+                    &part.iter().map(|a| a.path.as_str()).collect::<Vec<_>>(),
+                    &part.iter().map(|a| a.month).collect::<Vec<_>>(),
+                    &part.iter().map(|a| a.lines).collect::<Vec<_>>(),
+                    &part.iter().map(|a| a.block.0).collect::<Vec<_>>(),
+                    &part.iter().map(|a| a.block.1).collect::<Vec<_>>(),
+                    &part.iter().map(|a| commits[a.block.2 as usize].sha.as_slice()).collect::<Vec<_>>(),
+                ],
             )?;
         }
         tx.execute("UPDATE sources SET life_head = $2, life_day = $3 WHERE id = $1", &[&sid, &head.sha.as_slice(), &day(head.time)?])?;

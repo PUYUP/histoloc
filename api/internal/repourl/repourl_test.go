@@ -61,3 +61,16 @@ func TestCommitURL(t *testing.T) {
 		}
 	}
 }
+
+func TestLinesURL(t *testing.T) {
+	for repo, want := range map[string]string{
+		"https://github.com/o/r.git":    "https://github.com/o/r/blob/abc/a.go#L3-L9",
+		"https://gitlab.com/g/r.git":    "https://gitlab.com/g/r/-/blob/abc/a.go#L3-9",
+		"https://bitbucket.org/o/r.git": "https://bitbucket.org/o/r/src/abc/a.go#lines-3:9",
+		"https://example.com/o/r.git":   "",
+	} {
+		if got := LinesURL(repo, "abc", "a.go", 3, 9); got != want {
+			t.Errorf("%s: got %s", repo, got)
+		}
+	}
+}

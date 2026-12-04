@@ -4,6 +4,7 @@ package repourl
 
 import (
 	"errors"
+	"fmt"
 	"net/url"
 	"regexp"
 	"strings"
@@ -132,4 +133,20 @@ func CommitURL(repo, sha string) string {
 		return base + "/+/" + sha
 	}
 	return ""
+}
+
+// LinesURL is FileURL with lines from..to marked.
+func LinesURL(repo, sha, path string, from, to int) string {
+	u := FileURL(repo, sha, path)
+	switch {
+	case u == "":
+		return ""
+	case strings.HasPrefix(u, "https://gitlab.com/"):
+		return fmt.Sprintf("%s#L%d-%d", u, from, to)
+	case strings.HasPrefix(u, "https://bitbucket.org/"):
+		return fmt.Sprintf("%s#lines-%d:%d", u, from, to)
+	case strings.Contains(u, ".googlesource.com/"):
+		return fmt.Sprintf("%s#%d", u, from)
+	}
+	return fmt.Sprintf("%s#L%d-L%d", u, from, to)
 }

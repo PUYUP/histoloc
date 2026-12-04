@@ -93,6 +93,7 @@ func (s *Server) Router() *gin.Engine {
 	api.GET("/projects/:id/ai", s.ai)
 	api.GET("/projects/:id/risk", s.risk)
 	api.GET("/projects/:id/life", s.life)
+	api.GET("/projects/:id/survivors", s.survivors)
 	api.GET("/projects/:id/languages", s.languages)
 	api.GET("/projects/:id/events", s.events)
 	api.GET("/snapshots/:id", s.snapshot)
@@ -518,6 +519,25 @@ func (s *Server) life(c *gin.Context) {
 		return
 	}
 	r, err := s.lifeResult(c.Request.Context(), pid)
+	if err != nil {
+		fail(c, err)
+		return
+	}
+	c.JSON(200, r)
+}
+
+// GET /api/projects/:id/survivors?years=10&sort=lines|oldest
+func (s *Server) survivors(c *gin.Context) {
+	pid, ok := id(c)
+	if !ok {
+		return
+	}
+	years, err := strconv.Atoi(c.DefaultQuery("years", "0"))
+	if sort := c.DefaultQuery("sort", "lines"); err != nil || (years != 0 && !slices.Contains(store.SurvivorYears, years)) || (sort != "lines" && sort != "oldest") {
+		c.JSON(400, gin.H{"error": "years must be 1, 2, 5, 10, 15 or 20, sort must be lines or oldest"})
+		return
+	}
+	r, err := s.St.Survivors(c, pid, years, c.Query("sort") == "oldest", time.Now(), 25)
 	if err != nil {
 		fail(c, err)
 		return

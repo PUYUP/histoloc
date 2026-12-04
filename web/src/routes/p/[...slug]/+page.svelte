@@ -12,6 +12,7 @@
   import AIShare from '$lib/AIShare.svelte';
   import TeamRisk from '$lib/TeamRisk.svelte';
   import CodeLife from '$lib/CodeLife.svelte';
+  import SurvivingCode from '$lib/SurvivingCode.svelte';
   import Languages from '$lib/Languages.svelte';
 
   let pid = $state(null);
@@ -559,7 +560,7 @@
   </div>
 
   <h2 class="part">Life of code</h2>
-  <div class="card"><CodeLife report={lifeReport} multi={project.sources.length > 1} /></div>
+  <div class="card"><CodeLife report={lifeReport} multi={project.sources.length > 1} /><SurvivingCode {pid} multi={project.sources.length > 1} /></div>
 
   <h2 class="part">Team risk</h2>
   <div class="card"><TeamRisk report={riskReport} multi={project.sources.length > 1} /></div>

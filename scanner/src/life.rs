@@ -390,6 +390,23 @@ mod tests {
 
     /// Everything that makes this hard, and `git blame` as the judge.
     #[test]
+    fn ages_of_files() {
+        let day = 86_400;
+        // 1 and 2 in January 1970, 3 in March
+        let commits: Vec<Commit> = [0, 3, 10, 70].iter().map(|d| Commit { sha: [0; 20], time: d * day, parents: vec![] }).collect();
+        let mut head = State::new();
+        head.insert("a.rs".into(), Arc::new(vec![1, 1, 3, 2, 2, 2, 3, 1, 1, 1]));
+        head.insert("b.md".into(), Arc::new(vec![1]));
+        head.insert("empty.rs".into(), Arc::new(vec![]));
+        let ages = file_ages(&head, &commits, &is_code).unwrap();
+        let m = |m| chrono::NaiveDate::from_ymd_opt(1970, m, 1).unwrap();
+        assert_eq!(ages, [
+            FileAge { path: "a.rs".into(), month: m(1), lines: 8, block: (4, 3, 2) },
+            FileAge { path: "a.rs".into(), month: m(3), lines: 2, block: (3, 1, 3) },
+        ]);
+    }
+
+    #[test]
     fn names_follow_moves() {
         let history: Vec<Vec<(&str, &str)>> = vec![
             vec![("a", "lib/a"), ("x", "y")],
@@ -480,6 +497,44 @@ mod tests {
         assert_eq!(life.deaths[&(topic, 19)], 6);
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// Lines of one file at the head that were written in one month.
+#[derive(Debug, PartialEq)]
+pub struct FileAge {
+    pub path: String,
+    pub month: chrono::NaiveDate,
+    pub lines: i32,
+    /// longest run of neighbouring lines from one commit of that month: first line (from 1),
+    /// length, commit; the first one when several are as long
+    pub block: (i32, i32, u32),
+}
+
+/// What is left at the head from which month, for the files that count.
+pub fn file_ages(head: &State, commits: &[Commit], counts: &dyn Fn(&str) -> bool) -> Result<Vec<FileAge>> {
+    use chrono::Datelike;
+    let mut out = Vec::new();
+    let mut paths: Vec<&String> = head.iter().filter(|(p, l)| !l.is_empty() && counts(p)).map(|(p, _)| p).collect();
+    paths.sort();
+    for path in paths {
+        let lines = &head[path];
+        let mut months: std::collections::BTreeMap<chrono::NaiveDate, FileAge> = Default::default();
+        let mut start = 0;
+        for run in lines.chunk_by(|a, b| a == b) {
+            let (origin, n) = (run[0], run.len() as i32);
+            let month = chrono::DateTime::from_timestamp(commits[origin as usize].time, 0)
+                .and_then(|d| d.date_naive().with_day(1))
+                .ok_or_else(|| anyhow!("commit date out of range"))?;
+            let a = months.entry(month).or_insert_with(|| FileAge { path: path.clone(), month, lines: 0, block: (0, 0, 0) });
+            a.lines += n;
+            if n > a.block.1 {
+                a.block = (start + 1, n, origin);
+            }
+            start += n;
+        }
+        out.extend(months.into_values());
+    }
+    Ok(out)
 }
 
 /// Old name -> today's name (or the last one) of every file that was moved. `renames(i)` gives the

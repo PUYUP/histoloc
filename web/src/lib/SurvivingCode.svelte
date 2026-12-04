@@ -1,0 +1,97 @@
+<script>
+  import { api } from './api.js';
+  import { num } from './fmt.js';
+
+  let { pid, multi = false } = $props();
+
+  let years = $state(0); // 0 = the server's choice: 10, or what the project's age allows
+  let sort = $state('lines');
+  let r = $state(null);
+  let failed = $state(false);
+  let seq = 0;
+
+  $effect(() => {
+    const mine = ++seq;
+    api.survivors(pid, { years, sort }).then((x) => {
+      if (mine !== seq) return;
+      r = x;
+      failed = false;
+    }).catch(() => mine === seq && (failed = true));
+  });
+
+  const month = (t) => new Date(t).toLocaleDateString('en', { month: 'short', year: 'numeric', timeZone: 'UTC' });
+  const pct = (a, b) => (b ? (a && a / b < 0.001 ? '<0.1%' : `${((100 * a) / b).toFixed(a / b < 0.1 ? 1 : 0)}%`) : '–');
+  const lines = (f) => (f.from === f.to ? `line ${num(f.from)}` : `lines ${num(f.from)}–${num(f.to)}`);
+</script>
+
+{#snippet link(url, text)}{#if url}<a href={url} target="_blank" rel="noopener noreferrer">{text}</a>{:else}{text}{/if}{/snippet}
+
+{#if r?.years}
+  <div class="surviving">
+    <h4>Surviving code</h4>
+    <div class="controls">
+      <div class="seg" role="group" aria-label="age">
+        {#each r.options as y}<button class:on={r.years === y} aria-pressed={r.years === y} onclick={() => (years = y)}>{y}+ {y === 1 ? 'year' : 'years'}</button>{/each}
+      </div>
+      <div class="seg" role="group" aria-label="sort files">
+        <button class:on={sort === 'lines'} aria-pressed={sort === 'lines'} onclick={() => (sort = 'lines')}>Most old code</button>
+        <button class:on={sort === 'oldest'} aria-pressed={sort === 'oldest'} onclick={() => (sort = 'oldest')}>Oldest first</button>
+      </div>
+    </div>
+
+    <div class="facts">
+      <div><div class="big">{num(r.old)}</div><div class="muted small">lines written before {month(r.before)}<br />are still here, unchanged</div></div>
+      <div><div class="big">{pct(r.old, r.lines)}</div><div class="muted small">of today's source and tests,<br />in {num(r.files)} {r.files === 1 ? 'file' : 'files'}</div></div>
+      {#if r.oldest}
+        <div class="oldest">
+          <div class="big">{month(r.oldest.month)}</div>
+          <div class="muted small">the oldest block still standing: {@render link(r.oldest.url, `${r.oldest.path}, ${lines(r.oldest)}`)}{#if r.oldest.author}<br />by {r.oldest.author}{#if r.oldest.title}{' '}in {@render link(r.oldest.commit, `“${r.oldest.title}”`)}{/if}{/if}</div>
+        </div>
+      {/if}
+    </div>
+
+    {#if r.list.length}
+      <div class="scroll">
+        <table>
+          <thead><tr><th>File</th><th class="num">Lines {r.years}+ years old</th><th class="num">Of the file</th><th>Oldest block</th></tr></thead>
+          <tbody>
+            {#each r.list as f}
+              <tr>
+                <td class="path">{f.path}{#if multi}<div class="muted small">{f.series}</div>{/if}</td>
+                <td class="num">{num(f.old)}</td>
+                <td class="num">{pct(f.old, f.lines)}</td>
+                <td class="block">{month(f.month)} · {@render link(f.url, lines(f))}{#if f.title}<div class="muted small">{@render link(f.commit, f.title)}{f.author ? ` · ${f.author}` : ''}</div>{/if}</td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+      </div>
+    {/if}
+    <p class="muted small note">
+      Unchanged means not a character of the line was touched since; moved or reformatted lines count as new, so there is more old code than this. Whether it still runs, history cannot tell.
+    </p>
+  </div>
+{:else if failed && !r}
+  <p class="muted small note">The list of surviving code could not be loaded.</p>
+{/if}
+
+<style>
+  .surviving { margin-top: 28px; padding-top: 18px; border-top: 1px solid var(--border); }
+  h4 { margin: 0 0 10px; font-size: 15px; }
+  .controls { display: flex; gap: 12px; flex-wrap: wrap; margin-bottom: 16px; }
+  .seg { display: inline-flex; }
+  .seg button { border-radius: 0; margin-left: -1px; padding: 5px 11px; font-size: 13px; }
+  .seg button:first-child { border-radius: 7px 0 0 7px; }
+  .seg button:last-child { border-radius: 0 7px 7px 0; }
+  .seg button:only-child { border-radius: 7px; }
+  .seg button.on { background: var(--text-primary); color: var(--surface-1); border-color: var(--text-primary); }
+  .facts { display: flex; flex-wrap: wrap; gap: 12px 48px; margin-bottom: 18px; }
+  .oldest { flex: 1 1 280px; min-width: 0; overflow-wrap: anywhere; }
+  .big { font-size: 24px; font-weight: 650; }
+  .small { font-size: 12px; }
+  .note { margin: 14px 0 0; }
+  .scroll { overflow: auto; max-height: 420px; }
+  .path { min-width: 200px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; word-break: break-all; }
+  .block { min-width: 200px; }
+  @media (max-width: 560px) { .seg button { padding: 5px 8px; } .controls .seg:first-child { flex-wrap: wrap; } }
+</style>
