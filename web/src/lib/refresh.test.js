@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { refreshState } from './refresh.js';
+import { ago, lastCheck, refreshState } from './refresh.js';
 
 const src = (id, last_checked_at, more = {}) => ({ id, series: `s${id}`, last_checked_at, last_error: null, status: { done: 3 }, ...more });
 
@@ -17,4 +17,15 @@ test('the message after Refresh always reaches an end', () => {
   const failed = refreshState(before, [src(1, 'b', { last_error: 'x' }), src(2, 'b')], 2);
   assert.equal(failed.done, true);
   assert.match(failed.text, /^Could not check s1\./);
+});
+
+test('when a project was last checked', () => {
+  const now = Date.parse('2026-12-04T12:00:00Z');
+  const t = (min) => new Date(now - min * 60_000).toISOString();
+  assert.deepEqual([-3, 0, 1, 59, 60, 119, 47 * 60, 48 * 60, 10 * 1440].map((m) => ago(t(m), now)),
+    ['just now', 'just now', '1 minute ago', '59 minutes ago', '1 hour ago', '1 hour ago', '47 hours ago', '2 days ago', '10 days ago']);
+  assert.deepEqual(lastCheck([src(1, t(5)), src(2, t(90))]), { at: t(90), failed: false });
+  assert.equal(lastCheck([src(1, t(5)), src(2, null)]), null);
+  assert.equal(lastCheck([]), null);
+  assert.equal(lastCheck([src(1, t(5), { last_error: 'x' })]).failed, true);
 });
