@@ -22,7 +22,7 @@ INSERT INTO projects (id, slug, name) VALUES (902, 'github.com/o/old', 'old'), (
 INSERT INTO sources (id, project_id, repo_id, life_head) VALUES (902, 902, 902, '\xbb'), (903, 903, 902, '\xbb');
 INSERT INTO churn_pairs (source_id, kind, new_sha, base_sha, status, title, author_name) VALUES (902, 'commit', '\xaa', '', 'done', 'First version', 'Ann');
 INSERT INTO file_ages VALUES
- (902, 'a.php', '2010-03-01',  40, 11,  6, '\xaa', 6, E'one();\ntwo();'),
+ (902, 'a.php', '2010-03-01',  40, 11,  6, '\xaa', 6, E'one();\n// Ann <ann.b@mail.example.org> @see x@y'),
  (902, 'a.php', '2020-01-01',  60, 30, 20, '\xac', NULL, NULL),
  (902, 'b.php', '2009-01-01',   2,  5,  4, '\xad', 0, NULL), -- nothing but brackets
  (902, 'b.php', '2012-05-01', 100,  7, 90, '\xae', NULL, NULL),
@@ -40,7 +40,7 @@ INSERT INTO file_ages VALUES
 	if b := r.List[0]; b.Path != "b.php" || b.Old != 102 || b.Lines != 102 || b.Month.Year() != 2012 || b.From != 7 || b.To != 96 {
 		t.Errorf("%+v", b)
 	}
-	if a := r.Oldest; a == nil || a.Path != "a.php" || a.Title != "First version" || a.Code != "one();\ntwo();" || a.Author != "Ann" ||
+	if a := r.Oldest; a == nil || a.Path != "a.php" || a.Title != "First version" || a.Code != "one();\n// Ann <[email]> @see x@y" || a.Author != "Ann" ||
 		a.URL != "https://github.com/o/old/blob/bb/a.php#L11-L16" || a.Commit != "https://github.com/o/old/commit/aa" {
 		t.Errorf("%+v", r.Oldest)
 	}

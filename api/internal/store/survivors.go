@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"encoding/hex"
+	"regexp"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -12,6 +13,9 @@ import (
 
 // Old code that is still there. "Still there" is all the history can tell: whether it runs is not
 // in the repository's past.
+
+// Old files are full of their authors' addresses. The page does not repeat them.
+var address = regexp.MustCompile(`[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}`)
 
 // SurvivorYears are the ages that can be asked for.
 var SurvivorYears = []int{1, 2, 5, 10, 15, 20}
@@ -118,6 +122,7 @@ SELECT so.series, top.path, top.old, top.lines, top.month, top.block_start, top.
 			if len(head) > 0 {
 				f.URL = repourl.LinesURL(repo, hex.EncodeToString(head), f.Path, f.From, f.To)
 			}
+			f.Code = address.ReplaceAllString(f.Code, "[email]")
 			f.Commit = repourl.CommitURL(repo, hex.EncodeToString(sha))
 			return f, err
 		})
