@@ -46,7 +46,7 @@ Kind: `src`, `tests`, `vendor`, `docs`, `examples`, `generated`. Aturan direktor
 
 ## Churn (baris ditambahkan / dibuang)
 
-Untuk setiap source (kecuali Chromium, `sources.churn = false`) disimpan **mirror blobless** (semua commit + tree, tanpa isi file; laravel/framework ±50 MB) di `/data/mirror`. Job `churn_source` (otomatis setelah setiap sync) menghitung tiga jenis pasangan:
+Untuk setiap source dengan `sources.churn = true` (bawaan; Chromium mati di pemasangan baru, lihat di bawah) disimpan **mirror blobless** (semua commit + tree, tanpa isi file; laravel/framework ±50 MB) di `/data/mirror`. Job `churn_source` (otomatis setelah setiap sync) menghitung tiga jenis pasangan:
 
 | Jenis | Dibandingkan dengan |
 |---|---|
@@ -59,6 +59,7 @@ Untuk setiap source (kecuali Chromium, `sources.churn = false`) disimpan **mirro
 - File yang dipindah dengan isi **dan bahasa** sama = moved (0 baris). Net-nya pindah dari komponen lama ke komponen baru.
 - Memo `blob_diff (old_sha, new_sha)` dipakai bersama lintas commit, rilis, dan repo.
 - **Bertahap:** `sources.churn_since` membatasi churn mulai tanggal tertentu. Memundurkannya hanya menambah commit yang belum dihitung (lihat `007_churn_since.sql`).
+- **Chromium** dihitung bertahap, setahun demi setahun mundur, dan di histoloc.com sudah lengkap sejak Juli 2008. Di pemasangan baru churn-nya mati karena butuh lebih dari sehari. Mengaktifkannya: beri batas RAM scanner 4 GB, Postgres 3 GB dan `shm_size: 1g` (lewat `docker-compose.override.yml`), lalu set `churn = true` dan `churn_since` setahun ke belakang, dan antre job `churn_source`. Setelah selesai, mundurkan `churn_since` setahun lagi; `NULL` = seluruh sejarah.
 - **Disk:** unduhan blob dihapus di akhir tiap putaran, juga saat putaran gagal; sisa proses yang mati dibersihkan saat job berikutnya mulai. Churn berhenti kalau sisa disk di bawah `MIN_FREE_GB` (10).
 
 Verifikasi:
@@ -128,19 +129,20 @@ Buat tunnel di Cloudflare, arahkan public hostname ke `http://api:8080`, lalu is
 | **Chromium, mirror blobless penuh** (HP 8470p i5-3320M, Wi-Fi ±2 MB/dtk) | `main`: 16,4 juta objek, 4,7 GB, 33 mnt 50 dtk; + 40.178 tag: total **5,4 GB**, +10 mnt 41 dtk; RSS puncak satu proses git **1,6 GiB** |
 | Chromium, `diff-tree` di mirror | 19.983 commit tersebar di seluruh sejarah dalam 7 dtk (151.912 file berubah); 1.698.514 commit first-parent |
 | Chromium, 365 hari terakhir | 207.419 commit first-parent, 1,89 juta perubahan file, 1,65 juta blob unik |
+| **Churn Chromium, seluruh sejarah** (laptop yang sama, 3–4 Des 2026) | 1.886.292 perbandingan (1.700.279 commit jalur utama, 185.855 commit di dalam merge), 15,3 juta perubahan file, **0 gagal**. Dua tahun terakhir dihitung lebih dulu; sisanya, 2008 sampai 2024, 22,5 jam (±30 menit–2 jam per tahun). Database jadi **11 GB** untuk semua proyek (`churn_files` 4,7 GB), mirror 5,1 GB |
 | Docker idle | scanner 28 MB, API 9 MB, Postgres 54 MB |
 | **Batch + paralel** (2 worker, batch adaptif) | 2.788 snapshot dalam 2 menit (**±23/dtk**, sebelumnya ±0,55/dtk, ±40×). RAM scanner 366 MB |
 | **Churn semua source** (20.014 pasangan, 99 ribu diff unik) | ±4–6 menit, 0 gagal; mirror total 70 MB |
 | **Golden test** (`verify`, batch vs per-snapshot) | framework 384/384 dan Laravel 1–3 33/33 **identik**; batch 77 ms/snapshot dengan memo kosong vs 1.831 ms |
 
-Kesimpulan: Chromium muat di VPS 2 vCPU / 4 GB / 60 GB. Bottleneck-nya bandwidth unduh blob, bukan CPU, RAM, atau disk.
+Kesimpulan: menghitung ukuran Chromium muat di VPS 2 vCPU / 4 GB / 60 GB; bottleneck-nya bandwidth unduh blob, bukan CPU, RAM, atau disk. Churn seluruh sejarahnya dijalankan di mesin 16 GB dengan batas RAM di atas.
 
 ## Belum dikerjakan / langkah berikutnya
 
 1. Mode "repo hangat" (blobless clone permanen per source) untuk repo kecil belum dibuat. Setelah batching, kebutuhannya kecil.
 2. **Biaya inkremental antar milestone Chromium belum diukur**: `make poc-chromium-two`.
 3. `tree_entries` berkedalaman terbatas (untuk treemap/diff antar tag) belum ada.
-4. Churn Chromium belum aktif (`sources.churn = false`). Mirror-nya muat (5,4 GB) dan `diff-tree` cepat; yang mahal adalah mengunduh isi file yang berubah: perkiraan kasar ±80 GB untuk seluruh sejarah, ±12 GB untuk satu tahun. Batas RAM scanner perlu di atas 1,5 GB saat mirror dibuat.
+4. Untuk Chromium belum ada umur kode (batasnya 100.000 commit), jadi file yang dipindah juga belum digabung di hotspot. Chromium masih memakai aturan lama untuk Markdown (`sources.markdown_docs = false`).
 5. Rate limit submit masih di memori (per user, atau per IP tanpa login). Ukuran repo di luar GitHub tidak bisa dicek sebelum di-clone.
 6. Repo privat belum didukung (fase 2).
 7. File di atas 5 MB tetap terunduh tapi dihitung 0 baris. File tanpa ekstensi yang bergantung pada shebang tidak terdeteksi bahasanya.
