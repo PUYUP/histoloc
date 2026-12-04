@@ -460,10 +460,11 @@ impl Worker {
             )?;
         }
         tx.execute("DELETE FROM file_ages WHERE source_id = $1", &[&sid])?;
+        let year_ago = Utc::now().date_naive() - chrono::Duration::days(365);
         for part in ages.chunks(20_000) {
             tx.execute(
-                "INSERT INTO file_ages (source_id, path, month, lines, block_start, block_lines, block_sha, block_code)
-                 SELECT $1, * FROM unnest($2::text[], $3::date[], $4::int4[], $5::int4[], $6::int4[], $7::bytea[], $8::int4[])",
+                "INSERT INTO file_ages (source_id, path, month, lines, block_start, block_lines, block_sha, block_code, block_text)
+                 SELECT $1, * FROM unnest($2::text[], $3::date[], $4::int4[], $5::int4[], $6::int4[], $7::bytea[], $8::int4[], $9::text[])",
                 &[
                     &sid,
                     &part.iter().map(|a| a.path.as_str()).collect::<Vec<_>>(),
@@ -473,6 +474,7 @@ impl Worker {
                     &part.iter().map(|a| a.block.1).collect::<Vec<_>>(),
                     &part.iter().map(|a| commits[a.block.2 as usize].sha.as_slice()).collect::<Vec<_>>(),
                     &part.iter().map(|a| a.block_code).collect::<Vec<_>>(),
+                    &part.iter().map(|a| a.block_text.as_deref().filter(|_| a.month < year_ago)).collect::<Vec<_>>(),
                 ],
             )?;
         }

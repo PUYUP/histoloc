@@ -24,6 +24,14 @@
   const lines = (f) => (f.from === f.to ? `line ${num(f.from)}` : `lines ${num(f.from)}–${num(f.to)}`);
 </script>
 
+{#snippet code(f)}
+  {@const rows = f.code.split('\n')}
+  {@const more = f.to - f.from + 1 - rows.length}
+  <div class="code" role="group" aria-label="{f.path}, {lines(f)}">
+    {#each rows as row, i}<div class="row"><span class="no" aria-hidden="true">{f.from + i}</span><code>{row || ' '}</code></div>{/each}
+    {#if more > 0}<div class="row"><span class="no"></span><span class="muted more">{@render link(f.url, `${num(more)} more ${more === 1 ? 'line' : 'lines'}`)}</span></div>{/if}
+  </div>
+{/snippet}
 {#snippet link(url, text)}{#if url}<a href={url} target="_blank" rel="noopener noreferrer">{text}</a>{:else}{text}{/if}{/snippet}
 
 {#if r?.years}
@@ -50,17 +58,19 @@
       {/if}
     </div>
 
+    {#if r.oldest?.code}<div class="hero">{@render code(r.oldest)}</div>{/if}
+
     {#if r.list.length}
       <div class="scroll">
         <table>
           <thead><tr><th>File</th><th class="num">Lines {r.years}+ years old</th><th class="num">Of the file</th><th>Oldest block</th></tr></thead>
           <tbody>
-            {#each r.list as f}
+            {#each r.list as f (`${f.series}:${f.path}`)}
               <tr>
                 <td class="path">{f.path}{#if multi}<div class="muted small">{f.series}</div>{/if}</td>
                 <td class="num">{num(f.old)}</td>
                 <td class="num">{pct(f.old, f.lines)}</td>
-                <td class="block">{month(f.month)} · {@render link(f.url, lines(f))}{#if f.title}<div class="muted small">{@render link(f.commit, f.title)}{f.author ? ` · ${f.author}` : ''}</div>{/if}</td>
+                <td class="block">{month(f.month)} · {@render link(f.url, lines(f))}{#if f.title}<div class="muted small">{@render link(f.commit, f.title)}{f.author ? ` · ${f.author}` : ''}</div>{/if}{#if f.code}<details><summary>Show the code</summary>{@render code(f)}</details>{/if}</td>
               </tr>
             {/each}
           </tbody>
@@ -91,6 +101,15 @@
   .small { font-size: 12px; }
   .note { margin: 14px 0 0; }
   .scroll { overflow: auto; max-height: 420px; }
+  .hero { margin: -4px 0 20px; max-width: 820px; }
+  .code { overflow-x: auto; padding: 10px 0; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-0); font-size: 12.5px; line-height: 1.55; }
+  .row { display: flex; width: max-content; min-width: 100%; }
+  .no { flex: none; width: 52px; padding-right: 14px; box-sizing: border-box; text-align: right; color: var(--text-secondary); user-select: none; font: inherit; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  code { white-space: pre; tab-size: 4; padding-right: 14px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .more { font-size: 12px; }
+  details { margin-top: 4px; font-size: 12px; }
+  summary { cursor: pointer; color: var(--text-secondary); }
+  details .code { margin-top: 6px; max-width: min(520px, 70vw); font-size: 12px; }
   .path { min-width: 200px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; word-break: break-all; }
   .block { min-width: 200px; }
   @media (max-width: 560px) { .seg button { padding: 5px 8px; } .controls .seg:first-child { flex-wrap: wrap; } }

@@ -28,6 +28,7 @@ type OldFile struct {
 	Title  string    `json:"title"`         // of the commit that wrote it
 	Author string    `json:"author"`
 	Commit string    `json:"commit,omitempty"` // its page
+	Code   string    `json:"code,omitempty"`   // first lines of the block, when they were read
 }
 
 type Survivors struct {
@@ -85,10 +86,10 @@ SELECT COALESCE(sum(lines), 0)::bigint, COALESCE(sum(lines) FILTER (WHERE month 
 		rows, err := s.DB.Query(ctx, `WITH `+ages+`,
 f AS (SELECT source_id, path, sum(lines)::bigint lines, sum(lines) FILTER (WHERE month < $1)::bigint old FROM a GROUP BY 1, 2),
 b AS (SELECT DISTINCT ON (source_id, path) * FROM a WHERE month < $1 ORDER BY source_id, path, `+good+` DESC, month),
-top AS (SELECT f.source_id, f.path, f.old, f.lines, b.month, b.block_start, b.block_lines, b.block_sha, b.block_code
+top AS (SELECT f.source_id, f.path, f.old, f.lines, b.month, b.block_start, b.block_lines, b.block_sha, b.block_code, b.block_text
           FROM f JOIN b USING (source_id, path) ORDER BY `+order+`, f.source_id, f.path LIMIT $2)
 SELECT so.series, top.path, top.old, top.lines, top.month, top.block_start, top.block_start + top.block_lines - 1,
-       COALESCE(p.title, ''), COALESCE(p.author_name, ''), r.url, so.life_head, top.block_sha
+       COALESCE(p.title, ''), COALESCE(p.author_name, ''), r.url, so.life_head, top.block_sha, COALESCE(top.block_text, '')
   FROM top JOIN sources so ON so.id = top.source_id JOIN repos r ON r.id = so.repo_id
   LEFT JOIN LATERAL (SELECT title, author_name FROM churn_pairs p WHERE p.source_id = top.source_id AND p.kind IN ('commit', 'side')
                         AND p.snapshot_id IS NULL AND p.new_sha = top.block_sha LIMIT 1) p ON true
@@ -100,7 +101,7 @@ SELECT so.series, top.path, top.old, top.lines, top.month, top.block_start, top.
 			var f OldFile
 			var repo string
 			var head, sha []byte
-			err := r.Scan(&f.Series, &f.Path, &f.Old, &f.Lines, &f.Month, &f.From, &f.To, &f.Title, &f.Author, &repo, &head, &sha)
+			err := r.Scan(&f.Series, &f.Path, &f.Old, &f.Lines, &f.Month, &f.From, &f.To, &f.Title, &f.Author, &repo, &head, &sha, &f.Code)
 			if len(head) > 0 {
 				f.URL = repourl.LinesURL(repo, hex.EncodeToString(head), f.Path, f.From, f.To)
 			}

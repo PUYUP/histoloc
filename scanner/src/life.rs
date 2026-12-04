@@ -401,8 +401,8 @@ mod tests {
         let ages = file_ages(&head, &commits, &is_code).unwrap();
         let m = |m| chrono::NaiveDate::from_ymd_opt(1970, m, 1).unwrap();
         assert_eq!(ages, [
-            FileAge { path: "a.rs".into(), month: m(1), lines: 8, block: (4, 3, 2), block_code: None },
-            FileAge { path: "a.rs".into(), month: m(3), lines: 2, block: (3, 1, 3), block_code: None },
+            FileAge { path: "a.rs".into(), month: m(1), lines: 8, block: (4, 3, 2), block_code: None, block_text: None },
+            FileAge { path: "a.rs".into(), month: m(3), lines: 2, block: (3, 1, 3), block_code: None, block_text: None },
         ]);
         // knowing the content: lines 1 and 2 say more than three lines of brackets, and the
         // bracket at the end of the last run is left out
@@ -410,6 +410,12 @@ mod tests {
         let ages = ages_of("a.rs", &head["a.rs"], &commits, Some(data)).unwrap();
         assert_eq!((ages[0].block, ages[0].block_code, ages[0].lines), ((1, 2, 1), Some(2), 8));
         assert_eq!((ages[1].block, ages[1].block_code), ((3, 1, 3), Some(0)));
+        assert_eq!((ages[0].block_text.as_deref(), ages[1].block_text.as_deref()), (Some("let first = value;\nlet second = value;"), None));
+        let long = "é".repeat(200);
+        let wide = format!("{}…", "é".repeat(160));
+        assert_eq!(excerpt(&[b"\t\tif (x) {\r\n", b"\n", b"\t\t\tgo();\n", long.as_bytes()]), format!("\t\tif (x) {{\n\n\t\t\tgo();\n{wide}"));
+        assert_eq!(excerpt(&[b"\t\tif (x) {\r\n", b"\n", b"\t\t\tgo();\n"]), "if (x) {\n\n\tgo();");
+        assert_eq!(excerpt(&[&b"a\n"[..]; 20]).lines().count(), 8);
         let ages = ages_of("a.rs", &head["a.rs"], &commits, Some(b"other content\n")).unwrap();
         assert_eq!((ages[0].block, ages[0].block_code), ((4, 3, 2), None));
         let read = files_to_read(&ages, m(1) + chrono::Duration::days(800));
@@ -521,6 +527,8 @@ pub struct FileAge {
     pub block: (i32, i32, u32),
     /// lines of the block that say something; None = content not read
     pub block_code: Option<i32>,
+    /// the first lines of the block, when its content was read
+    pub block_text: Option<String>,
 }
 
 /// What is left at the head from which month, for the files that count.
@@ -539,11 +547,33 @@ fn says_something(line: &[u8]) -> bool {
     String::from_utf8_lossy(line).chars().filter(|c| c.is_alphanumeric()).count() >= 8
 }
 
+/// The first lines of a block for showing on a page: without the indentation they share, and
+/// neither long nor wide.
+fn excerpt(lines: &[&[u8]]) -> String {
+    const LINES: usize = 8;
+    const WIDTH: usize = 160;
+    let text: Vec<String> =
+        lines.iter().take(LINES).map(|l| String::from_utf8_lossy(l).trim_end().replace('\0', "")).collect();
+    let indent = |l: &String| l.chars().take_while(|c| matches!(c, ' ' | '\t')).collect::<String>();
+    let shared = text.iter().filter(|l| !l.is_empty()).map(indent).reduce(|a, b| {
+        a.chars().zip(b.chars()).take_while(|(x, y)| x == y).map(|(x, _)| x).collect()
+    });
+    let cut = shared.map_or(0, |s| s.len()); // spaces and tabs: one byte each
+    text.iter()
+        .map(|l| {
+            let l = l.get(cut..).unwrap_or("");
+            if l.chars().count() > WIDTH { l.chars().take(WIDTH).chain(['…']).collect() } else { l.to_string() }
+        })
+        .collect::<Vec<String>>()
+        .join("\n")
+}
+
 pub fn ages_of(path: &str, lines: &[u32], commits: &[Commit], data: Option<&[u8]>) -> Result<Vec<FileAge>> {
     use chrono::Datelike;
-    let says: Option<Vec<bool>> = data.map(|d| d.split_inclusive(|&b| b == b'\n').map(says_something).collect());
+    let content: Option<Vec<&[u8]>> = data.map(|d| d.split_inclusive(|&b| b == b'\n').collect());
     // another content than the one the lines were counted on would point at the wrong place
-    let says = says.filter(|s: &Vec<bool>| s.len() == lines.len());
+    let content = content.filter(|c| c.len() == lines.len());
+    let says: Option<Vec<bool>> = content.as_ref().map(|c| c.iter().map(|l| says_something(l)).collect());
     let mut months: std::collections::BTreeMap<chrono::NaiveDate, FileAge> = Default::default();
     let mut start = 0;
     for run in lines.chunk_by(|a, b| a == b) {
@@ -559,13 +589,19 @@ pub fn ages_of(path: &str, lines: &[u32], commits: &[Commit], data: Option<&[u8]
                 (from, len) = (start + first, last - first + 1);
             }
         }
-        let a = months.entry(month).or_insert_with(|| FileAge { path: path.to_string(), month, lines: 0, block: (0, 0, 0), block_code: None });
+        let a = months.entry(month).or_insert_with(|| FileAge { path: path.to_string(), month, lines: 0, block: (0, 0, 0), block_code: None, block_text: None });
         a.lines += n as i32;
         if (code, len as i32) > (a.block_code, a.block.1) {
             a.block = (from as i32 + 1, len as i32, origin);
             a.block_code = code;
         }
         start += n;
+    }
+    if let Some(c) = &content {
+        for a in months.values_mut().filter(|a| a.block_code > Some(0)) {
+            let from = a.block.0 as usize - 1;
+            a.block_text = Some(excerpt(&c[from..from + a.block.1 as usize]));
+        }
     }
     Ok(months.into_values().collect())
 }
