@@ -149,18 +149,23 @@ func (s *Server) metaFor(ctx context.Context, u *url.URL) pageMeta {
 			m.title = fmt.Sprintf("%s: %s lines of code", t.Name, share.Comma(t.Latest.Code))
 			m.description = fmt.Sprintf("How %s grew to %s lines of code in %s files: size over time, code churn, contributors and hotspots.",
 				t.Name, share.Comma(t.Latest.Code), share.Comma(t.Latest.Files))
-			m.image = "/og/p/" + escapeSlug(slug) + ".png"
+			// apps keep pictures by address for a long time: a new size is a new address
+			m.image = fmt.Sprintf("/og/p/%s.png?v=%d", escapeSlug(t.Slug), t.Latest.Code)
+			m.path = "/p/" + escapeSlug(t.Slug)
 			if strings.HasPrefix(u.Path, "/report/") {
+				m.path = "/report/" + escapeSlug(t.Slug)
 				m.title = t.Name + ": code report"
 			}
 		}
 	case u.Path == "/compare":
 		var names, sizes []string
 		q := url.Values{}
+		var code int64
 		for _, slug := range compareSlugs(u.Query()) {
 			if t, err := s.St.Headline(ctx, slug); err == nil {
 				names, sizes = append(names, t.Name), append(sizes, size(t))
-				q.Add("p", slug)
+				q.Add("p", t.Slug)
+				code += t.Latest.Code
 			}
 		}
 		m.title, m.description = "Compare projects · histoloc", "Compare the size of up to three projects over time."
@@ -171,7 +176,7 @@ func (s *Server) metaFor(ctx context.Context, u *url.URL) pageMeta {
 				q.Set("from", "start")
 			}
 			m.path += "?" + q.Encode()
-			m.image = "/og/compare.png?" + q.Encode()
+			m.image = fmt.Sprintf("/og/compare.png?%s&v=%d", q.Encode(), code)
 		}
 	}
 	return m

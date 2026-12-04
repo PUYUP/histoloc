@@ -336,13 +336,21 @@ func TestSharing(t *testing.T) {
 	// names are other people's text
 	_, page, _ := get("/p/laravel")
 	if strings.Contains(page, "<b>") || !strings.Contains(page, `<title>&lt;b&gt;&#34;Lara&#34; &amp; co&lt;/b&gt;: 220,000 lines of code</title>`) ||
-		!strings.Contains(page, `content="https://h.example/og/p/laravel.png"`) {
+		!strings.Contains(page, `content="https://h.example/og/p/laravel.png?v=220000"`) {
 		t.Errorf("project page: %s", page)
 	}
 	_, page, _ = get(`/compare?p=laravel&p=chromium&p="><script>&from=start`)
 	if strings.Contains(page, "<script>") || !strings.Contains(page, "vs Chromium: lines of code") ||
-		!strings.Contains(page, `content="https://h.example/og/compare.png?from=start&amp;p=laravel&amp;p=chromium"`) {
+		!strings.Contains(page, `content="https://h.example/og/compare.png?from=start&amp;p=laravel&amp;p=chromium&amp;v=`) {
 		t.Errorf("compare page: %s", page)
+	}
+	// written as on GitHub, with capitals: the same project and the same picture
+	if _, page, _ = get("/p/Laravel"); !strings.Contains(page, `content="https://h.example/og/p/laravel.png?v=220000"`) ||
+		!strings.Contains(page, `property="og:url" content="https://h.example/p/laravel"`) {
+		t.Errorf("project page with capitals: %s", page)
+	}
+	if code, _, _ := get("/api/resolve?slug=Laravel"); code != 200 {
+		t.Errorf("resolve with capitals: %d", code)
 	}
 	if _, page, _ = get("/p/nope"); strings.Contains(page, "og:image\"") {
 		t.Error("picture for an unknown project")

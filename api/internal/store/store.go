@@ -164,9 +164,13 @@ type Project struct {
 	Sources     []Source `json:"sources"`
 }
 
+// slugIs matches a project's name in an address ($1). Names of repositories are stored in lower
+// case, and people write them as on GitHub: WordPress/WordPress.
+const slugIs = `slug = COALESCE((SELECT slug FROM projects WHERE slug = $1), lower($1))`
+
 func (s *Store) ProjectBySlug(ctx context.Context, slug string) (int64, error) {
 	var id int64
-	err := s.DB.QueryRow(ctx, `SELECT id FROM projects WHERE slug = $1`, slug).Scan(&id)
+	err := s.DB.QueryRow(ctx, `SELECT id FROM projects WHERE `+slugIs, slug).Scan(&id)
 	return id, err
 }
 

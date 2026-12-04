@@ -226,6 +226,15 @@
     return () => es.close();
   });
 
+  let copied = $state(false);
+  async function copyLink() {
+    try {
+      await navigator.clipboard.writeText(`${location.origin}/p/${project.slug}`);
+      copied = true;
+      setTimeout(() => (copied = false), 2000);
+    } catch {}
+  }
+
   let checking = $state(false);
   let refreshSeq = 0; // leaving the project ends the wait
   $effect(() => {
@@ -291,7 +300,7 @@
       <h1>{project.name}</h1>
       <div class="muted">{project.description || project.slug}</div>
     </div>
-    <div class="actions"><a href="/report/{project.slug}">Report</a><a href="/compare?p={encodeURIComponent(project.slug)}">Compare</a><button onclick={refresh} disabled={checking}>Refresh</button></div>
+    <div class="actions"><button onclick={copyLink}>{copied ? 'Link copied' : 'Copy link'}</button><a href="/report/{project.slug}">Report</a><a href="/compare?p={encodeURIComponent(project.slug)}">Compare</a><button onclick={refresh} disabled={checking}>Refresh</button></div>
   </div>
   {#if notice}<p class="muted" role="status">{notice}</p>{/if}
 
@@ -612,7 +621,7 @@
   .seg button.on { background: var(--text-primary); color: var(--surface-1); border-color: var(--text-primary); }
   .scroll { max-height: 460px; overflow: auto; }
   .stale { opacity: .45; }
-  .actions { display: flex; align-items: center; gap: 16px; }
+  .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 16px; }
   .part { font-size: 19px; margin-top: 34px; }
   h3 { font-size: 16px; margin: 24px 0 10px; }
   .options { display: flex; flex-direction: column; gap: 10px; }

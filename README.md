@@ -93,7 +93,7 @@ Hasil kueri statistik yang butuh 1 detik atau lebih (kontributor, aktivitas, hot
 - **Bahasa dari waktu ke waktu** (`/api/projects/:id/languages?count=own|all`): lima bahasa yang pernah punya porsi terbesar, selebihnya "Other".
 - **Badge README:** `/badge/<slug>.svg`, dengan `?metric=lines` (total baris) atau `?metric=growth` (30 hari). Markdown siap salin ada di bagian bawah halaman project.
 - **Perbandingan:** `/compare?p=<slug>&p=<slug>`, paling banyak 3 project (garis bisa bersilangan, dan hanya tiga warna pertama yang tetap terbedakan untuk semua orang). `from=start` menyejajarkan hari pertama, `count=own` hanya src + tests.
-- **Pratinjau link:** `/og/p/<slug>.png` dan `/og/compare.png?p=...` (1200×630, digambar di Go). Judul, deskripsi, dan tag Open Graph disisipkan ke `index.html` oleh API, karena perayap tidak menjalankan JavaScript. Butuh `PUBLIC_URL`.
+- **Pratinjau link:** `/og/p/<slug>.png` dan `/og/compare.png?p=...` (1200×630, digambar di Go). Judul, deskripsi, dan tag Open Graph disisipkan ke `index.html` oleh API, karena perayap tidak menjalankan JavaScript. Alamat gambar memuat jumlah baris (`?v=`), jadi aplikasi mengambil gambar baru saat ukurannya berubah. Huruf besar di link (`/p/github.com/WordPress/WordPress`) dikenali juga. Butuh `PUBLIC_URL`.
 - **Garis waktu project** (`/api/timeline?slug=`) = jumlah semua repo dalam project; repo pendahulu (Laravel 1-3) berhenti saat penerusnya mulai.
 
 ## Login dan profil

@@ -35,7 +35,7 @@ SELECT p.id, p.slug, p.name, p.description, COALESCE(sum(st.files), 0)::bigint, 
   LEFT JOIN LATERAL (SELECT sn.id FROM snapshots sn JOIN sources so ON so.id = sn.source_id
                       WHERE so.project_id = p.id AND sn.kind = 'head' AND sn.status = 'done') h ON true
   LEFT JOIN snapshot_stats st ON st.snapshot_id = h.id
- WHERE p.slug = $1 GROUP BY p.id`, slug).
+ WHERE p.`+slugIs+` GROUP BY p.id`, slug).
 		Scan(&t.ID, &t.Slug, &t.Name, &t.Description, &t.Latest.Files, &t.Latest.Code, &t.Latest.Comment, &t.Latest.Blank)
 	return &t, err
 }
