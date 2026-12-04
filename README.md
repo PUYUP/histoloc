@@ -140,6 +140,27 @@ Buat tunnel di Cloudflare, arahkan public hostname ke `http://api:8080`, lalu is
 
 Kesimpulan: menghitung ukuran Chromium muat di VPS 2 vCPU / 4 GB / 60 GB; bottleneck-nya bandwidth unduh blob, bukan CPU, RAM, atau disk. Churn seluruh sejarahnya dijalankan di mesin 16 GB dengan batas RAM di atas.
 
+## Backup
+
+`scripts/backup.sh` membuat `~/histoloc-backup/histoloc-YYYY-MM-DD.dump` (pg_dump terkompresi, 1,2 GB untuk database 11 GB, ±3 menit) sekali sehari setelah pukul 3 dan menyimpan 7 yang terakhir. Dump dibaca sampai habis dan jumlah tabelnya dicek sebelum dianggap berhasil. Jalankan dari cron tiap jam, supaya hari saat server mati di malam hari tersusul:
+
+```
+17 * * * * $HOME/histoloc/scripts/backup.sh >/dev/null 2>&1
+```
+
+`scripts/backup.sh status` menampilkan isi dan hasil terakhir. Mirror repo tidak ikut karena bisa di-clone lagi. `config.tar.gz` berisi `.env` (rahasia) dan tidak pernah dikirim keluar.
+
+**Salinan di luar server:** buat remote rclone bernama `histoloc-backup`, misalnya Google Drive dengan scope `drive.file` (rclone hanya bisa melihat file buatannya sendiri). Dump lalu dikirim juga ke folder `histoloc` di sana, 5 terakhir disimpan, dibatasi 400 KB/dtk.
+
+**Memulihkan** (diuji 4 Des 2026: 11 menit, isi identik):
+
+```
+docker compose stop api scanner
+docker compose exec -T postgres psql -U histoloc -d postgres -c 'DROP DATABASE histoloc WITH (FORCE)' -c 'CREATE DATABASE histoloc'
+docker compose exec -T postgres pg_restore -U histoloc -d histoloc --no-owner --exit-on-error < ~/histoloc-backup/histoloc-YYYY-MM-DD.dump
+docker compose up -d
+```
+
 ## Belum dikerjakan / langkah berikutnya
 
 1. Mode "repo hangat" (blobless clone permanen per source) untuk repo kecil belum dibuat. Setelah batching, kebutuhannya kecil.
