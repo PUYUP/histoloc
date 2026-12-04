@@ -329,7 +329,7 @@ func (s *Server) warm(ctx context.Context, pid int64) error {
 	if _, err := s.languagesResult(ctx, pid, true); err != nil {
 		return err
 	}
-	if _, err := s.survivorsResult(ctx, pid, 0, false); err != nil {
+	if _, err := s.survivorsResult(ctx, pid, store.SurvivorFilter{}); err != nil {
 		return err
 	}
 	_, err = s.hotspotsResult(ctx, pid, f(), "all", 25)
@@ -530,23 +530,39 @@ func (s *Server) life(c *gin.Context) {
 }
 
 // survivorsResult is kept for a month at most: its ages are counted from the first of the month.
-func (s *Server) survivorsResult(ctx context.Context, pid int64, years int, oldest bool) (any, error) {
-	key := fmt.Sprintf("survivors|%d|%d|%t|%s", pid, years, oldest, time.Now().UTC().Format("2006-01"))
-	return s.cache.get(ctx, pid, key, func(ctx context.Context) (any, error) { return s.St.Survivors(ctx, pid, years, oldest, time.Now(), 25) })
+func (s *Server) survivorsResult(ctx context.Context, pid int64, q store.SurvivorFilter) (any, error) {
+	key := fmt.Sprintf("survivors|%d|%d|%t|%s|%s-%s", pid, q.Years, q.OldestFirst, time.Now().UTC().Format("2006-01"), q.From.Format("2006-01"), q.Before.Format("2006-01"))
+	return s.cache.get(ctx, pid, key, func(ctx context.Context) (any, error) { return s.St.Survivors(ctx, pid, q, time.Now(), 25) })
 }
 
-// GET /api/projects/:id/survivors?years=10&sort=lines|oldest
+// GET /api/projects/:id/survivors?years=10&sort=lines|oldest, or ?from=2008-01&to=2010-12 for the
+// lines written in those months
 func (s *Server) survivors(c *gin.Context) {
 	pid, ok := id(c)
 	if !ok {
 		return
 	}
-	years, err := strconv.Atoi(c.DefaultQuery("years", "0"))
-	if sort := c.DefaultQuery("sort", "lines"); err != nil || (years != 0 && !slices.Contains(store.SurvivorYears, years)) || (sort != "lines" && sort != "oldest") {
-		c.JSON(400, gin.H{"error": "years must be 1, 2, 5, 10, 15 or 20, sort must be lines or oldest"})
+	q := store.SurvivorFilter{OldestFirst: c.Query("sort") == "oldest"}
+	var err error
+	if sort := c.DefaultQuery("sort", "lines"); sort != "lines" && sort != "oldest" {
+		c.JSON(400, gin.H{"error": "sort must be lines or oldest"})
 		return
 	}
-	r, err := s.survivorsResult(c.Request.Context(), pid, years, c.Query("sort") == "oldest")
+	if c.Query("from") != "" || c.Query("to") != "" {
+		var to time.Time
+		var err2 error
+		q.From, err = time.Parse("2006-01", c.Query("from"))
+		to, err2 = time.Parse("2006-01", c.Query("to"))
+		if err != nil || err2 != nil || to.Before(q.From) || q.From.Year() < 1970 || to.Year() > time.Now().Year()+1 {
+			c.JSON(400, gin.H{"error": "from and to must be months like 2008-01, from not after to"})
+			return
+		}
+		q.Before = to.AddDate(0, 1, 0)
+	} else if q.Years, err = strconv.Atoi(c.DefaultQuery("years", "0")); err != nil || (q.Years != 0 && !slices.Contains(store.SurvivorYears, q.Years)) {
+		c.JSON(400, gin.H{"error": "years must be 1, 2, 5, 10, 15 or 20"})
+		return
+	}
+	r, err := s.survivorsResult(c.Request.Context(), pid, q)
 	if err != nil {
 		fail(c, err)
 		return

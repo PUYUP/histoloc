@@ -34,7 +34,10 @@ type OldFile struct {
 type Survivors struct {
 	Years   int       `json:"years"`   // 0 = the project has nothing old enough to ask for
 	Options []int     `json:"options"` // ages with anything left
-	Before  time.Time `json:"before"`  // lines written before this day count as old
+	From    time.Time `json:"from"`    // lines written from this day on ...
+	Before  time.Time `json:"before"`  // ... and before this one count as old
+	First   time.Time `json:"first"`   // month of the oldest line there is
+	Custom  bool      `json:"custom"`  // a period was asked for, not an age
 	Old     int64     `json:"old"`
 	Lines   int64     `json:"lines"`
 	Files   int64     `json:"files"` // files with old lines
@@ -42,9 +45,15 @@ type Survivors struct {
 	List    []OldFile `json:"list"`
 }
 
-// Survivors finds what is left of the code older than so many years; 0 = 10, or what the project's
-// age allows.
-func (s *Store) Survivors(ctx context.Context, project int64, years int, oldestFirst bool, now time.Time, limit int) (*Survivors, error) {
+// SurvivorFilter chooses lines by age or, with Before set, by when they were written.
+type SurvivorFilter struct {
+	Years        int       // at least so old; 0 = 10, or what the project's age allows
+	From, Before time.Time // first days of months
+	OldestFirst  bool
+}
+
+// Survivors finds what is left of the code from back then.
+func (s *Store) Survivors(ctx context.Context, project int64, q SurvivorFilter, now time.Time, limit int) (*Survivors, error) {
 	out := &Survivors{Options: []int{}, List: []OldFile{}}
 	src, err := s.sourceIDs(ctx, project)
 	if err != nil {
@@ -57,43 +66,47 @@ func (s *Store) Survivors(ctx context.Context, project int64, years int, oldestF
 	if err := s.DB.QueryRow(ctx, `WITH `+ages+` SELECT min(month) FROM a`).Scan(&first); err != nil || first == nil {
 		return out, err
 	}
+	out.First = *first
 	now = now.UTC()
 	before := func(y int) time.Time { return time.Date(now.Year()-y, now.Month(), 1, 0, 0, 0, 0, time.UTC) }
 	for _, y := range SurvivorYears {
 		if first.Before(before(y)) {
 			out.Options = append(out.Options, y)
-			if years == 0 && y <= 10 {
+			if q.Years == 0 && y <= 10 {
 				out.Years = y
 			}
 		}
 	}
-	if years != 0 {
-		out.Years = years
+	if q.Years != 0 {
+		out.Years = q.Years
 	}
-	if out.Years == 0 {
+	if out.Custom = !q.Before.IsZero(); out.Custom {
+		out.Years, out.From, out.Before = 0, q.From, q.Before
+	} else if out.Years == 0 {
 		return out, nil
+	} else {
+		out.From, out.Before = out.First, before(out.Years)
 	}
-	out.Before = before(out.Years)
 
 	if err := s.DB.QueryRow(ctx, `WITH `+ages+`
-SELECT COALESCE(sum(lines), 0)::bigint, COALESCE(sum(lines) FILTER (WHERE month < $1), 0)::bigint,
-       count(DISTINCT (source_id, path)) FILTER (WHERE month < $1) FROM a`, out.Before).Scan(&out.Lines, &out.Old, &out.Files); err != nil {
+SELECT COALESCE(sum(lines), 0)::bigint, COALESCE(sum(lines) FILTER (WHERE month >= $1 AND month < $2), 0)::bigint,
+       count(DISTINCT (source_id, path)) FILTER (WHERE month >= $1 AND month < $2) FROM a`, out.From, out.Before).Scan(&out.Lines, &out.Old, &out.Files); err != nil {
 		return nil, err
 	}
 	const good = `COALESCE(block_code >= 2, block_lines >= 3)`
 	// a block should have something to read; where its content is not known, three lines must do
 	list := func(order string, limit int) ([]OldFile, error) {
 		rows, err := s.DB.Query(ctx, `WITH `+ages+`,
-f AS (SELECT source_id, path, sum(lines)::bigint lines, sum(lines) FILTER (WHERE month < $1)::bigint old FROM a GROUP BY 1, 2),
-b AS (SELECT DISTINCT ON (source_id, path) * FROM a WHERE month < $1 ORDER BY source_id, path, `+good+` DESC, month),
+f AS (SELECT source_id, path, sum(lines)::bigint lines, sum(lines) FILTER (WHERE month >= $1 AND month < $2)::bigint old FROM a GROUP BY 1, 2),
+b AS (SELECT DISTINCT ON (source_id, path) * FROM a WHERE month >= $1 AND month < $2 ORDER BY source_id, path, `+good+` DESC, month),
 top AS (SELECT f.source_id, f.path, f.old, f.lines, b.month, b.block_start, b.block_lines, b.block_sha, b.block_code, b.block_text
-          FROM f JOIN b USING (source_id, path) ORDER BY `+order+`, f.source_id, f.path LIMIT $2)
+          FROM f JOIN b USING (source_id, path) ORDER BY `+order+`, f.source_id, f.path LIMIT $3)
 SELECT so.series, top.path, top.old, top.lines, top.month, top.block_start, top.block_start + top.block_lines - 1,
        COALESCE(p.title, ''), COALESCE(p.author_name, ''), r.url, so.life_head, top.block_sha, COALESCE(top.block_text, '')
   FROM top JOIN sources so ON so.id = top.source_id JOIN repos r ON r.id = so.repo_id
   LEFT JOIN LATERAL (SELECT title, author_name FROM churn_pairs p WHERE p.source_id = top.source_id AND p.kind IN ('commit', 'side')
                         AND p.snapshot_id IS NULL AND p.new_sha = top.block_sha LIMIT 1) p ON true
- ORDER BY `+order+`, top.source_id, top.path`, out.Before, limit)
+ ORDER BY `+order+`, top.source_id, top.path`, out.From, out.Before, limit)
 		if err != nil {
 			return nil, err
 		}
@@ -111,7 +124,7 @@ SELECT so.series, top.path, top.old, top.lines, top.month, top.block_start, top.
 	}
 	const oldest = good + ` DESC, month, block_code DESC NULLS LAST, block_lines DESC`
 	order := "old DESC, month"
-	if oldestFirst {
+	if q.OldestFirst {
 		order = oldest
 	}
 	if out.List, err = list(order, limit); err != nil {

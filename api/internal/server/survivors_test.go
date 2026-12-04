@@ -2,8 +2,14 @@ package server
 
 import (
 	"context"
+	"net/http/httptest"
 	"testing"
+	"testing/fstest"
 	"time"
+
+	"github.com/gin-gonic/gin"
+
+	"histoloc/api/internal/store"
 )
 
 func TestSurvivors(t *testing.T) {
@@ -24,7 +30,7 @@ INSERT INTO file_ages VALUES
  (903, 'a.php', '2026-11-01',  10,  1, 10, '\xaf', NULL, NULL);`); err != nil {
 		t.Fatal(err)
 	}
-	r, err := st.Survivors(ctx, 902, 0, false, now, 25)
+	r, err := st.Survivors(ctx, 902, store.SurvivorFilter{}, now, 25)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -38,13 +44,34 @@ INSERT INTO file_ages VALUES
 		a.URL != "https://github.com/o/old/blob/bb/a.php#L11-L16" || a.Commit != "https://github.com/o/old/commit/aa" {
 		t.Errorf("%+v", r.Oldest)
 	}
-	if r, err = st.Survivors(ctx, 902, 5, true, now, 25); err != nil || len(r.List) != 3 || r.List[0].Path != "a.php" || r.List[2].Path != "c.php" || r.Old != 1002 {
+	if r, err = st.Survivors(ctx, 902, store.SurvivorFilter{Years: 5, OldestFirst: true}, now, 25); err != nil || len(r.List) != 3 || r.List[0].Path != "a.php" || r.List[2].Path != "c.php" || r.Old != 1002 {
 		t.Errorf("oldest first: %+v %v", r, err)
 	}
-	if r, err = st.Survivors(ctx, 902, 20, false, now, 25); err != nil || r.Old != 0 || r.Oldest != nil || len(r.List) != 0 {
+	if r, err = st.Survivors(ctx, 902, store.SurvivorFilter{Years: 20}, now, 25); err != nil || r.Old != 0 || r.Oldest != nil || len(r.List) != 0 {
 		t.Errorf("nothing that old: %+v %v", r, err)
 	}
-	if r, err = st.Survivors(ctx, 903, 0, false, now, 25); err != nil || r.Years != 0 || len(r.Options) != 0 {
+	if r, err = st.Survivors(ctx, 903, store.SurvivorFilter{}, now, 25); err != nil || r.Years != 0 || len(r.Options) != 0 {
 		t.Errorf("young project: %+v %v", r, err)
+	}
+	// a period of one's own: only b.php has lines from 2012, and nothing of a.php is counted
+	month := func(y, m int) time.Time { return time.Date(y, time.Month(m), 1, 0, 0, 0, 0, time.UTC) }
+	if r, err = st.Survivors(ctx, 902, store.SurvivorFilter{From: month(2011, 1), Before: month(2013, 1)}, now, 25); err != nil ||
+		!r.Custom || r.Years != 0 || r.Old != 100 || r.Lines != 1002 || r.Files != 1 || len(r.List) != 1 || r.List[0].Old != 100 || r.List[0].Lines != 102 ||
+		r.Oldest.Month.Year() != 2012 || !r.First.Equal(month(2009, 1)) {
+		t.Errorf("custom period: %+v %v", r, err)
+	}
+	// also for projects too young for the ages
+	if r, err = st.Survivors(ctx, 903, store.SurvivorFilter{From: month(2026, 11), Before: month(2026, 12)}, now, 25); err != nil || r.Old != 10 {
+		t.Errorf("young project: %+v %v", r, err)
+	}
+	gin.SetMode(gin.TestMode)
+	h := New(st, Config{}, fstest.MapFS{}).Router()
+	for q, want := range map[string]int{"": 200, "?years=10&sort=oldest": 200, "?from=2012-05&to=2012-05": 200, "?years=3": 400, "?sort=x": 400,
+		"?from=2012-05": 400, "?from=2013-01&to=2012-12": 400, "?from=2012-13&to=2013-01": 400, "?from=x&to=y": 400} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("GET", "/api/projects/902/survivors"+q, nil))
+		if w.Code != want {
+			t.Errorf("%s: %d %s", q, w.Code, w.Body)
+		}
 	}
 }
