@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"encoding/hex"
+	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -80,7 +81,8 @@ SELECT COALESCE(sum(lines), 0)::bigint, COALESCE(sum(lines) FILTER (WHERE month 
 		return nil, err
 	}
 	// a block says more than single lines, which are often just brackets
-	list := func(block int, order string, limit int) ([]OldFile, error) {
+	const block = 3
+	list := func(order string, limit int) ([]OldFile, error) {
 		rows, err := s.DB.Query(ctx, `WITH `+ages+`,
 f AS (SELECT source_id, path, sum(lines)::bigint lines, sum(lines) FILTER (WHERE month < $1)::bigint old FROM a GROUP BY 1, 2),
 b AS (SELECT DISTINCT ON (source_id, path) * FROM a WHERE month < $1 ORDER BY source_id, path, (block_lines >= $2) DESC, month),
@@ -107,14 +109,15 @@ SELECT so.series, top.path, top.old, top.lines, top.month, top.block_start, top.
 			return f, err
 		})
 	}
+	oldest := fmt.Sprintf("(block_lines >= %d) DESC, month, block_lines DESC", block)
 	order := "old DESC, month"
 	if oldestFirst {
-		order = "(block_lines >= 3) DESC, month, block_lines DESC"
+		order = oldest
 	}
-	if out.List, err = list(3, order, limit); err != nil {
+	if out.List, err = list(order, limit); err != nil {
 		return nil, err
 	}
-	top, err := list(5, "(block_lines >= 5) DESC, month, block_lines DESC", 1)
+	top, err := list(oldest, 1)
 	if len(top) > 0 {
 		out.Oldest = &top[0]
 	}
