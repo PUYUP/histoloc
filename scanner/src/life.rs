@@ -66,6 +66,7 @@ pub fn is_code(path: &str) -> bool {
 
 // ---------------------------------------------------------------- edits
 
+#[derive(Clone)]
 struct Raw {
     old: Option<(String, Oid)>,
     new: Option<(String, Oid)>,
@@ -131,21 +132,156 @@ pub struct EditOpts<'a> {
     pub only: Option<&'a (dyn Fn(&str) -> bool + Sync)>,
 }
 
-/// Blobs of one commit that are needed before its renames are known: both sides of changed files
-/// and, where something was added and something else deleted, what git compares to find renames.
-fn lean_blobs(raws: &[Raw], only: &dyn Fn(&str) -> bool) -> Vec<Oid> {
-    let deleted: HashSet<Oid> = raws.iter().filter(|r| r.new.is_none()).filter_map(|r| r.old.as_ref()).map(|x| x.1).collect();
-    let added: HashSet<Oid> = raws.iter().filter(|r| r.old.is_none()).filter_map(|r| r.new.as_ref()).map(|x| x.1).collect();
-    let mut v = Vec::new();
-    for r in raws {
-        match (&r.old, &r.new) {
-            (Some(o), Some(n)) if only(&n.0) => v.extend([o.1, n.1]),
-            (None, Some(n)) if !deleted.contains(&n.1) && (only(&n.0) || !deleted.is_empty()) => v.push(n.1),
-            (Some(o), None) if !added.is_empty() && !added.contains(&o.1) => v.push(o.1),
-            _ => {} // not counted, or the same content elsewhere: a move git sees by the id
+/// Changes of one commit in a large repository, with moved files put together by us: git's own
+/// search reads every added and deleted file, and one commit with 14,000 new files took it minutes
+/// and gigabytes.
+struct Lean {
+    /// settled without content: changed in place, same content elsewhere, only added or deleted
+    raws: Vec<Raw>,
+    /// deleted and added files that count and may be the two ends of a move with changes
+    gone: Vec<(String, Oid)>,
+    come: Vec<(String, Oid)>,
+}
+
+const EMPTY_BLOB: &str = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+/// Beyond so many comparisons only files with the same name are compared.
+const MAX_PAIRS: usize = 40_000;
+
+fn base_name(p: &str) -> &str {
+    p.rsplit('/').next().unwrap_or(p)
+}
+
+impl Lean {
+    fn new(raws: &[Raw], only: &dyn Fn(&str) -> bool) -> Lean {
+        let mut l = Lean { raws: Vec::new(), gone: Vec::new(), come: Vec::new() };
+        let (mut gone, mut come) = (Vec::new(), Vec::new());
+        for r in raws {
+            match (&r.old, &r.new) {
+                (Some(o), None) => gone.push(o.clone()),
+                (None, Some(n)) => come.push(n.clone()),
+                _ => l.raws.push(r.clone()),
+            }
         }
+        // the same content: for each new file an old one with its name if there is one
+        let mut by_id: HashMap<Oid, Vec<String>> = HashMap::new();
+        for (p, o) in gone.iter().rev().filter(|x| git::hex(&x.1) != EMPTY_BLOB) {
+            by_id.entry(*o).or_default().push(p.clone());
+        }
+        let mut taken: HashSet<String> = HashSet::new();
+        for (path, oid) in come {
+            let from = by_id.get_mut(&oid).filter(|v| !v.is_empty()).map(|v| {
+                let i = v.iter().rposition(|o| base_name(o) == base_name(&path)).unwrap_or(v.len() - 1);
+                v.remove(i)
+            });
+            match from {
+                Some(old) => {
+                    taken.insert(old.clone());
+                    l.raws.push(Raw { old: Some((old, oid)), new: Some((path, oid)) });
+                }
+                None if only(&path) => l.come.push((path, oid)),
+                None => l.raws.push(Raw { old: None, new: Some((path, oid)) }),
+            }
+        }
+        for (path, oid) in gone.into_iter().filter(|g| !taken.contains(&g.0)) {
+            if only(&path) {
+                l.gone.push((path, oid));
+            } else {
+                l.raws.push(Raw { old: Some((path, oid)), new: None });
+            }
+        }
+        // what cannot be the end of a move needs no content to decide that
+        if l.gone.len() * l.come.len() > MAX_PAIRS {
+            let names: HashSet<String> = l.come.iter().map(|x| base_name(&x.0).to_string()).collect();
+            let (maybe, not): (Vec<_>, Vec<_>) = std::mem::take(&mut l.gone).into_iter().partition(|g| names.contains(base_name(&g.0)));
+            l.gone = maybe;
+            l.raws.extend(not.into_iter().map(|g| Raw { old: Some(g), new: None }));
+        } else if l.come.is_empty() {
+            l.raws.extend(std::mem::take(&mut l.gone).into_iter().map(|g| Raw { old: Some(g), new: None }));
+        }
+        l
     }
-    v
+
+    fn blobs(&self, only: &dyn Fn(&str) -> bool) -> Vec<Oid> {
+        let mut v = needed_blobs(self.raws.iter(), only);
+        v.extend(self.gone.iter().chain(&self.come).map(|x| x.1));
+        v
+    }
+
+    /// Pair deleted and added files that share at least half of their content, best first, as git
+    /// does. `get` = content of a blob.
+    fn pair(mut self, get: &mut dyn FnMut(&Oid) -> Result<Vec<u8>>) -> Result<Vec<Raw>> {
+        if !self.gone.is_empty() && !self.come.is_empty() {
+            let mut read = |v: &[(String, Oid)]| v.iter().map(|x| get(&x.1)).collect::<Result<Vec<_>>>();
+            let (a, b) = (read(&self.gone)?, read(&self.come)?);
+            let (a, b): (Vec<Lines64>, Vec<Lines64>) = (a.par_iter().map(|d| Lines64::new(d)).collect(), b.par_iter().map(|d| Lines64::new(d)).collect());
+            let all = a.len() * b.len() <= MAX_PAIRS;
+            let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+            for (i, g) in self.gone.iter().enumerate() {
+                by_name.entry(base_name(&g.0)).or_default().push(i);
+            }
+            let mut found: Vec<(u32, bool, usize, usize)> = (0..b.len())
+                .into_par_iter()
+                .flat_map_iter(|j| {
+                    let name = base_name(&self.come[j].0);
+                    let candidates: Vec<usize> = if all { (0..a.len()).collect() } else { by_name.get(name).into_iter().flatten().take(200).copied().collect() };
+                    let (a, b, gone) = (&a, &b, &self.gone);
+                    candidates.into_iter().filter_map(move |i| {
+                        let score = a[i].shared(&b[j]);
+                        (score >= 500).then(|| (score, base_name(&gone[i].0) == name, i, j))
+                    })
+                })
+                .collect();
+            found.sort_by(|x, y| (y.0, y.1, x.2, x.3).cmp(&(x.0, x.1, y.2, y.3)));
+            let (mut used_a, mut used_b) = (HashSet::new(), HashSet::new());
+            for (_, _, i, j) in found {
+                if !used_a.contains(&i) && !used_b.contains(&j) {
+                    used_a.insert(i);
+                    used_b.insert(j);
+                    self.raws.push(Raw { old: Some(self.gone[i].clone()), new: Some(self.come[j].clone()) });
+                }
+            }
+            let rest = |v: &mut Vec<(String, Oid)>, used: &HashSet<usize>| {
+                let mut k = 0;
+                v.retain(|_| (!used.contains(&k), k += 1).0);
+            };
+            rest(&mut self.gone, &used_a);
+            rest(&mut self.come, &used_b);
+        }
+        self.raws.extend(self.gone.into_iter().map(|g| Raw { old: Some(g), new: None }));
+        self.raws.extend(self.come.into_iter().map(|c| Raw { old: None, new: Some(c) }));
+        Ok(self.raws)
+    }
+}
+
+/// The lines of a file by hash, with the bytes they take.
+struct Lines64 {
+    size: usize,
+    lines: HashMap<u64, u32>,
+}
+
+impl Lines64 {
+    fn new(d: &[u8]) -> Lines64 {
+        use std::hash::{BuildHasher, BuildHasherDefault};
+        let h = BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default();
+        let mut lines: HashMap<u64, u32> = HashMap::new();
+        if d.len() <= 2 << 20 {
+            for l in d.split_inclusive(|&b| b == b'\n') {
+                *lines.entry(h.hash_one(l)).or_default() += l.len() as u32;
+            }
+        }
+        Lines64 { size: d.len(), lines }
+    }
+
+    /// content in both, per mille of the larger one
+    fn shared(&self, o: &Lines64) -> u32 {
+        let (small, large) = (self.size.min(o.size), self.size.max(o.size));
+        if large == 0 || small * 2 < large {
+            return 0;
+        }
+        let (x, y) = if self.lines.len() < o.lines.len() { (self, o) } else { (o, self) };
+        let both: u64 = x.lines.iter().filter_map(|(h, n)| y.lines.get(h).map(|m| *n.min(m) as u64)).sum();
+        (both * 1000 / large as u64) as u32
+    }
 }
 
 /// Blobs `edits_of` reads for these changes.
@@ -192,7 +328,13 @@ pub fn compute_edits(
         let blobs_of = |i: usize| -> Vec<Oid> {
             let sha = &commits[i].sha;
             if let Some(only) = opts.only {
-                return plain[0].get(sha).map(|r| lean_blobs(r, only)).unwrap_or_default();
+                let mut v = plain[0].get(sha).map(|r| Lean::new(r, only).blobs(only)).unwrap_or_default();
+                if plain.len() > 1 && commits[i].parents.len() > 1 {
+                    let t = touched(i);
+                    let others = plain.iter().skip(1).flat_map(|p| p.get(sha).into_iter().flatten());
+                    v.extend(needed_blobs(others.filter(|r| r.new.as_ref().is_some_and(|n| t.contains(n.0.as_str()))), only));
+                }
+                return v;
             }
             let mut v: Vec<Oid> =
                 plain[0].get(sha).into_iter().flatten().flat_map(|r| r.old.iter().chain(&r.new).map(|x| x.1)).collect();
@@ -222,20 +364,23 @@ pub fn compute_edits(
                 // neighbours stay together: versions of one file travel as small differences
                 fetch_parallel(repo, &order, if opts.only.is_some() { 3 } else { 1 }, 5000)?;
             }
-            let pairs: Vec<(Oid, Option<Oid>)> =
-                round.iter().map(|&i| (commits[i].sha, commits[i].parents.first().map(|&p| commits[p].sha))).collect();
-            let mut renamed = parse_raw(&repo.diff_tree_renames(&pairs)?)?;
-            if let (true, Some(only)) = (opts.fetch, opts.only) {
-                // what the renames turned up, and the other parents of merges
-                let more = needed_blobs(renamed.values().flatten().chain(round.iter().flat_map(|&i| {
-                    let t = touched(i);
-                    let sha = commits[i].sha;
-                    plain.iter().skip(1).flat_map(move |p| p.get(&sha).into_iter().flatten()).filter(move |r| r.new.as_ref().is_some_and(|n| t.contains(n.0.as_str())))
-                })), only);
-                let more: Vec<Oid> = more.into_iter().filter(|o| need.insert(*o)).collect();
-                fetch_parallel(repo, &more, 3, 5000)?;
-            }
             let mut cat = repo.cat_file()?; // dropped before _temp
+            let mut renamed = match opts.only {
+                None => {
+                    let pairs: Vec<(Oid, Option<Oid>)> =
+                        round.iter().map(|&i| (commits[i].sha, commits[i].parents.first().map(|&p| commits[p].sha))).collect();
+                    parse_raw(&repo.diff_tree_renames(&pairs)?)?
+                }
+                Some(only) => {
+                    let mut m = HashMap::new();
+                    for &i in round {
+                        if let Some(r) = plain[0].get(&commits[i].sha) {
+                            m.insert(commits[i].sha, Lean::new(r, only).pair(&mut |o| Ok(cat.must(o)?.data))?);
+                        }
+                    }
+                    m
+                }
+            };
             let mut out = Vec::new();
             for &i in round {
                 let c = &commits[i];
@@ -491,13 +636,53 @@ mod tests {
         let raw = |old, new| Raw { old, new };
         let sorted = |mut v: Vec<Oid>| { v.sort(); v.dedup(); v.iter().map(|o| o[0]).collect::<Vec<_>>() };
         // changes of code, not of data; an added picture is nothing
-        assert_eq!(sorted(lean_blobs(&[raw(f("a.rs", 1), f("a.rs", 2)), raw(f("a.json", 3), f("a.json", 4)), raw(None, f("b.png", 5)), raw(None, f("c.rs", 6))], &is_code)), [1, 2, 6]);
-        // only deleted: nothing. Added and deleted: candidates for a rename, unless the id says it all
-        assert!(lean_blobs(&[raw(f("a.rs", 1), None)], &is_code).is_empty());
-        assert_eq!(sorted(lean_blobs(&[raw(f("a.rs", 1), None), raw(None, f("b.rs", 2)), raw(f("m.rs", 3), None), raw(None, f("n.rs", 3))], &is_code)), [1, 2]);
+        let blobs = |r: &[Raw]| sorted(Lean::new(r, &is_code).blobs(&is_code));
+        assert_eq!(blobs(&[raw(f("a.rs", 1), f("a.rs", 2)), raw(f("a.json", 3), f("a.json", 4)), raw(None, f("b.png", 5)), raw(None, f("c.rs", 6))]), [1, 2, 6]);
+        // only deleted: nothing. Added and deleted: candidates for a move, unless the id says it all
+        assert!(blobs(&[raw(f("a.rs", 1), None)]).is_empty());
+        assert_eq!(blobs(&[raw(f("a.rs", 1), None), raw(None, f("b.rs", 2)), raw(f("m.rs", 3), None), raw(None, f("n.rs", 3))]), [1, 2]);
         // a moved file needs no content, unless it starts to count with the move
         assert!(needed_blobs([raw(f("m.rs", 3), f("n.rs", 3))].iter(), &is_code).is_empty());
         assert_eq!(needed_blobs([raw(f("m.txt", 3), f("n.rs", 3))].iter(), &is_code), [oid(3)]);
+    }
+
+    #[test]
+    fn moves_in_large_repositories() {
+        let f = |p: &str, n: u8| Some((p.to_string(), [n; 20]));
+        let raw = |old, new| Raw { old, new };
+        let text = |from: u32, to: u32| (from..to).map(|i| format!("line number {i}\n")).collect::<String>().into_bytes();
+        let mut get = |o: &Oid| {
+            Ok(match o[0] {
+                1 => text(0, 100),    // gone
+                2 => text(10, 110),   // 90% of 1
+                3 => text(5, 100),    // 95% of 1
+                4 => text(500, 600),  // gone, nothing like it
+                _ => text(900, 1000),
+            })
+        };
+        let pairs = |raws: &[Raw], get: &mut dyn FnMut(&Oid) -> Result<Vec<u8>>| {
+            let mut v: Vec<(String, String)> = Lean::new(raws, &is_code)
+                .pair(get)
+                .unwrap()
+                .into_iter()
+                .map(|r| (r.old.map_or("-".into(), |x| x.0), r.new.map_or("-".into(), |x| x.0)))
+                .collect();
+            v.sort();
+            v.iter().map(|(a, b)| format!("{a}>{b}")).collect::<Vec<_>>().join(" ")
+        };
+        // the closest one wins, the others are new or gone; same content goes to the same name
+        let r = [
+            raw(f("a.rs", 1), None), raw(f("z.rs", 4), None), raw(None, f("x/b.rs", 2)), raw(None, f("x/c.rs", 3)),
+            raw(f("p/one.rs", 7), None), raw(f("p/two.rs", 7), None), raw(None, f("q/two.rs", 7)), raw(None, f("q/one.rs", 7)),
+            raw(f("k.rs", 8), f("k.rs", 9)),
+        ];
+        assert_eq!(pairs(&r, &mut get), "->x/b.rs a.rs>x/c.rs k.rs>k.rs p/one.rs>q/one.rs p/two.rs>q/two.rs z.rs>-");
+        // too many to compare all: only old files whose name turns up again are looked at
+        let mut many = vec![raw(f("a.rs", 1), None), raw(None, f("y/a.rs", 2)), raw(None, f("y/c.rs", 3))];
+        many.extend((0..300).map(|i| raw(f(&format!("old{i}.rs"), 4), None)));
+        many.extend((0..300).map(|i| raw(None, f(&format!("new{i}.rs"), 5))));
+        let p = pairs(&many, &mut get);
+        assert!(p.contains(" a.rs>y/c.rs") && p.contains("->y/a.rs") && p.contains("old7.rs>-"));
     }
 
     #[test]
