@@ -4,6 +4,7 @@ mod db;
 mod git;
 mod identity;
 mod jobs;
+mod langs;
 mod life;
 mod lines;
 mod scan;
@@ -492,7 +493,7 @@ fn verify_lines(dir: &std::path::Path, rev: &str, files: bool) -> Result<()> {
         Ok(o.stdout)
     };
     let mut want: HashMap<String, Option<i64>> = HashMap::new(); // None = binary
-    for l in git(&["diff", "--numstat", "--no-renames", "-z", EMPTY, rev])?.split(|b| *b == 0).filter(|l| !l.is_empty()) {
+    for l in git(&["diff", "--numstat", "--no-renames", "-z", EMPTY, rev, "--"])?.split(|b| *b == 0).filter(|l| !l.is_empty()) {
         let l = String::from_utf8_lossy(l);
         let f: Vec<&str> = l.splitn(3, '\t').collect();
         want.insert(f[2].to_string(), f[0].parse().ok());

@@ -56,7 +56,7 @@ Setiap baris tepat satu dari empat:
 - **kosong**: hanya spasi
 - **teks**: isi file yang bukan program: Markdown, reStructuredText, teks biasa, data uji, file yang bahasanya tidak dikenal
 
-Pembaca per bahasa ada di `scanner/src/lines.rs` dan `scripts.rs` (C/C++/Objective-C, Python, Perl, shell, CMake, Make/Automake, YAML, TOML, XML, M4/Autoconf, DCL, Batch, Dockerfile, Emacs Lisp, JSON). Bahasa lain masih dibaca tokei, dan selisihnya dengan git dimasukkan ke kode supaya total tetap sama. Bahasa ditentukan dari nama file, lalu isinya (shebang, `.in` = bahasa file hasilnya, `.inc`, `.rc`, `.com`). Memo menyimpan hasil per aturan (`ver` = line_rules), jadi sumber dengan aturan 1 tidak terpengaruh.
+Pembaca per bahasa ada di `scanner/src/lines.rs`, `scripts.rs` dan `langs.rs` (C/C++/Objective-C, Python, Perl, shell, CMake, Make/Automake, YAML, TOML, XML, M4/Autoconf, DCL, Batch, Dockerfile, Emacs Lisp, JSON, Go, Rust, PHP, JavaScript/TypeScript/JSX/TSX, CSS/SCSS/Less). Go: `//go:build`, `//go:embed`, `//line` dan kode C di atas `import "C"` = kode (tanpanya program berubah). Rust: komentar dokumentasi `///` = komentar. PHP: HTML di luar `<?php` = kode (keluaran program), `?>` mengakhiri komentar baris. JSX: teks di dalam elemen = kode. Bahasa lain masih dibaca tokei, dan selisihnya dengan git dimasukkan ke kode supaya total tetap sama. Bahasa ditentukan dari nama file, lalu isinya (shebang, `.in` = bahasa file hasilnya, `.inc`, `.rc`, `.com`). Memo menyimpan hasil per aturan (`ver` = line_rules), jadi sumber dengan aturan 1 tidak terpengaruh.
 
 Uji: `histoloc-scanner verify-lines --repo <clone> [--files]` membandingkan setiap file dengan git. Pembagian kode/komentar diadu dengan alat bahasanya sendiri: clang `-dump-raw-tokens` (C), `tokenize` + `ast` Python 3.15, PPI (Perl), tree-sitter (shell, CMake, YAML, TOML, XML, Make, C++). Hasil 5 Des 2026, kondisi hari ini:
 
@@ -66,7 +66,20 @@ Uji: `histoloc-scanner verify-lines --repo <clone> [--files]` membandingkan seti
 | PostgreSQL | 7.768 dari 7.768 | C 2.633/2.635, Perl 420/420, Python 12/12 |
 | CPython | 5.796 dari 5.796 | C 1.161/1.161, Python 2.380/2.382 |
 
-Sumber yang memakai aturan 2: curl (5 Des 2026). Memindahkan sumber: set `line_rules = 2`, set snapshot-nya `pending`, churn pair-nya `pending`, lalu antre `sync_source`.
+Go, Rust, PHP, JavaScript/TypeScript dan CSS (5 Des 2026), diadu dengan go/parser, `token_get_all` PHP 8, Babel 7, tree-sitter (Rust, CSS, SCSS):
+
+| Repo | Bahasa | File sama persis |
+|---|---|---|
+| golang/go | Go | 12.285/12.295 (10 sisanya file uji yang sengaja tidak valid, tidak terbaca go/parser) |
+| laravel/go-framework | Go | 660/660 |
+| laravel/framework | PHP | 3.082/3.082 |
+| wordpress-develop | PHP, JavaScript, TypeScript, CSS | 3.939/3.939, 521/521, 4/4, 215/215 |
+| wordpress (rilis) | PHP, JavaScript (termasuk hasil minify), CSS, SCSS | 2.072/2.072, 723/723, 1.074/1.074, 149/157 (8 sisanya tidak terbaca penuh oleh tree-sitter; dicek manual) |
+| nakama | TypeScript, TSX, JavaScript | 1.390/1.390, 394/394, 31/31 |
+| koma | Rust, TypeScript, TSX | 1.020/1.020, 343/343, 262/262 |
+| laravel/rust-framework | Rust | 776/776 |
+
+Sumber yang memakai aturan 2: curl, PostgreSQL, CPython (5 Des 2026); Laravel (3 proyek), WordPress (2), Go, Rust, koma, nakama (6 Des 2026). Belum: Chromium, netra-kernel (menunggu pembaca Assembly). Memindahkan sumber: set `line_rules = 2`, set snapshot-nya `pending`, churn pair-nya `pending`, lalu antre `sync_source`.
 
 ## Churn (baris ditambahkan / dibuang)
 

@@ -48,6 +48,13 @@ enum Reader {
     Hash,
     Code, // a format without comments
     Text,
+    Go,
+    Rust,
+    Php,
+    Js,
+    Jsx,
+    Css,
+    Scss,
     Tokei(L),
 }
 
@@ -68,6 +75,13 @@ fn reader(l: L) -> Reader {
         L::Batch => Reader::Batch,
         L::Dockerfile => Reader::Hash,
         L::Json => Reader::Code,
+        L::Go => Reader::Go,
+        L::Rust => Reader::Rust,
+        L::Php => Reader::Php,
+        L::JavaScript | L::TypeScript => Reader::Js,
+        L::Jsx | L::Tsx => Reader::Jsx,
+        L::Css => Reader::Css,
+        L::Sass | L::Less => Reader::Scss,
         L::Markdown | L::Mdx | L::Text | L::ReStructuredText | L::AsciiDoc | L::Org | L::Djot => Reader::Text,
         _ => Reader::Tokei(l),
     }
@@ -198,6 +212,14 @@ fn read(r: Reader, d: &[u8]) -> Lines {
         }),
         Reader::Hash => by_line(&mut m, false, |l| l.starts_with(b"#")),
         Reader::Code => m.mark(0, d.len(), false),
+        Reader::Go => crate::langs::apply(&mut m, &crate::langs::go(d)),
+        Reader::Rust => crate::langs::apply(&mut m, &crate::langs::rust(d)),
+        Reader::Php => crate::langs::apply(&mut m, &crate::langs::php(d)),
+        // plain JavaScript may hold JSX too (WordPress, React projects)
+        Reader::Js => crate::langs::apply(&mut m, &crate::langs::js(d, false)),
+        Reader::Jsx => crate::langs::apply(&mut m, &crate::langs::js(d, true)),
+        Reader::Css => crate::langs::apply(&mut m, &crate::langs::css(d, false)),
+        Reader::Scss => crate::langs::apply(&mut m, &crate::langs::css(d, true)),
         Reader::Text => m.text(0, d.len()),
         Reader::Tokei(l) => {
             let (code, comment, blank) = crate::classify::count(l, d);
