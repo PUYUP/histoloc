@@ -702,7 +702,9 @@ impl Drop for CatFile {
 pub enum EntryKind {
     Blob,
     Tree,
-    Other, // symlink, submodule
+    Link,      // symbolic link: git counts the path it points to as a line
+    Submodule, // git counts "Subproject commit <sha>" as a line
+    Other,
 }
 
 #[derive(Clone, Debug)]
@@ -727,6 +729,8 @@ pub fn parse_tree(data: &[u8]) -> Result<Vec<Entry>> {
         let kind = match mode {
             b"40000" | b"040000" => EntryKind::Tree,
             b"100644" | b"100755" | b"100664" => EntryKind::Blob,
+            b"120000" => EntryKind::Link,
+            b"160000" => EntryKind::Submodule,
             _ => EntryKind::Other,
         };
         out.push(Entry { name, kind, oid });

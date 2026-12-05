@@ -46,6 +46,28 @@ Bahasa ditentukan dari nama file (tokei), kecuali `.inc`: PHP, Assembly, C++, da
 
 Kind: `src`, `tests`, `vendor`, `docs`, `examples`, `generated`. Aturan direktori terluar menang (`vendor/x/tests/a.php` → vendor). File `.md`/`.mdx` di luar direktori khusus = `docs` (README, changelog, halaman situs dokumentasi); kode di sekitarnya tetap `src`. Aturan ini diterapkan saat hasil dilaporkan, bukan di memo, jadi bisa diatur per source (`sources.markdown_docs`) tanpa menaikkan `VER`. Chromium masih `false`; cara mengaktifkannya ada di `006_markdown_docs.sql`. Konfigurasi per source: `path_prefixes`, `component_root`, `tag_pattern`, `tag_select` (`all|first_per_major|last_per_major`), `sample_daily`, `sample_since/until`, `max_tags`, `priority`, `markdown_docs`, `churn_since`.
 
+## Aturan baris 2: standar git (`sources.line_rules = 2`)
+
+Total baris sebuah proyek = hitungan git: `git diff --numstat --no-renames $(git hash-object -t tree /dev/null) HEAD`. Semua isi repo dihitung, bedanya hanya jenis barisnya. Aturan git (dicek di kode sumber git v2.56.1): semua baris teks dihitung sama, baris terakhir tanpa Enter tetap 1 baris, symlink dan submodule masing-masing 1 baris, file biner (byte NUL di 8.000 byte pertama) tidak punya baris. Satu penyimpangan: tanda di `.gitattributes` diabaikan, karena repo bisa memakainya untuk menyembunyikan file teks.
+
+Setiap baris tepat satu dari empat:
+- **kode**: ada sesuatu yang bukan spasi dan bukan komentar
+- **komentar**: baris yang tanpanya program tetap berjalan sama: komentar, dan di Python teks yang berdiri sendiri (docstring). Kode di dalam `#if 0` tetap kode.
+- **kosong**: hanya spasi
+- **teks**: isi file yang bukan program: Markdown, reStructuredText, teks biasa, data uji, file yang bahasanya tidak dikenal
+
+Pembaca per bahasa ada di `scanner/src/lines.rs` dan `scripts.rs` (C/C++/Objective-C, Python, Perl, shell, CMake, Make/Automake, YAML, TOML, XML, M4/Autoconf, DCL, Batch, Dockerfile, Emacs Lisp, JSON). Bahasa lain masih dibaca tokei, dan selisihnya dengan git dimasukkan ke kode supaya total tetap sama. Bahasa ditentukan dari nama file, lalu isinya (shebang, `.in` = bahasa file hasilnya, `.inc`, `.rc`, `.com`). Memo menyimpan hasil per aturan (`ver` = line_rules), jadi sumber dengan aturan 1 tidak terpengaruh.
+
+Uji: `histoloc-scanner verify-lines --repo <clone> [--files]` membandingkan setiap file dengan git. Pembagian kode/komentar diadu dengan alat bahasanya sendiri: clang `-dump-raw-tokens` (C), `tokenize` + `ast` Python 3.15, PPI (Perl), tree-sitter (shell, CMake, YAML, TOML, XML, Make, C++). Hasil 5 Des 2026, kondisi hari ini:
+
+| Repo | File sama dengan git | File sama persis dengan wasit |
+|---|---|---|
+| curl | 4.635 dari 4.635 | 1.398 dari 1.399 (satu file CMake tidak terbaca penuh oleh tree-sitter) |
+| PostgreSQL | 7.768 dari 7.768 | C 2.633/2.635, Perl 420/420, Python 12/12 |
+| CPython | 5.796 dari 5.796 | C 1.161/1.161, Python 2.380/2.382 |
+
+Sumber yang memakai aturan 2: curl (5 Des 2026). Memindahkan sumber: set `line_rules = 2`, set snapshot-nya `pending`, churn pair-nya `pending`, lalu antre `sync_source`.
+
 ## Churn (baris ditambahkan / dibuang)
 
 Untuk setiap source dengan `sources.churn = true` (bawaan; Chromium mati di pemasangan baru, lihat di bawah) disimpan **mirror blobless** (semua commit + tree, tanpa isi file; laravel/framework ±50 MB) di `/data/mirror`. Job `churn_source` (otomatis setelah setiap sync) menghitung tiga jenis pasangan:

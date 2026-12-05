@@ -53,7 +53,7 @@ func (s *Server) badge(c *gin.Context) {
 		maxAge = 3600
 		switch c.Query("metric") {
 		case "lines":
-			label, value = "total lines", share.Short(t.Latest.Code+t.Latest.Comment+t.Latest.Blank)
+			label, value = "total lines", share.Short(t.Latest.Code+t.Latest.Comment+t.Latest.Blank+t.Latest.Text)
 		case "growth":
 			label, value = "code in 30 days", "new"
 			if t, err = s.timelineResult(c.Request.Context(), slug); err == nil {

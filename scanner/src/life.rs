@@ -56,7 +56,7 @@ impl Scope {
 
 /// Is this a line people write as code? Data and documentation are not.
 pub fn is_code(path: &str) -> bool {
-    let (_, kind, lang) = churn::bucket_of(path, &[], true);
+    let (_, kind, lang) = churn::bucket_of(path, &[], true, 1);
     matches!(kind.as_str(), "src" | "tests")
         && !matches!(
             lang.as_str(),

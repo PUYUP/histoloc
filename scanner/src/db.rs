@@ -1,6 +1,6 @@
 //! Postgres-backed memo and job queue.
 
-use crate::classify::{Agg, Counts, VER};
+use crate::classify::{Agg, BlobCounts, Counts};
 use crate::git::Oid;
 use crate::scan::{BlobRow, Memo};
 use anyhow::Result;
@@ -14,6 +14,8 @@ pub fn connect(url: &str) -> Result<Client> {
 
 pub struct PgMemo<'a> {
     pub c: &'a mut Client,
+    /// version of the counting rules: the line rules of the source (classify::VER is 1)
+    pub ver: i32,
 }
 
 fn oid(v: &[u8]) -> Oid {
@@ -27,7 +29,7 @@ impl Memo for PgMemo<'_> {
         let shas: Vec<&[u8]> = oids.iter().map(|o| o.as_slice()).collect();
         let rows = self.c.query(
             "SELECT sha, stats FROM tree_stats WHERE ver = $1 AND sha = ANY($2)",
-            &[&VER, &shas],
+            &[&self.ver, &shas],
         )?;
         Ok(rows
             .into_iter()
@@ -39,14 +41,14 @@ impl Memo for PgMemo<'_> {
             .collect())
     }
 
-    fn known_blobs(&mut self, keys: &[(Oid, String)]) -> Result<HashMap<(Oid, String), Counts>> {
+    fn known_blobs(&mut self, keys: &[(Oid, String)]) -> Result<BlobCounts<Oid>> {
         let shas: Vec<&[u8]> = keys.iter().map(|k| k.0.as_slice()).collect();
         let langs: Vec<&str> = keys.iter().map(|k| k.1.as_str()).collect();
         let rows = self.c.query(
-            "SELECT b.sha, b.language, b.code, b.comment, b.blank
+            "SELECT b.sha, b.language, b.code, b.comment, b.blank, b.text, COALESCE(b.detected, b.language)
                FROM unnest($1::bytea[], $2::text[]) AS q(sha, language)
                JOIN blob_stats b ON b.sha = q.sha AND b.language = q.language AND b.ver = $3",
-            &[&shas, &langs, &VER],
+            &[&shas, &langs, &self.ver],
         )?;
         Ok(rows
             .into_iter()
@@ -54,7 +56,7 @@ impl Memo for PgMemo<'_> {
                 let sha: Vec<u8> = r.get(0);
                 (
                     (oid(&sha), r.get::<_, String>(1)),
-                    Counts { files: 1, code: r.get(2), comment: r.get(3), blank: r.get(4) },
+                    (r.get(6), Counts { files: 1, code: r.get(2), comment: r.get(3), blank: r.get(4), text: r.get(5) }),
                 )
             })
             .collect())
@@ -68,14 +70,17 @@ impl Memo for PgMemo<'_> {
             let comment: Vec<i64> = chunk.iter().map(|r| r.counts.comment).collect();
             let blank: Vec<i64> = chunk.iter().map(|r| r.counts.blank).collect();
             let bytes: Vec<i64> = chunk.iter().map(|r| r.bytes).collect();
+            let text: Vec<i64> = chunk.iter().map(|r| r.counts.text).collect();
+            // the language is kept only where the key does not already say it
+            let detected: Vec<Option<&str>> = chunk.iter().map(|r| Some(r.detected.as_str()).filter(|d| *d != r.lang)).collect();
             self.c.execute(
-                "INSERT INTO blob_stats (sha, language, ver, code, comment, blank, bytes)
-                 SELECT s, l, $7, c, cm, b, by
-                   FROM unnest($1::bytea[], $2::text[], $3::int8[], $4::int8[], $5::int8[], $6::int8[])
-                        AS t(s, l, c, cm, b, by)
+                "INSERT INTO blob_stats (sha, language, ver, code, comment, blank, bytes, text, detected)
+                 SELECT s, l, $7, c, cm, b, by, t, d
+                   FROM unnest($1::bytea[], $2::text[], $3::int8[], $4::int8[], $5::int8[], $6::int8[], $8::int8[], $9::text[])
+                        AS t(s, l, c, cm, b, by, t, d)
                   ORDER BY s, l
                  ON CONFLICT DO NOTHING",
-                &[&shas, &langs, &code, &comment, &blank, &bytes, &VER],
+                &[&shas, &langs, &code, &comment, &blank, &bytes, &self.ver, &text, &detected],
             )?;
         }
         Ok(())
@@ -89,7 +94,7 @@ impl Memo for PgMemo<'_> {
              SELECT s, $3, j FROM unnest($1::bytea[], $2::jsonb[]) AS t(s, j)
               ORDER BY s
              ON CONFLICT DO NOTHING",
-            &[&shas, &stats, &VER],
+            &[&shas, &stats, &self.ver],
         )?;
         Ok(())
     }
@@ -255,10 +260,10 @@ mod tests {
                         let trees: Vec<_> = oids.iter().map(|o| (*o, Agg::default())).collect();
                         let blobs: Vec<_> = oids
                             .iter()
-                            .map(|o| BlobRow { oid: *o, lang: "Rust".into(), counts: Counts::default(), bytes: 0 })
+                            .map(|o| BlobRow { oid: *o, lang: "Rust".into(), detected: "Rust".into(), counts: Counts::default(), bytes: 0 })
                             .collect();
                         let diffs: Vec<_> = oids.iter().map(|o| ((*o, *o), (1, 1))).collect();
-                        let mut memo = PgMemo { c: &mut c };
+                        let mut memo = PgMemo { c: &mut c, ver: 1 };
                         // collect errors instead of panicking, or the other thread hangs on the barrier
                         barrier.wait();
                         errors.extend(memo.put_trees(&trees).err().map(|e| format!("trees: {e:#}")));

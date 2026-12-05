@@ -5,7 +5,9 @@ mod git;
 mod identity;
 mod jobs;
 mod life;
+mod lines;
 mod scan;
+mod scripts;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -78,6 +80,9 @@ enum Cmd {
         /// Print the result as JSON (one object per rev)
         #[arg(long)]
         json: bool,
+        /// Line rules: 1 = languages by name, tokei; 2 = every file as git counts it
+        #[arg(long, default_value_t = 1)]
+        rules: i32,
     },
     /// Golden test: rescan snapshots already in the DB in batch mode with a fresh in-memory
     /// memo (independent recount) and require identical stats. Read-only.
@@ -116,6 +121,17 @@ enum Cmd {
         /// as for repositories with more than 100,000 commits: source and test files only
         #[arg(long)]
         lean: bool,
+    },
+    /// Golden test for the totals: every file of a commit must have as many lines as git counts
+    VerifyLines {
+        /// a local clone with the files of the commit
+        #[arg(long)]
+        repo: PathBuf,
+        #[arg(long, default_value = "HEAD")]
+        rev: String,
+        /// Print every file: path, language, code, comment, blank, text, lines by git
+        #[arg(long)]
+        files: bool,
     },
     /// PoC: list remote refs and count tags matching a pattern (no download)
     Refs {
@@ -183,9 +199,10 @@ fn main() -> Result<()> {
             eprintln!("worker stopped: {msg}");
             std::process::exit(1);
         }
-        Cmd::Measure { common, url, revs, prefixes, component_root, keep, json } => {
+        Cmd::Measure { common, url, revs, prefixes, component_root, keep, json, rules } => {
             init_threads(common.threads);
             let mut o = opts(&common);
+            o.rules = rules;
             if !prefixes.is_empty() {
                 o.path_prefixes = prefixes;
             }
@@ -205,6 +222,7 @@ fn main() -> Result<()> {
             verify(&common, &database_url, source_id, limit, batch)
         }
         Cmd::VerifyDiff { common, url, branch, limit } => verify_diff(&common, &url, &branch, limit),
+        Cmd::VerifyLines { repo, rev, files } => verify_lines(&repo, &rev, files),
         Cmd::VerifyLife { repo, branch, files, lean } => {
             let t = std::time::Instant::now();
             let repo = git::Scratch::open(&repo);
@@ -277,7 +295,7 @@ fn report(rev: &str, r: &scan::ScanResult, json: bool) {
             "commit": git::hex(&r.commit),
             "committed_at": r.committed_at,
             "prefix": r.prefix_used,
-            "total": {"files": total.files, "code": total.code, "comment": total.comment, "blank": total.blank},
+            "total": {"files": total.files, "code": total.code, "comment": total.comment, "blank": total.blank, "text": total.text},
             "metrics": r.metrics,
             "languages": top(&by_lang, 15).iter().map(|(k, c)| serde_json::json!([k, c.files, c.code, c.comment, c.blank])).collect::<Vec<_>>(),
             "kinds": top(&by_kind, 10).iter().map(|(k, c)| serde_json::json!([k, c.files, c.code])).collect::<Vec<_>>(),
@@ -334,13 +352,14 @@ fn report(rev: &str, r: &scan::ScanResult, json: bool) {
 fn verify(common: &Common, database_url: &str, source_id: i64, limit: i64, batch: usize) -> Result<()> {
     let mut c = db::connect(database_url)?;
     let src = c.query_one(
-        "SELECT s.path_prefixes, s.component_root, r.url, s.markdown_docs FROM sources s JOIN repos r ON r.id = s.repo_id WHERE s.id = $1",
+        "SELECT s.path_prefixes, s.component_root, r.url, s.markdown_docs, s.line_rules FROM sources s JOIN repos r ON r.id = s.repo_id WHERE s.id = $1",
         &[&source_id],
     )?;
     let mut o = opts(common);
     o.path_prefixes = src.get(0);
     o.component_root = src.get(1);
     o.markdown_docs = src.get(3);
+    o.rules = src.get(4);
     let url: String = src.get(2);
     // baseline = snapshots scanned one at a time (no batch_size in metrics), not copies
     let snaps = c.query(
@@ -377,12 +396,12 @@ fn verify(common: &Common, database_url: &str, source_id: i64, limit: i64, batch
             };
             let mut want: HashMap<(String, String, String), classify::Counts> = HashMap::new();
             for r in c.query(
-                "SELECT component, kind, language, files, code, comment, blank FROM snapshot_stats WHERE snapshot_id = $1",
+                "SELECT component, kind, language, files, code, comment, blank, text FROM snapshot_stats WHERE snapshot_id = $1",
                 &[&id],
             )? {
                 want.insert(
                     (r.get(0), r.get(1), r.get(2)),
-                    classify::Counts { files: r.get(3), code: r.get(4), comment: r.get(5), blank: r.get(6) },
+                    classify::Counts { files: r.get(3), code: r.get(4), comment: r.get(5), blank: r.get(6), text: r.get(7) },
                 );
             }
             if want == res.stats {
@@ -458,6 +477,53 @@ fn verify_diff(common: &Common, url: &str, branch: &str, limit: usize) -> Result
     }
     println!("\n{same} identical, {diff} different out of {}", pairs.len());
     if diff > 0 {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+/// Lines per file of a commit, ours against `git diff --numstat` from the empty tree. Attributes are
+/// switched off: a repository may use them to hide text files from its diffs.
+fn verify_lines(dir: &std::path::Path, rev: &str, files: bool) -> Result<()> {
+    const EMPTY: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+    let git = |args: &[&str]| -> Result<Vec<u8>> {
+        let o = std::process::Command::new("git").arg("-C").arg(dir).arg(format!("--attr-source={EMPTY}")).args(args).output()?;
+        anyhow::ensure!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        Ok(o.stdout)
+    };
+    let mut want: HashMap<String, Option<i64>> = HashMap::new(); // None = binary
+    for l in git(&["diff", "--numstat", "--no-renames", "-z", EMPTY, rev])?.split(|b| *b == 0).filter(|l| !l.is_empty()) {
+        let l = String::from_utf8_lossy(l);
+        let f: Vec<&str> = l.splitn(3, '\t').collect();
+        want.insert(f[2].to_string(), f[0].parse().ok());
+    }
+    let repo = git::Scratch::open(dir);
+    let mut cat = repo.cat_file()?;
+    let (mut n, mut bad, mut binary) = (0, 0, 0);
+    let mut sum = [0i64; 5]; // code, comment, blank, text, git
+    for l in git(&["ls-tree", "-r", "-z", rev])?.split(|b| *b == 0).filter(|l| !l.is_empty()) {
+        let l = String::from_utf8_lossy(l);
+        let (meta, path) = l.split_once('\t').unwrap_or_default();
+        let m: Vec<&str> = meta.split(' ').collect();
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let (lang, c) = match m[0] {
+            "120000" | "160000" => ("Link".to_string(), lines::Lines { text: 1, ..Default::default() }), // symbolic link, submodule
+            _ => lines::count(name, &cat.must(&git::oid_from_hex(m[2])?)?.data),
+        };
+        let git_lines = want.get(path).copied().flatten();
+        binary += (want.get(path) == Some(&None)) as i32;
+        n += 1;
+        let ours = c.total();
+        for (s, v) in sum.iter_mut().zip([c.code, c.comment, c.blank, c.text, git_lines.unwrap_or(0)]) {
+            *s += v;
+        }
+        bad += (ours != git_lines.unwrap_or(0)) as i32;
+        if files {
+            println!("{path}\t{lang}\t{}\t{}\t{}\t{}\t{}", c.code, c.comment, c.blank, c.text, git_lines.map_or("binary".into(), |x| x.to_string()));
+        }
+    }
+    eprintln!("{n} files ({binary} binary): code {} + comment {} + blank {} + text {} = {}, git {}, {bad} file(s) differ", sum[0], sum[1], sum[2], sum[3], sum[..4].iter().sum::<i64>(), sum[4]);
+    if bad > 0 {
         std::process::exit(1);
     }
     Ok(())

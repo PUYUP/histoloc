@@ -86,6 +86,7 @@ type Totals struct {
 	Code    int64 `json:"code"`
 	Comment int64 `json:"comment"`
 	Blank   int64 `json:"blank"`
+	Text    int64 `json:"text"` // lines of files that are no program (line rules 2)
 }
 
 type ProjectSummary struct {
@@ -122,7 +123,8 @@ SELECT p.id, p.slug, p.name, p.description, p.curated,
        (SELECT count(*) FROM snapshots sn JOIN sources so ON so.id = sn.source_id WHERE so.project_id = p.id),
        (SELECT count(*) FROM snapshots sn JOIN sources so ON so.id = sn.source_id WHERE so.project_id = p.id AND sn.status = 'done'),
        (SELECT max(l.committed_at) FROM latest l WHERE l.project_id = p.id),
-       COALESCE(sum(st.files), 0), COALESCE(sum(st.code), 0), COALESCE(sum(st.comment), 0), COALESCE(sum(st.blank), 0)
+       COALESCE(sum(st.files), 0), COALESCE(sum(st.code), 0), COALESCE(sum(st.comment), 0), COALESCE(sum(st.blank), 0),
+       COALESCE(sum(st.text), 0)
   FROM projects p
   LEFT JOIN latest l ON l.project_id = p.id
   LEFT JOIN snapshot_stats st ON st.snapshot_id = l.id
@@ -135,7 +137,7 @@ SELECT p.id, p.slug, p.name, p.description, p.curated,
 	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (ProjectSummary, error) {
 		var p ProjectSummary
 		err := r.Scan(&p.ID, &p.Slug, &p.Name, &p.Description, &p.Curated, &p.Snapshots, &p.Done,
-			&p.LatestAt, &p.Latest.Files, &p.Latest.Code, &p.Latest.Comment, &p.Latest.Blank)
+			&p.LatestAt, &p.Latest.Files, &p.Latest.Code, &p.Latest.Comment, &p.Latest.Blank, &p.Latest.Text)
 		return p, err
 	})
 }
@@ -244,8 +246,8 @@ SELECT sn.id, so.series, sn.kind, sn.ref_name, sn.committed_at, sn.v_major, sn.p
   FROM snapshots sn
   JOIN sources so ON so.id = sn.source_id
   LEFT JOIN LATERAL (
-        SELECT COALESCE(jsonb_object_agg(kind, jsonb_build_array(files, code, comment, blank)), '{}') by_kind
-          FROM (SELECT kind, sum(files) files, sum(code) code, sum(comment) comment, sum(blank) blank
+        SELECT COALESCE(jsonb_object_agg(kind, jsonb_build_array(files, code, comment, blank, text)), '{}') by_kind
+          FROM (SELECT kind, sum(files) files, sum(code) code, sum(comment) comment, sum(blank) blank, sum(text) text
                   FROM snapshot_stats WHERE snapshot_id = sn.id GROUP BY kind) x) k ON true
   LEFT JOIN LATERAL (
         SELECT COALESCE(sum(cs.lines_added), 0)::bigint added, COALESCE(sum(cs.lines_removed), 0)::bigint removed,
@@ -267,13 +269,13 @@ SELECT sn.id, so.series, sn.kind, sn.ref_name, sn.committed_at, sn.v_major, sn.p
 			&p.Added, &p.Removed, &p.BaseRef); err != nil {
 			return p, err
 		}
-		var m map[string][4]int64
+		var m map[string][5]int64
 		if err := json.Unmarshal(raw, &m); err != nil {
 			return p, err
 		}
 		p.ByKind = make(map[string]Totals, len(m))
 		for k, v := range m {
-			p.ByKind[k] = Totals{Files: v[0], Code: v[1], Comment: v[2], Blank: v[3]}
+			p.ByKind[k] = Totals{Files: v[0], Code: v[1], Comment: v[2], Blank: v[3], Text: v[4]}
 		}
 		return p, nil
 	})
@@ -299,6 +301,7 @@ type ChurnRow struct {
 	NetCode       int64  `json:"net_code"`
 	NetComment    int64  `json:"net_comment"`
 	NetBlank      int64  `json:"net_blank"`
+	NetText       int64  `json:"net_text"`
 }
 
 // ChurnSection compares a snapshot with one base: "prev" (previous day/version) or "major".
@@ -329,14 +332,14 @@ SELECT sn.id, so.series, sn.kind, sn.ref_name, sn.committed_at, sn.v_major, sn.p
 		return nil, err
 	}
 	sn.Commit = fmt.Sprintf("%x", sha)
-	rows, err := s.DB.Query(ctx, `SELECT component, kind, language, files, code, comment, blank
+	rows, err := s.DB.Query(ctx, `SELECT component, kind, language, files, code, comment, blank, text
 		FROM snapshot_stats WHERE snapshot_id = $1 ORDER BY code DESC`, id)
 	if err != nil {
 		return nil, err
 	}
 	sn.Stats, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (StatRow, error) {
 		var x StatRow
-		err := r.Scan(&x.Component, &x.Kind, &x.Language, &x.Files, &x.Code, &x.Comment, &x.Blank)
+		err := r.Scan(&x.Component, &x.Kind, &x.Language, &x.Files, &x.Code, &x.Comment, &x.Blank, &x.Text)
 		return x, err
 	})
 	if err != nil {
@@ -345,7 +348,7 @@ SELECT sn.id, so.series, sn.kind, sn.ref_name, sn.committed_at, sn.v_major, sn.p
 	crows, err := s.DB.Query(ctx, `
 SELECT cp.kind, b.id, b.ref_name, cs.component, cs.kind, cs.language,
        cs.files_added, cs.files_removed, cs.files_modified, cs.files_moved,
-       cs.lines_added, cs.lines_removed, cs.net_code, cs.net_comment, cs.net_blank
+       cs.lines_added, cs.lines_removed, cs.net_code, cs.net_comment, cs.net_blank, cs.net_text
   FROM churn_pairs cp
   JOIN snapshots sn ON sn.id = cp.snapshot_id AND sn.commit_sha = cp.new_sha
   LEFT JOIN snapshots b ON b.id = cp.base_snapshot_id
@@ -362,9 +365,9 @@ SELECT cp.kind, b.id, b.ref_name, cs.component, cs.kind, cs.language,
 		var kind string
 		var baseID *int64
 		var baseRef, comp, k, lang *string
-		var v [9]*int64
+		var v [10]*int64
 		if err := crows.Scan(&kind, &baseID, &baseRef, &comp, &k, &lang,
-			&v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7], &v[8]); err != nil {
+			&v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7], &v[8], &v[9]); err != nil {
 			return nil, err
 		}
 		i, ok := idx[kind]
@@ -385,7 +388,7 @@ SELECT cp.kind, b.id, b.ref_name, cs.component, cs.kind, cs.language,
 		sn.Churn[i].Rows = append(sn.Churn[i].Rows, ChurnRow{
 			Component: *comp, Kind: *k, Language: *lang,
 			FilesAdded: n(v[0]), FilesRemoved: n(v[1]), FilesModified: n(v[2]), FilesMoved: n(v[3]),
-			LinesAdded: n(v[4]), LinesRemoved: n(v[5]), NetCode: n(v[6]), NetComment: n(v[7]), NetBlank: n(v[8]),
+			LinesAdded: n(v[4]), LinesRemoved: n(v[5]), NetCode: n(v[6]), NetComment: n(v[7]), NetBlank: n(v[8]), NetText: n(v[9]),
 		})
 	}
 	return &sn, crows.Err()

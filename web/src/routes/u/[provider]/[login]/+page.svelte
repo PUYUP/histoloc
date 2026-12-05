@@ -79,7 +79,7 @@
           <tr>
             <td><a href="/p/{p.slug}">{p.slug}</a></td>
             <td class="num">{num(p.latest.code)}</td>
-            <td class="num">{num(p.latest.code + p.latest.comment + p.latest.blank)}</td>
+            <td class="num">{num(p.latest.code + p.latest.comment + p.latest.blank + (p.latest.text ?? 0))}</td>
             <td class="num">{num(p.latest.files)}</td>
             <td class="num">{num(p.done)} / {num(p.snapshots)}</td>
             <td class="nowrap">{day(p.submitted_at)}</td>

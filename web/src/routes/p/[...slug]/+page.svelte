@@ -298,6 +298,8 @@
   let heads = $derived(points.filter((p) => p.kind === 'head'));
   let today = $derived(heads.length ? heads : points.slice(-1));
   let latest = $derived(today.length ? { by_kind: addKinds(today) } : null);
+  // counted by line rules 2: every file as git counts it, with text lines apart
+  let hasText = $derived(latest ? sumKinds(latest.by_kind, 'text') > 0 : false);
   let todayText = $derived(today.length > 1 ? ` · ${today.map((p) => p.series).sort().join(' + ')}` : '');
 </script>
 
@@ -329,8 +331,14 @@
   {#if latest}
     <div class="tiles">
       <div class="card tile"><div class="muted">Code today</div><div class="big">{num(sumKinds(latest.by_kind, 'code'))}</div><div class="muted small">without comments and blank lines{todayText}</div></div>
-      <div class="card tile"><div class="muted">Total lines</div><div class="big">{num(sumKinds(latest.by_kind, 'lines'))}</div><div class="muted small">code + comments + blank lines</div></div>
-      <div class="card tile"><div class="muted">Comments</div><div class="big">{num(sumKinds(latest.by_kind, 'comment'))}</div><div class="muted small">including Markdown text</div></div>
+      {#if hasText}
+        <div class="card tile"><div class="muted">Total lines</div><div class="big">{num(sumKinds(latest.by_kind, 'lines'))}</div><div class="muted small">every line as git counts it: code + comments + blank + text</div></div>
+        <div class="card tile"><div class="muted">Comments</div><div class="big">{num(sumKinds(latest.by_kind, 'comment'))}</div><div class="muted small">lines the program runs the same without</div></div>
+        <div class="card tile"><div class="muted">Text</div><div class="big">{num(sumKinds(latest.by_kind, 'text'))}</div><div class="muted small">documentation, data and other files that are no program</div></div>
+      {:else}
+        <div class="card tile"><div class="muted">Total lines</div><div class="big">{num(sumKinds(latest.by_kind, 'lines'))}</div><div class="muted small">code + comments + blank lines</div></div>
+        <div class="card tile"><div class="muted">Comments</div><div class="big">{num(sumKinds(latest.by_kind, 'comment'))}</div><div class="muted small">including Markdown text</div></div>
+      {/if}
       <div class="card tile"><div class="muted">Docs</div><div class="big">{num(sumKinds(latest.by_kind, 'lines', new Set(['docs'])))}</div><div class="muted small">all lines, including Markdown files</div></div>
       <div class="card tile"><div class="muted">Files</div><div class="big">{num(sumKinds(latest.by_kind, 'files'))}</div></div>
       <div class="card tile"><div class="muted">Snapshots</div><div class="big">{num(points.length)}</div></div>
@@ -340,7 +348,7 @@
   <div class="card">
     <div class="controls">
       <div class="seg" role="group" aria-label="metric">
-        {#each [['code', 'Code'], ['lines', 'Total lines'], ['comment', 'Comments'], ['blank', 'Blank'], ['files', 'Files']] as [m, l]}
+        {#each [['code', 'Code'], ['lines', 'Total lines'], ['comment', 'Comments'], ['blank', 'Blank'], ...(hasText ? [['text', 'Text']] : []), ['files', 'Files']] as [m, l]}
           <button class:on={metric === m} onclick={() => (metric = m)}>{l}</button>
         {/each}
       </div>

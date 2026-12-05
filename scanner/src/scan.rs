@@ -10,7 +10,7 @@
 //! Batching changes transport only: step 5 reads each snapshot's own tree, and the
 //! memo is keyed by content sha, so results are identical to scanning one by one.
 
-use crate::classify::{self, Agg, Counts, UNKNOWN_LANG};
+use crate::classify::{self, Agg, BlobCounts, Counts, UNKNOWN_LANG};
 use crate::git::{self, CatFile, Entry, EntryKind, Oid, Scratch};
 use anyhow::{anyhow, bail, Result};
 use rayon::prelude::*;
@@ -20,14 +20,15 @@ use std::time::Instant;
 
 pub struct BlobRow {
     pub oid: Oid,
-    pub lang: String,
-    pub counts: Counts, // files is always 1
+    pub lang: String,     // key it is kept under
+    pub detected: String, // language
+    pub counts: Counts,   // files is always 1
     pub bytes: i64,
 }
 
 pub trait Memo {
     fn known_trees(&mut self, oids: &[Oid]) -> Result<HashMap<Oid, Agg>>;
-    fn known_blobs(&mut self, keys: &[(Oid, String)]) -> Result<HashMap<(Oid, String), Counts>>;
+    fn known_blobs(&mut self, keys: &[(Oid, String)]) -> Result<BlobCounts<Oid>>;
     fn put_blobs(&mut self, rows: &[BlobRow]) -> Result<()>;
     fn put_trees(&mut self, rows: &[(Oid, Agg)]) -> Result<()>;
 }
@@ -35,7 +36,7 @@ pub trait Memo {
 #[derive(Default)]
 pub struct MemMemo {
     trees: HashMap<Oid, Agg>,
-    blobs: HashMap<(Oid, String), Counts>,
+    blobs: BlobCounts<Oid>,
     diffs: HashMap<(Oid, Oid), (i64, i64)>,
 }
 
@@ -53,12 +54,12 @@ impl Memo for MemMemo {
     fn known_trees(&mut self, oids: &[Oid]) -> Result<HashMap<Oid, Agg>> {
         Ok(oids.iter().filter_map(|o| self.trees.get(o).map(|a| (*o, a.clone()))).collect())
     }
-    fn known_blobs(&mut self, keys: &[(Oid, String)]) -> Result<HashMap<(Oid, String), Counts>> {
-        Ok(keys.iter().filter_map(|k| self.blobs.get(k).map(|c| (k.clone(), *c))).collect())
+    fn known_blobs(&mut self, keys: &[(Oid, String)]) -> Result<BlobCounts<Oid>> {
+        Ok(keys.iter().filter_map(|k| self.blobs.get(k).map(|c| (k.clone(), c.clone()))).collect())
     }
     fn put_blobs(&mut self, rows: &[BlobRow]) -> Result<()> {
         for r in rows {
-            self.blobs.insert((r.oid, r.lang.clone()), r.counts);
+            self.blobs.insert((r.oid, r.lang.clone()), (r.detected.clone(), r.counts));
         }
         Ok(())
     }
@@ -79,6 +80,8 @@ pub struct ScanOpts {
     pub fetch_batch: usize,
     pub max_blob_bytes: usize,
     pub read_batch_bytes: usize,
+    /// 1: languages known by name, lines of tokei. 2: every file as git counts it (`lines`).
+    pub rules: i32,
 }
 
 impl Default for ScanOpts {
@@ -90,6 +93,7 @@ impl Default for ScanOpts {
             fetch_batch: 20_000,
             max_blob_bytes: 5 << 20,
             read_batch_bytes: 64 << 20,
+            rules: 1,
         }
     }
 }
@@ -245,25 +249,20 @@ pub fn scan_batch(
     progress(format!("trees: {} new, {} memo hits", m.trees_new, m.trees_memo_hits));
 
     // 3. blobs
-    let mut lang_types: HashMap<String, tokei::LanguageType> = HashMap::new();
+    let rules = opts.rules;
     let mut needs: Vec<(Oid, String)> = entries
         .values()
         .flatten()
-        .filter(|e| e.kind == EntryKind::Blob)
-        .filter_map(|e| {
-            classify::lang_key(&e.name).map(|(lt, n)| {
-                lang_types.insert(n.clone(), lt);
-                (e.oid, n)
-            })
-        })
+        .filter(|e| counted(e.kind, rules))
+        .filter_map(|e| classify::blob_key(rules, &e.name).map(|k| (e.oid, k)))
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
     needs.sort();
     m.blobs_needed = needs.len();
-    let mut blob_known: HashMap<(Oid, String), Counts> = HashMap::new();
+    let mut blob_known: BlobCounts<Oid> = HashMap::new();
     for chunk in needs.chunks(5000) {
-        blob_known.extend(memo.known_blobs(&classify::stored_keys(chunk))?);
+        blob_known.extend(memo.known_blobs(&classify::stored_keys(rules, chunk))?);
     }
     m.blobs_memo_hits = blob_known.len();
     // one oid may be needed under several languages (same content, different extension)
@@ -276,7 +275,6 @@ pub fn scan_batch(
     let total_missing = oids.len();
     progress(format!("blobs: {} needed, {} memo hits, {} to fetch", m.blobs_needed, m.blobs_memo_hits, total_missing));
 
-    let lang_types = &lang_types;
     for (i, chunk) in oids.chunks(opts.fetch_batch.max(1)).enumerate() {
         let packs_before = scratch.pack_files();
         let t = Instant::now();
@@ -292,10 +290,9 @@ pub fn scan_batch(
                 .par_iter()
                 .flat_map_iter(|(o, data)| {
                     let langs = by_oid.get(o).cloned().unwrap_or_default();
-                    let large = data.len() > opts.max_blob_bytes;
                     langs.into_iter().map(move |l| {
-                        let (l, (code, comment, blank)) = classify::count_key(&l, lang_types[&l], data, large);
-                        BlobRow { oid: *o, lang: l, counts: Counts { files: 1, code, comment, blank }, bytes: data.len() as i64 }
+                        let (lang, detected, counts) = classify::count_blob(rules, &l, data, opts.max_blob_bytes);
+                        BlobRow { oid: *o, lang, detected, counts, bytes: data.len() as i64 }
                     })
                 })
                 .collect();
@@ -303,7 +300,7 @@ pub fn scan_batch(
             m.count_ms += t.elapsed().as_millis();
             memo.put_blobs(&rows)?;
             for r in rows {
-                blob_known.insert((r.oid, r.lang), r.counts);
+                blob_known.insert((r.oid, r.lang), (r.detected, r.counts));
             }
             pending.clear();
             Ok(())
@@ -336,7 +333,7 @@ pub fn scan_batch(
     let t = Instant::now();
     let mut computed: HashMap<Oid, Agg> = HashMap::new();
     for r in &roots {
-        tree_agg(r, &entries, &known, &mut computed, &blob_known)?;
+        tree_agg(r, &entries, &known, &mut computed, &blob_known, rules)?;
     }
     let new_trees: Vec<(Oid, Agg)> = computed
         .iter()
@@ -350,7 +347,7 @@ pub fn scan_batch(
     m.total_ms = t_start.elapsed().as_millis();
 
     // 5. per snapshot, each from its own root
-    let ctx = AggCtx { comp_segs: &comp_segs, markdown_docs: opts.markdown_docs, entries: &entries, known: &known, computed: &computed, blobs: &blob_known };
+    let ctx = AggCtx { rules, comp_segs: &comp_segs, markdown_docs: opts.markdown_docs, entries: &entries, known: &known, computed: &computed, blobs: &blob_known };
     let mut out = Vec::with_capacity(snaps.len());
     for s in snaps {
         out.push(s.and_then(|s| {
@@ -370,11 +367,23 @@ pub fn scan_batch(
     Ok(out)
 }
 
-fn blob_counts(e: &Entry, blobs: &HashMap<(Oid, String), Counts>) -> Result<(String, Counts)> {
-    Ok(match classify::lang_key(&e.name) {
-        Some((_, l)) => classify::find(blobs, &e.oid, &l).ok_or_else(|| anyhow!("blob {} not counted", git::hex(&e.oid)))?,
+/// Entries whose content is counted.
+fn counted(k: EntryKind, rules: i32) -> bool {
+    k == EntryKind::Blob || rules >= 2 && k == EntryKind::Link
+}
+
+/// Language and lines of a file entry; None for what is no file (trees, and with rules 1 links).
+fn blob_counts(e: &Entry, blobs: &BlobCounts<Oid>, rules: i32) -> Result<Option<(String, Counts)>> {
+    if rules >= 2 && e.kind == EntryKind::Submodule {
+        return Ok(Some(("Submodule".into(), Counts { files: 1, text: 1, ..Default::default() })));
+    }
+    if !counted(e.kind, rules) {
+        return Ok(None);
+    }
+    Ok(Some(match classify::blob_key(rules, &e.name) {
+        Some(l) => classify::find(blobs, &e.oid, &l).ok_or_else(|| anyhow!("blob {} not counted", git::hex(&e.oid)))?,
         None => (UNKNOWN_LANG.to_string(), Counts { files: 1, ..Default::default() }),
-    })
+    }))
 }
 
 fn tree_agg(
@@ -382,7 +391,8 @@ fn tree_agg(
     entries: &HashMap<Oid, Vec<Entry>>,
     known: &HashMap<Oid, Agg>,
     computed: &mut HashMap<Oid, Agg>,
-    blobs: &HashMap<(Oid, String), Counts>,
+    blobs: &BlobCounts<Oid>,
+    rules: i32,
 ) -> Result<Agg> {
     if let Some(a) = computed.get(o) {
         return Ok(a.clone());
@@ -393,15 +403,15 @@ fn tree_agg(
     let mut agg = Agg::default();
     for e in es {
         match e.kind {
-            EntryKind::Blob => {
-                let (l, c) = blob_counts(e, blobs)?;
-                agg.add(&l, classify::file_kind(&e.name).unwrap_or("src"), &c);
-            }
             EntryKind::Tree => {
-                let child = tree_agg(&e.oid, entries, known, computed, blobs)?;
+                let child = tree_agg(&e.oid, entries, known, computed, blobs, rules)?;
                 agg.merge(&child, classify::dir_kind(&e.name));
             }
-            EntryKind::Other => {}
+            _ => {
+                if let Some((l, c)) = blob_counts(e, blobs, rules)? {
+                    agg.add(&l, classify::file_kind(&e.name).unwrap_or("src"), &c);
+                }
+            }
         }
     }
     computed.insert(*o, agg.clone());
@@ -409,12 +419,13 @@ fn tree_agg(
 }
 
 struct AggCtx<'a> {
+    rules: i32,
     comp_segs: &'a [String],
     markdown_docs: bool,
     entries: &'a HashMap<Oid, Vec<Entry>>,
     known: &'a HashMap<Oid, Agg>,
     computed: &'a HashMap<Oid, Agg>,
-    blobs: &'a HashMap<(Oid, String), Counts>,
+    blobs: &'a BlobCounts<Oid>,
 }
 
 /// Split one snapshot into components below `component_root`.
@@ -439,20 +450,6 @@ fn aggregate(ctx: &AggCtx, cat: &mut CatFile, start: Oid) -> Result<HashMap<Stat
         let at_components = level >= segs.len();
         for e in &es {
             match e.kind {
-                EntryKind::Blob => {
-                    // files directly in component_root -> "(root)"; beside the path to it -> "(<dir> files)"
-                    let comp = if at_components {
-                        "(root)".to_string()
-                    } else if level == 0 {
-                        "(top-level files)".to_string()
-                    } else {
-                        format!("({} files)", segs[..level].join("/"))
-                    };
-                    let kind = inherited.or(classify::file_kind(&e.name)).unwrap_or("src");
-                    let (l, c) = blob_counts(e, ctx.blobs)?;
-                    let kind = classify::report_kind(kind, &l, ctx.markdown_docs);
-                    stats.entry((comp, kind.to_string(), l)).or_default().add(&c);
-                }
                 EntryKind::Tree => {
                     let ov = inherited.or(classify::dir_kind(&e.name));
                     if at_components {
@@ -465,7 +462,20 @@ fn aggregate(ctx: &AggCtx, cat: &mut CatFile, start: Oid) -> Result<HashMap<Stat
                         add_agg(&mut stats, &format!("({path})"), agg_of(&e.oid)?, ov);
                     }
                 }
-                EntryKind::Other => {}
+                _ => {
+                    let Some((l, c)) = blob_counts(e, ctx.blobs, ctx.rules)? else { continue };
+                    // files directly in component_root -> "(root)"; beside the path to it -> "(<dir> files)"
+                    let comp = if at_components {
+                        "(root)".to_string()
+                    } else if level == 0 {
+                        "(top-level files)".to_string()
+                    } else {
+                        format!("({} files)", segs[..level].join("/"))
+                    };
+                    let kind = inherited.or(classify::file_kind(&e.name)).unwrap_or("src");
+                    let kind = classify::report_kind(kind, &l, ctx.markdown_docs);
+                    stats.entry((comp, kind.to_string(), l)).or_default().add(&c);
+                }
             }
         }
     }

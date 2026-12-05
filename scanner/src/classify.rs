@@ -10,8 +10,8 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use tokei::{Config, LanguageType};
 
-/// Bump when counting engine or rules change: memo rows with another ver are ignored.
-pub const VER: i32 = 1;
+// Memo rows carry the version of the counting rules (`ver`): the line rules of the source, see
+// scan::ScanOpts::rules. Rows of other rules are never read.
 
 pub const UNKNOWN_LANG: &str = "(unknown)";
 
@@ -35,7 +35,7 @@ pub fn lang_key(name: &str) -> Option<(LanguageType, String)> {
     language(name).map(|l| (l, l.name().to_string()))
 }
 
-fn include_language(data: &[u8]) -> (LanguageType, &'static str) {
+pub fn include_language(data: &[u8]) -> (LanguageType, &'static str) {
     use regex::bytes::Regex;
     use std::sync::LazyLock;
     static GNU: LazyLock<Regex> = LazyLock::new(|| {
@@ -78,18 +78,21 @@ pub fn count_key(key: &str, lang: LanguageType, data: &[u8], large: bool) -> (St
 }
 
 /// Keys to look up in the memo: for include files every language it may have turned out to be.
-pub fn stored_keys<T: Copy>(keys: &[(T, String)]) -> Vec<(T, String)> {
+pub fn stored_keys<T: Copy>(rules: i32, keys: &[(T, String)]) -> Vec<(T, String)> {
     keys.iter()
-        .flat_map(|(o, k)| if k == INC { INC_LANGUAGES.iter().map(|l| (*o, format!("{INC}:{l}"))).collect() } else { vec![(*o, k.clone())] })
+        .flat_map(|(o, k)| if k == INC && rules < 2 { INC_LANGUAGES.iter().map(|l| (*o, format!("{INC}:{l}"))).collect() } else { vec![(*o, k.clone())] })
         .collect()
 }
 
 /// Language and counts of a blob asked for under `key`.
-pub fn find<T: Copy + Eq + std::hash::Hash>(counts: &HashMap<(T, String), Counts>, oid: &T, key: &str) -> Option<(String, Counts)> {
-    if key != INC {
-        return counts.get(&(*oid, key.to_string())).map(|c| (key.to_string(), *c));
+pub fn find<T: Copy + Eq + std::hash::Hash>(counts: &BlobCounts<T>, oid: &T, key: &str) -> Option<(String, Counts)> {
+    if let Some((l, c)) = counts.get(&(*oid, key.to_string())) {
+        return Some((l.clone(), *c));
     }
-    INC_LANGUAGES.iter().find_map(|l| counts.get(&(*oid, format!("{INC}:{l}"))).map(|c| (l.to_string(), *c)))
+    if key != INC {
+        return None;
+    }
+    INC_LANGUAGES.iter().find_map(|l| counts.get(&(*oid, format!("{INC}:{l}"))).map(|c| (l.to_string(), c.1)))
 }
 
 pub fn dir_kind(name: &str) -> Option<&'static str> {
@@ -142,6 +145,7 @@ pub struct Counts {
     pub code: i64,
     pub comment: i64,
     pub blank: i64,
+    pub text: i64, // lines of what is no program (line rules 2)
 }
 
 impl Counts {
@@ -150,7 +154,32 @@ impl Counts {
         self.code += o.code;
         self.comment += o.comment;
         self.blank += o.blank;
+        self.text += o.text;
     }
+}
+
+/// Blobs counted so far: (sha, key) -> (language, counts). The key is what the name of a file says:
+/// with line rules 1 the language, with rules 2 `lines::name_key`.
+pub type BlobCounts<T> = HashMap<(T, String), (String, Counts)>;
+
+/// Key of a file name under the line rules of a source; None = not counted (rules 1 only).
+pub fn blob_key(rules: i32, name: &str) -> Option<String> {
+    if rules >= 2 {
+        Some(crate::lines::name_key(name))
+    } else {
+        lang_key(name).map(|x| x.1)
+    }
+}
+
+/// Count a blob: (key to store it under, language, counts).
+pub fn count_blob(rules: i32, key: &str, data: &[u8], max_bytes: usize) -> (String, String, Counts) {
+    if rules >= 2 {
+        let (lang, l) = crate::lines::count_key(key, data);
+        return (key.to_string(), lang, Counts { files: 1, code: l.code, comment: l.comment, blank: l.blank, text: l.text });
+    }
+    let t = if key == INC { LanguageType::Bitbake } else { LanguageType::from_name(key).or_else(|| language(&format!("x.{key}"))).unwrap_or(LanguageType::Text) };
+    let (stored, (code, comment, blank)) = count_key(key, t, data, data.len() > max_bytes);
+    (stored.clone(), stored, Counts { files: 1, code, comment, blank, text: 0 })
 }
 
 /// (language, kind) -> counts
@@ -175,7 +204,7 @@ impl Agg {
         rows.sort_by(|a, b| a.0.cmp(b.0));
         Value::Array(
             rows.into_iter()
-                .map(|((l, k), c)| json!([l, k, c.files, c.code, c.comment, c.blank]))
+                .map(|((l, k), c)| if c.text == 0 { json!([l, k, c.files, c.code, c.comment, c.blank]) } else { json!([l, k, c.files, c.code, c.comment, c.blank, c.text]) })
                 .collect(),
         )
     }
@@ -186,7 +215,7 @@ impl Agg {
             for r in rows {
                 let g = |i: usize| r.get(i).and_then(Value::as_i64).unwrap_or(0);
                 let s = |i: usize| r.get(i).and_then(Value::as_str).unwrap_or("").to_string();
-                a.0.insert((s(0), s(1)), Counts { files: g(2), code: g(3), comment: g(4), blank: g(5) });
+                a.0.insert((s(0), s(1)), Counts { files: g(2), code: g(3), comment: g(4), blank: g(5), text: g(6) });
             }
         }
         a
@@ -236,8 +265,8 @@ mod tests {
             let (t, key) = lang_key("dir.x.inc").unwrap();
             assert_eq!(key, INC);
             let (stored, c) = count_key(&key, t, text.as_bytes(), false);
-            let counts = HashMap::from([((7u8, stored.clone()), Counts { files: 1, code: c.0, comment: c.1, blank: c.2 })]);
-            assert!(stored_keys(&[(7u8, key.clone())]).contains(&(7, stored)), "{lang}");
+            let counts = HashMap::from([((7u8, stored.clone()), (stored.clone(), Counts { files: 1, code: c.0, comment: c.1, blank: c.2, text: 0 }))]);
+            assert!(stored_keys(1, &[(7u8, key.clone())]).contains(&(7, stored)), "{lang}");
             let (found, c) = find(&counts, &7, &key).unwrap();
             assert_eq!((found.as_str(), c.comment), (lang, comments), "{text}");
         }

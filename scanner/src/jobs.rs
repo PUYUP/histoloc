@@ -225,7 +225,7 @@ impl Worker {
         let sid = job.payload["source_id"].as_i64().ok_or_else(|| anyhow!("source_id missing"))?;
         let r = self.main.query_one(
             "SELECT r.url, r.default_branch, s.path_prefixes, s.component_root, s.churn,
-                    s.sample_since, s.sample_until, s.markdown_docs, s.churn_since
+                    s.sample_since, s.sample_until, s.markdown_docs, s.churn_since, s.line_rules
                FROM sources s JOIN repos r ON r.id = s.repo_id WHERE s.id = $1",
             &[&sid],
         )?;
@@ -243,6 +243,7 @@ impl Worker {
             markdown_docs: r.get(7),
             fetch_batch: self.opts.fetch_batch,
             max_blob_bytes: self.opts.max_blob_bytes,
+            rules: r.get(9),
         };
 
         self.check_disk()?;
@@ -666,7 +667,7 @@ impl Worker {
                     .flat_map(|(c, _)| counts[c].iter().map(move |f| (c, f)))
                     .map(|(c, f)| {
                         let st = changes.get(c).and_then(|x| x.status.get(&f.0)).copied().unwrap_or('M');
-                        (c.as_slice(), f, churn::bucket_of(&f.0, &comp_segs, opts.markdown_docs), st.to_string())
+                        (c.as_slice(), f, churn::bucket_of(&f.0, &comp_segs, opts.markdown_docs, opts.rules), st.to_string())
                     })
                     .collect();
                 let mut tx = self.main.transaction()?;
@@ -726,13 +727,13 @@ impl Worker {
             let _ = db::progress(side, job_id, &m);
         };
         let results = {
-            let mut memo = PgMemo { c: &mut self.main };
+            let mut memo = PgMemo { c: &mut self.main, ver: opts.rules };
             churn::compute(mirror, pairs, opts, &mut memo, &mut progress)?
         };
         let ids: Vec<i64> = results.iter().map(|r| r.0).collect();
         let (mut pid, mut comp, mut kind, mut lang) = (vec![], vec![], vec![], vec![]);
         let (mut fa, mut fr, mut fm, mut fmv) = (vec![], vec![], vec![], vec![]);
-        let (mut la, mut lr, mut nc, mut ncm, mut nb) = (vec![], vec![], vec![], vec![], vec![]);
+        let (mut la, mut lr, mut nc, mut ncm, mut nb, mut nt) = (vec![], vec![], vec![], vec![], vec![], vec![]);
         // per-file rows, commits only
         let (mut f_pid, mut f_path, mut f_comp, mut f_kind, mut f_lang, mut f_st, mut f_a, mut f_r) =
             (vec![], vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
@@ -763,16 +764,17 @@ impl Worker {
                 nc.push(v.net_code);
                 ncm.push(v.net_comment);
                 nb.push(v.net_blank);
+                nt.push(v.net_text);
             }
         }
         let mut tx = self.main.transaction()?;
         tx.execute("DELETE FROM churn_stats WHERE pair_id = ANY($1)", &[&ids])?;
         tx.execute(
             "INSERT INTO churn_stats (pair_id, component, kind, language, files_added, files_removed,
-                    files_modified, files_moved, lines_added, lines_removed, net_code, net_comment, net_blank)
+                    files_modified, files_moved, lines_added, lines_removed, net_code, net_comment, net_blank, net_text)
              SELECT * FROM unnest($1::int8[], $2::text[], $3::text[], $4::text[], $5::int4[], $6::int4[],
-                                  $7::int4[], $8::int4[], $9::int8[], $10::int8[], $11::int8[], $12::int8[], $13::int8[])",
-            &[&pid, &comp, &kind, &lang, &fa, &fr, &fm, &fmv, &la, &lr, &nc, &ncm, &nb],
+                                  $7::int4[], $8::int4[], $9::int8[], $10::int8[], $11::int8[], $12::int8[], $13::int8[], $14::int8[])",
+            &[&pid, &comp, &kind, &lang, &fa, &fr, &fm, &fmv, &la, &lr, &nc, &ncm, &nb, &nt],
         )?;
         tx.execute("DELETE FROM churn_files WHERE pair_id = ANY($1)", &[&ids])?;
         tx.execute(
@@ -1021,7 +1023,8 @@ impl Worker {
             let mut tx = self.main.transaction()?;
             tx.execute("DELETE FROM snapshot_stats WHERE snapshot_id = $1", &[&snap])?;
             tx.execute(
-                "INSERT INTO snapshot_stats SELECT $1, component, kind, language, files, code, comment, blank
+                "INSERT INTO snapshot_stats (snapshot_id, component, kind, language, files, code, comment, blank, text)
+                 SELECT $1, component, kind, language, files, code, comment, blank, text
                    FROM snapshot_stats WHERE snapshot_id = $2",
                 &[&snap, &other],
             )?;
@@ -1041,7 +1044,7 @@ impl Worker {
     /// Err = the group as a whole failed; per-snapshot failures are recorded here.
     fn scan_group(&mut self, todo: &[Todo]) -> Result<()> {
         let r = self.main.query_one(
-            "SELECT s.path_prefixes, s.component_root, r.url, s.markdown_docs
+            "SELECT s.path_prefixes, s.component_root, r.url, s.markdown_docs, s.line_rules
                FROM snapshots sn JOIN sources s ON s.id = sn.source_id JOIN repos r ON r.id = s.repo_id
               WHERE sn.id = $1",
             &[&todo[0].snap],
@@ -1050,6 +1053,7 @@ impl Worker {
         opts.path_prefixes = r.get(0);
         opts.component_root = r.get(1);
         opts.markdown_docs = r.get(3);
+        opts.rules = r.get(4);
         let url: String = r.get(2);
 
         let dir = self.data_dir.join("scratch").join(format!("batch-{}", todo[0].snap));
@@ -1061,7 +1065,7 @@ impl Worker {
             let _ = db::progress(side, leader, &m);
         };
         let results = {
-            let mut memo = PgMemo { c: &mut self.main };
+            let mut memo = PgMemo { c: &mut self.main, ver: opts.rules };
             scan::scan_batch(&scratch, &revs, &opts, &mut memo, &mut progress)?
         };
         drop(scratch);
@@ -1088,7 +1092,7 @@ impl Worker {
         let mut comps = Vec::new();
         let mut kinds = Vec::new();
         let mut langs = Vec::new();
-        let (mut files, mut code, mut comment, mut blank) = (vec![], vec![], vec![], vec![]);
+        let (mut files, mut code, mut comment, mut blank, mut text) = (vec![], vec![], vec![], vec![], vec![]);
         for ((c, k, l), v) in &res.stats {
             comps.push(c.as_str());
             kinds.push(k.as_str());
@@ -1097,15 +1101,16 @@ impl Worker {
             code.push(v.code);
             comment.push(v.comment);
             blank.push(v.blank);
+            text.push(v.text);
         }
         let mut tx = self.main.transaction()?;
         tx.execute("DELETE FROM snapshot_stats WHERE snapshot_id = $1", &[&snap])?;
         tx.execute(
-            "INSERT INTO snapshot_stats (snapshot_id, component, kind, language, files, code, comment, blank)
-             SELECT $1, c, k, l, f, co, cm, b
-               FROM unnest($2::text[], $3::text[], $4::text[], $5::int8[], $6::int8[], $7::int8[], $8::int8[])
-                    AS t(c, k, l, f, co, cm, b)",
-            &[&snap, &comps, &kinds, &langs, &files, &code, &comment, &blank],
+            "INSERT INTO snapshot_stats (snapshot_id, component, kind, language, files, code, comment, blank, text)
+             SELECT $1, c, k, l, f, co, cm, b, t
+               FROM unnest($2::text[], $3::text[], $4::text[], $5::int8[], $6::int8[], $7::int8[], $8::int8[], $9::int8[])
+                    AS t(c, k, l, f, co, cm, b, t)",
+            &[&snap, &comps, &kinds, &langs, &files, &code, &comment, &blank, &text],
         )?;
         tx.execute(
             "UPDATE snapshots SET status = $2, committed_at = COALESCE($3, committed_at), scanned_at = now(),

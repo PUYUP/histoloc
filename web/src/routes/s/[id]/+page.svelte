@@ -17,8 +17,8 @@
     const m = new Map();
     for (const r of snap.stats) {
       const k = r[groupBy];
-      const g = m.get(k) ?? { key: k, files: 0, code: 0, comment: 0, blank: 0 };
-      g.files += r.files; g.code += r.code; g.comment += r.comment; g.blank += r.blank;
+      const g = m.get(k) ?? { key: k, files: 0, code: 0, comment: 0, blank: 0, text: 0 };
+      g.files += r.files; g.code += r.code; g.comment += r.comment; g.blank += r.blank; g.text += r.text ?? 0;
       m.set(k, g);
     }
     // ranked by all lines: docs are mostly prose, which is not counted as code
@@ -47,6 +47,7 @@
   );
   let total = $derived(groups.reduce((t, g) => t + g.code, 0));
   let totalLines = $derived(groups.reduce((t, g) => t + g.lines, 0));
+  let hasText = $derived(groups.some((g) => g.text > 0));
 </script>
 
 <svelte:head><title>{snap?.ref ?? 'Snapshot'} · histoloc</title></svelte:head>
@@ -56,7 +57,7 @@
 {:else if snap}
   <p><button class="link" onclick={() => history.back()}>← back</button></p>
   <h1>{snap.ref} <span class="muted">· {snap.series}</span></h1>
-  <p class="muted">{day(snap.at)} · commit <code>{snap.commit.slice(0, 12)}</code> · {num(total)} lines of code · {num(totalLines)} total lines with comments and blanks</p>
+  <p class="muted">{day(snap.at)} · commit <code>{snap.commit.slice(0, 12)}</code> · {num(total)} lines of code · {num(totalLines)} total lines with comments and blanks{hasText ? ' and text' : ''}</p>
 
   <div class="card">
     <div class="seg" role="group" aria-label="group by">
@@ -65,7 +66,7 @@
       {/each}
     </div>
     <table>
-      <thead><tr><th>{groupBy}</th><th class="bar-h">Total lines</th><th class="num">Total lines</th><th class="num">Code</th><th class="num">Comments</th><th class="num">Blank</th><th class="num">Files</th></tr></thead>
+      <thead><tr><th>{groupBy}</th><th class="bar-h">Total lines</th><th class="num">Total lines</th><th class="num">Code</th><th class="num">Comments</th><th class="num">Blank</th>{#if hasText}<th class="num">Text</th>{/if}<th class="num">Files</th></tr></thead>
       <tbody>
         {#each groups as g}
           <tr>
@@ -75,6 +76,7 @@
             <td class="num">{num(g.code)}</td>
             <td class="num">{num(g.comment)}</td>
             <td class="num">{num(g.blank)}</td>
+            {#if hasText}<td class="num">{num(g.text)}</td>{/if}
             <td class="num">{num(g.files)}</td>
           </tr>
         {/each}

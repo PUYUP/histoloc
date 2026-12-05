@@ -9,8 +9,9 @@ export const day = (d) => (d ? new Date(d).toISOString().slice(0, 10) : '—');
 export const KINDS = ['src', 'tests', 'vendor', 'docs', 'other'];
 export const kindOf = (k) => (KINDS.includes(k) ? k : 'other');
 
-/** One metric of a {code, comment, blank, files} row; "lines" is every line of the file. */
-export const metricOf = (v, metric) => (metric === 'lines' ? v.code + v.comment + v.blank : v[metric]);
+/** One metric of a {code, comment, blank, text, files} row; "lines" is every line of the file, as git counts it
+ * for projects on line rules 2. Text: lines of files that are no program (documentation, data). */
+export const metricOf = (v, metric) => (metric === 'lines' ? v.code + v.comment + v.blank + (v.text ?? 0) : v[metric] ?? 0);
 
 /** Docs are prose, which tokei counts as comments: in the code view they are measured in all lines. */
 export const docsAsLines = (kind, metric) => kind === 'docs' && metric === 'code';
@@ -27,8 +28,8 @@ export function addKinds(points) {
   const out = {};
   for (const p of points)
     for (const [k, v] of Object.entries(p.by_kind)) {
-      const t = (out[k] ??= { files: 0, code: 0, comment: 0, blank: 0 });
-      for (const m of Object.keys(t)) t[m] += v[m];
+      const t = (out[k] ??= { files: 0, code: 0, comment: 0, blank: 0, text: 0 });
+      for (const m of Object.keys(t)) t[m] += v[m] ?? 0;
     }
   return out;
 }

@@ -11,7 +11,7 @@
 //!
 //! Path classification mirrors `scan::aggregate`, so churn and LOC use the same buckets.
 
-use crate::classify::{self, Counts, UNKNOWN_LANG};
+use crate::classify::{self, BlobCounts, Counts, UNKNOWN_LANG};
 use crate::git::{self, Oid, Scratch};
 use crate::scan::{BlobRow, Memo};
 use anyhow::{anyhow, Result};
@@ -44,6 +44,7 @@ pub struct Churn {
     pub net_code: i64,
     pub net_comment: i64,
     pub net_blank: i64,
+    pub net_text: i64,
 }
 
 impl Churn {
@@ -57,6 +58,7 @@ impl Churn {
         self.net_code += o.net_code;
         self.net_comment += o.net_comment;
         self.net_blank += o.net_blank;
+        self.net_text += o.net_text;
     }
 }
 
@@ -85,6 +87,7 @@ pub struct ChurnOpts {
     pub markdown_docs: bool,
     pub fetch_batch: usize,
     pub max_blob_bytes: usize,
+    pub rules: i32, // see scan::ScanOpts
 }
 
 /// Count lines added/removed between two file versions (histogram diff, like git).
@@ -137,6 +140,7 @@ enum St {
 #[derive(Debug)]
 struct Change {
     st: St,
+    sub: bool, // a submodule: one line for git, nothing to fetch
     old: Oid,
     new: Oid,
     rel: String,
@@ -150,7 +154,7 @@ pub fn is_regular(mode: &[u8]) -> bool {
 
 /// Parse `diff-tree --stdin -z --raw` output: "<new sha>\0" headers followed by
 /// ":<old mode> <new mode> <old> <new> <status>\0<path>\0" entries.
-fn parse_raw(out: &[u8], prefixes: &[String]) -> Result<HashMap<Oid, Vec<Change>>> {
+fn parse_raw(out: &[u8], prefixes: &[String], rules: i32) -> Result<HashMap<Oid, Vec<Change>>> {
     let mut map: HashMap<Oid, Vec<Change>> = HashMap::new();
     let mut cur: Option<Oid> = None;
     let mut it = out.split(|&b| b == 0).peekable();
@@ -174,13 +178,28 @@ fn parse_raw(out: &[u8], prefixes: &[String]) -> Result<HashMap<Oid, Vec<Change>
         let Some(rel) = strip_prefix(&String::from_utf8_lossy(path), prefixes) else { continue };
         let Some(c) = cur else { continue };
         let list = map.entry(c).or_default();
-        // a type change (file <-> symlink/submodule) keeps only the regular-file side
-        let (o_reg, n_reg) = (is_regular(om) && old != ZERO, is_regular(nm) && new != ZERO);
-        match (o_reg, n_reg) {
-            (true, true) => list.push(Change { st: St::Modified, old, new, rel }),
-            (false, true) => list.push(Change { st: St::Added, old: ZERO, new, rel }),
-            (true, false) => list.push(Change { st: St::Removed, old, new: ZERO, rel }),
-            (false, false) => {}
+        // a type change (file <-> symlink/submodule) keeps only the regular-file side; with line
+        // rules 2 symbolic links are files and submodules count as one line, as in git
+        let file = |m: &[u8], o: Oid| o != ZERO && (is_regular(m) || rules >= 2 && m == b"120000");
+        let sub = |m: &[u8], o: Oid| rules >= 2 && o != ZERO && m == b"160000";
+        let (o_reg, n_reg) = (file(om, old), file(nm, new));
+        let (o_sub, n_sub) = (sub(om, old), sub(nm, new));
+        let st = match (o_reg || o_sub, n_reg || n_sub) {
+            (true, true) if o_sub == n_sub => Some(St::Modified),
+            (true, true) => {
+                // file <-> submodule: one goes, the other comes
+                list.push(Change { st: St::Removed, sub: o_sub, old, new: ZERO, rel: rel.clone() });
+                Some(St::Added)
+            }
+            (false, true) => Some(St::Added),
+            (true, false) => Some(St::Removed),
+            (false, false) => None,
+        };
+        match st {
+            Some(St::Modified) => list.push(Change { st: St::Modified, sub: n_sub, old, new, rel }),
+            Some(St::Added) => list.push(Change { st: St::Added, sub: n_sub, old: ZERO, new, rel }),
+            Some(St::Removed) => list.push(Change { st: St::Removed, sub: o_sub, old, new: ZERO, rel }),
+            None => {}
         }
     }
     Ok(map)
@@ -229,10 +248,15 @@ pub fn commit_changes(out: &[u8]) -> Result<HashMap<Oid, CommitChanges>> {
 }
 
 /// (component, kind, language) of a path, as in the LOC statistics.
-pub fn bucket_of(path: &str, comp_segs: &[String], markdown_docs: bool) -> ChurnKey {
+pub fn bucket_of(path: &str, comp_segs: &[String], markdown_docs: bool, rules: i32) -> ChurnKey {
     let (comp, kind) = classify_path(path, comp_segs);
     // the content of an include file is not known here
-    let lang = lang_of(path).map(|x| if x.1 == classify::INC { "Include file".to_string() } else { x.1 }).unwrap_or_else(|| UNKNOWN_LANG.to_string());
+    let lang = match lang_of(path, rules) {
+        Some(k) if rules >= 2 => crate::lines::key_language(&k),
+        Some(k) if k == classify::INC => "Include file".to_string(),
+        Some(k) => k,
+        None => UNKNOWN_LANG.to_string(),
+    };
     let kind = classify::report_kind(kind, &lang, markdown_docs).to_string();
     (comp, kind, lang)
 }
@@ -249,9 +273,9 @@ fn strip_prefix(path: &str, prefixes: &[String]) -> Option<String> {
     None
 }
 
-fn lang_of(rel: &str) -> Option<(tokei::LanguageType, String)> {
-    let name = rel.rsplit('/').next().unwrap_or(rel);
-    classify::lang_key(name)
+/// Key of a path under the line rules (see classify::blob_key).
+fn lang_of(rel: &str, rules: i32) -> Option<String> {
+    classify::blob_key(rules, rel.rsplit('/').next().unwrap_or(rel))
 }
 
 /// Compute churn for many pairs sharing one mirror. Returns per pair id the stats map.
@@ -273,7 +297,7 @@ pub fn compute(
             i += 1;
         }
         let input: Vec<(Oid, Option<Oid>)> = group.iter().map(|p| (p.new, p.base)).collect();
-        let mut parsed = parse_raw(&repo.diff_tree(&input)?, &opts.path_prefixes)?;
+        let mut parsed = parse_raw(&repo.diff_tree(&input)?, &opts.path_prefixes, opts.rules)?;
         for p in group {
             changes.insert(p.id, parsed.remove(&p.new).unwrap_or_default());
         }
@@ -282,15 +306,16 @@ pub fn compute(
     // 2. moves: same blob AND same language removed at one path, added at another.
     //    (an empty .php "moving" to empty.png is not a move; a .php -> .stub rename
     //    changes how the content is counted, so it stays a removal + an addition)
-    let lang_name = |rel: &str| lang_of(rel).map(|x| x.1).unwrap_or_else(|| UNKNOWN_LANG.to_string());
+    let rules = opts.rules;
+    let lang_name = |rel: &str| lang_of(rel, rules).unwrap_or_else(|| UNKNOWN_LANG.to_string());
     let mut moved: HashMap<i64, Vec<(String, String, Oid)>> = HashMap::new(); // (old rel, new rel, blob)
     for (id, list) in changes.iter_mut() {
         let mut removed: HashMap<(Oid, String), Vec<usize>> = HashMap::new();
-        for (i, c) in list.iter().enumerate().filter(|(_, c)| c.st == St::Removed) {
+        for (i, c) in list.iter().enumerate().filter(|(_, c)| c.st == St::Removed && !c.sub) {
             removed.entry((c.old, lang_name(&c.rel))).or_default().push(i);
         }
         let mut gone: HashSet<usize> = HashSet::new();
-        for (i, c) in list.iter().enumerate().filter(|(_, c)| c.st == St::Added) {
+        for (i, c) in list.iter().enumerate().filter(|(_, c)| c.st == St::Added && !c.sub) {
             if let Some(r) = removed.get_mut(&(c.new, lang_name(&c.rel))).and_then(|v| v.pop()) {
                 moved.entry(*id).or_default().push((list[r].rel.clone(), c.rel.clone(), c.new));
                 gone.insert(i);
@@ -305,12 +330,10 @@ pub fn compute(
     }
 
     // 3. what the memos must provide
-    let mut lang_types: HashMap<String, tokei::LanguageType> = HashMap::new();
     let mut stat_keys: HashSet<(Oid, String)> = HashSet::new();
     let mut diff_keys: HashSet<(Oid, Oid)> = HashSet::new();
-    for c in changes.values().flatten() {
-        let Some((lt, l)) = lang_of(&c.rel) else { continue };
-        lang_types.insert(l.clone(), lt);
+    for c in changes.values().flatten().filter(|c| !c.sub) {
+        let Some(l) = lang_of(&c.rel, rules) else { continue };
         if c.old != ZERO {
             stat_keys.insert((c.old, l.clone()));
         }
@@ -322,16 +345,15 @@ pub fn compute(
         }
     }
     for (_, new_rel, o) in moved.values().flatten() {
-        if let Some((lt, l)) = lang_of(new_rel) {
-            lang_types.insert(l.clone(), lt);
+        if let Some(l) = lang_of(new_rel, rules) {
             stat_keys.insert((*o, l));
         }
     }
     let stat_keys: Vec<_> = stat_keys.into_iter().collect();
     let diff_keys: Vec<_> = diff_keys.into_iter().collect();
-    let mut stats: HashMap<(Oid, String), Counts> = HashMap::new();
+    let mut stats: BlobCounts<Oid> = HashMap::new();
     for chunk in stat_keys.chunks(5000) {
-        stats.extend(memo.known_blobs(&classify::stored_keys(chunk))?);
+        stats.extend(memo.known_blobs(&classify::stored_keys(rules, chunk))?);
     }
     let mut diffs: HashMap<(Oid, Oid), (i64, i64)> = HashMap::new();
     for chunk in diff_keys.chunks(5000) {
@@ -356,7 +378,6 @@ pub fn compute(
             missing_stats.len()
         ));
     }
-    let lang_types = &lang_types;
     let per_round = (opts.fetch_batch / 2).clamp(1, MAX_ROUND);
     for (round, chunk) in items.chunks(per_round).enumerate() {
         let oids: Vec<Oid> = chunk.iter().flatten().copied().collect::<HashSet<_>>().into_iter().collect();
@@ -379,14 +400,16 @@ pub fn compute(
             data.insert(*o, obj.data);
         }
         let max = opts.max_blob_bytes;
+        // git diffs files of any size; rules 2 follow it up to a size that still fits in memory
+        let diff_max = if rules >= 2 { max.max(64 << 20) } else { max };
         let rows: Vec<BlobRow> = stat_langs
             .par_iter()
             .filter(|(o, _)| data.contains_key(*o))
             .flat_map_iter(|(o, langs)| {
                 let d = &data[o];
                 langs.iter().map(move |l| {
-                    let (key, (code, comment, blank)) = classify::count_key(l, lang_types[l], d, d.len() > max);
-                    BlobRow { oid: *o, lang: key, counts: Counts { files: 1, code, comment, blank }, bytes: d.len() as i64 }
+                    let (lang, detected, counts) = classify::count_blob(rules, l, d, max);
+                    BlobRow { oid: *o, lang, detected, counts, bytes: d.len() as i64 }
                 })
             })
             .collect();
@@ -395,7 +418,7 @@ pub fn compute(
             .filter(|it| it.len() == 2)
             .map(|it| {
                 let (a, b) = (&data[&it[0]], &data[&it[1]]);
-                let d = if a.len() > max || b.len() > max { (0, 0) } else { line_diff(a, b) };
+                let d = if a.len() > diff_max || b.len() > diff_max { (0, 0) } else { line_diff(a, b) };
                 ((it[0], it[1]), d)
             })
             .collect();
@@ -403,7 +426,7 @@ pub fn compute(
         memo.put_diffs(&new_diffs)?;
         for r in rows {
             stat_langs.remove(&r.oid);
-            stats.insert((r.oid, r.lang), r.counts);
+            stats.insert((r.oid, r.lang), (r.detected, r.counts));
         }
         diffs.extend(new_diffs);
         if total_items > per_round {
@@ -420,16 +443,18 @@ pub fn compute(
         let mut files: Vec<FileChurn> = Vec::new();
         for c in changes.get(&p.id).into_iter().flatten() {
             let (comp, kind) = classify_path(&c.rel, &comp_segs);
-            let lang = lang_of(&c.rel);
+            let lang = if c.sub { None } else { lang_of(&c.rel, rules) };
             let l = match &lang {
                 // named after the newer content
-                Some((_, k)) => [&c.new, &c.old].into_iter().find_map(|o| classify::find(&stats, o, k)).map_or_else(|| k.clone(), |x| x.0),
+                Some(k) => [&c.new, &c.old].into_iter().find_map(|o| classify::find(&stats, o, k)).map_or_else(|| k.clone(), |x| x.0),
+                None if c.sub => "Submodule".to_string(),
                 None => UNKNOWN_LANG.to_string(),
             };
             let kind = classify::report_kind(kind, &l, opts.markdown_docs);
             let get = |o: &Oid| -> Result<Counts> {
                 match &lang {
-                    Some((_, l)) => classify::find(&stats, o, l).map(|x| x.1).ok_or_else(|| anyhow!("blob {} not counted", git::hex(o))),
+                    Some(l) => classify::find(&stats, o, l).map(|x| x.1).ok_or_else(|| anyhow!("blob {} not counted", git::hex(o))),
+                    None if c.sub => Ok(Counts { files: 1, text: 1, ..Default::default() }),
                     None => Ok(Counts::default()),
                 }
             };
@@ -438,22 +463,24 @@ pub fn compute(
                 St::Added => {
                     let n = get(&c.new)?;
                     ch.files_added = 1;
-                    ch.lines_added = n.code + n.comment + n.blank;
-                    (ch.net_code, ch.net_comment, ch.net_blank) = (n.code, n.comment, n.blank);
+                    ch.lines_added = n.code + n.comment + n.blank + n.text;
+                    (ch.net_code, ch.net_comment, ch.net_blank, ch.net_text) = (n.code, n.comment, n.blank, n.text);
                 }
                 St::Removed => {
                     let o = get(&c.old)?;
                     ch.files_removed = 1;
-                    ch.lines_removed = o.code + o.comment + o.blank;
-                    (ch.net_code, ch.net_comment, ch.net_blank) = (-o.code, -o.comment, -o.blank);
+                    ch.lines_removed = o.code + o.comment + o.blank + o.text;
+                    (ch.net_code, ch.net_comment, ch.net_blank, ch.net_text) = (-o.code, -o.comment, -o.blank, -o.text);
                 }
                 St::Modified => {
                     ch.files_modified = 1;
-                    if lang.is_some() {
+                    if c.sub {
+                        (ch.lines_added, ch.lines_removed) = (1, 1);
+                    } else if lang.is_some() {
                         let (o, n) = (get(&c.old)?, get(&c.new)?);
                         let (a, r) = *diffs.get(&(c.old, c.new)).ok_or_else(|| anyhow!("diff missing"))?;
                         (ch.lines_added, ch.lines_removed) = (a, r);
-                        (ch.net_code, ch.net_comment, ch.net_blank) = (n.code - o.code, n.comment - o.comment, n.blank - o.blank);
+                        (ch.net_code, ch.net_comment, ch.net_blank, ch.net_text) = (n.code - o.code, n.comment - o.comment, n.blank - o.blank, n.text - o.text);
                     }
                 }
             }
@@ -470,14 +497,14 @@ pub fn compute(
         }
         // a move changes no lines, but its content leaves the old bucket and joins the new one
         for (old_rel, new_rel, o) in moved.get(&p.id).into_iter().flatten() {
-            let (l, n) = match lang_of(new_rel) {
-                Some((_, ln)) => classify::find(&stats, o, &ln).ok_or_else(|| anyhow!("moved blob {} not counted", git::hex(o)))?,
+            let (l, n) = match lang_of(new_rel, rules) {
+                Some(ln) => classify::find(&stats, o, &ln).ok_or_else(|| anyhow!("moved blob {} not counted", git::hex(o)))?,
                 None => (UNKNOWN_LANG.to_string(), Counts::default()),
             };
             let (oc, ok) = classify_path(old_rel, &comp_segs);
             let ok = classify::report_kind(ok, &l, opts.markdown_docs);
             let from = agg.entry((oc, ok.to_string(), l.clone())).or_default();
-            (from.net_code, from.net_comment, from.net_blank) = (from.net_code - n.code, from.net_comment - n.comment, from.net_blank - n.blank);
+            (from.net_code, from.net_comment, from.net_blank, from.net_text) = (from.net_code - n.code, from.net_comment - n.comment, from.net_blank - n.blank, from.net_text - n.text);
             let (nc, nk) = classify_path(new_rel, &comp_segs);
             let nk = classify::report_kind(nk, &l, opts.markdown_docs);
             files.push(FileChurn {
@@ -491,7 +518,7 @@ pub fn compute(
             });
             let to = agg.entry((nc, nk.to_string(), l)).or_default();
             to.files_moved += 1;
-            (to.net_code, to.net_comment, to.net_blank) = (to.net_code + n.code, to.net_comment + n.comment, to.net_blank + n.blank);
+            (to.net_code, to.net_comment, to.net_blank, to.net_text) = (to.net_code + n.code, to.net_comment + n.comment, to.net_blank + n.blank, to.net_text + n.text);
         }
         out.push((p.id, agg, files));
     }
@@ -532,7 +559,7 @@ mod tests {
         let cc = &commit_changes(raw.as_bytes()).unwrap()[&git::oid_from_hex(a).unwrap()];
         assert_eq!(cc.blobs.len(), 3); // M: 2, A: 1, submodule: 0
         assert_eq!((cc.status["laravel/x.php"], cc.status["README"]), ('M', 'A'));
-        let m = parse_raw(raw.as_bytes(), &["laravel".into()]).unwrap();
+        let m = parse_raw(raw.as_bytes(), &["laravel".into()], 1).unwrap();
         let list = &m[&git::oid_from_hex(a).unwrap()];
         assert_eq!(list.len(), 1); // README outside prefix, submodule not a regular file
         assert_eq!(list[0].rel, "x.php");
