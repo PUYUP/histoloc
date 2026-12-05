@@ -1193,10 +1193,10 @@ pub fn select_tags(mut tags: Vec<(String, Oid)>, mode: &str) -> Result<Vec<(Stri
     Ok(out.into_values().collect())
 }
 
-/// "v12.3.1" -> (12, 3, 1); "120.0.6099.0" -> (120, 0, 6099); prerelease when alpha/beta/rc/dev.
+/// "v12.3.1" -> (12, 3, 1); "120.0.6099.0" -> (120, 0, 6099); "curl-8_5_0" -> (8, 5, 0); prerelease when alpha/beta/rc/dev.
 pub fn parse_version(name: &str) -> (Option<i32>, Option<i32>, Option<i32>, bool) {
     static RE: std::sync::LazyLock<Regex> =
-        std::sync::LazyLock::new(|| Regex::new(r"(\d+)(?:\.(\d+))?(?:\.(\d+))?").unwrap());
+        std::sync::LazyLock::new(|| Regex::new(r"(\d+)(?:[._](\d+))?(?:[._](\d+))?").unwrap());
     let re = &*RE;
     let lower = name.to_ascii_lowercase();
     let pre = ["alpha", "beta", "rc", "dev", "preview", "pre"].iter().any(|p| lower.contains(p));
@@ -1218,5 +1218,8 @@ mod tests {
         assert_eq!(parse_version("v12.3.1"), (Some(12), Some(3), Some(1), false));
         assert_eq!(parse_version("v4.0.0-BETA3"), (Some(4), Some(0), Some(0), true));
         assert_eq!(parse_version("v3.2.0-beta-1"), (Some(3), Some(2), Some(0), true));
+        assert_eq!(parse_version("curl-8_5_0"), (Some(8), Some(5), Some(0), false));
+        assert_eq!(parse_version("REL9_6_24"), (Some(9), Some(6), Some(24), false));
+        assert_eq!(parse_version("REL_17_2"), (Some(17), Some(2), None, false));
     }
 }
