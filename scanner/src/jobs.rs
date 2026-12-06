@@ -727,7 +727,7 @@ impl Worker {
             let _ = db::progress(side, job_id, &m);
         };
         let results = {
-            let mut memo = PgMemo { c: &mut self.main, ver: opts.rules };
+            let mut memo = PgMemo { c: &mut self.main, ver: crate::lines::memo_ver(opts.rules) };
             churn::compute(mirror, pairs, opts, &mut memo, &mut progress)?
         };
         let ids: Vec<i64> = results.iter().map(|r| r.0).collect();
@@ -1065,7 +1065,7 @@ impl Worker {
             let _ = db::progress(side, leader, &m);
         };
         let results = {
-            let mut memo = PgMemo { c: &mut self.main, ver: opts.rules };
+            let mut memo = PgMemo { c: &mut self.main, ver: crate::lines::memo_ver(opts.rules) };
             scan::scan_batch(&scratch, &revs, &opts, &mut memo, &mut progress)?
         };
         drop(scratch);

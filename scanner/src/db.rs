@@ -14,7 +14,7 @@ pub fn connect(url: &str) -> Result<Client> {
 
 pub struct PgMemo<'a> {
     pub c: &'a mut Client,
-    /// version of the counting rules: the line rules of the source (classify::VER is 1)
+    /// version of the memo rows: 1 for line rules 1, lines::MEMO_VER for rules 2
     pub ver: i32,
 }
 
