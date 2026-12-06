@@ -28,8 +28,9 @@ impl Lines {
 
 /// Version of the memo rows made with line rules 2 (`blob_stats.ver`, `tree_stats.ver`). Raise it whenever
 /// a reader changes how a file is counted: rows of other versions are never read, so nothing counted
-/// by an earlier reader is reused. 2: first readers (5 Dec 2026); 3: AMD GPU assembly, HIP (6 Dec 2026).
-pub const MEMO_VER: i32 = 3;
+/// by an earlier reader is reused. 2: first readers (5 Dec 2026); 3: AMD GPU assembly, HIP; 4: links are
+/// one line of text, as submodules (6 Dec 2026).
+pub const MEMO_VER: i32 = 4;
 
 /// Memo version of a source's line rules.
 pub fn memo_ver(rules: i32) -> i32 {

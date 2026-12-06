@@ -368,14 +368,16 @@ pub fn scan_batch(
 }
 
 /// Entries whose content is counted.
-fn counted(k: EntryKind, rules: i32) -> bool {
-    k == EntryKind::Blob || rules >= 2 && k == EntryKind::Link
+fn counted(k: EntryKind, _rules: i32) -> bool {
+    k == EntryKind::Blob
 }
 
 /// Language and lines of a file entry; None for what is no file (trees, and with rules 1 links).
 fn blob_counts(e: &Entry, blobs: &BlobCounts<Oid>, rules: i32) -> Result<Option<(String, Counts)>> {
-    if rules >= 2 && e.kind == EntryKind::Submodule {
-        return Ok(Some(("Submodule".into(), Counts { files: 1, text: 1, ..Default::default() })));
+    // git counts the path a link points to, and "Subproject commit <sha>", as one line; neither is a program
+    if rules >= 2 && matches!(e.kind, EntryKind::Link | EntryKind::Submodule) {
+        let lang = if e.kind == EntryKind::Link { "Link" } else { "Submodule" };
+        return Ok(Some((lang.into(), Counts { files: 1, text: 1, ..Default::default() })));
     }
     if !counted(e.kind, rules) {
         return Ok(None);

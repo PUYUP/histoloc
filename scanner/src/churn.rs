@@ -140,7 +140,7 @@ enum St {
 #[derive(Debug)]
 struct Change {
     st: St,
-    sub: bool, // a submodule: one line for git, nothing to fetch
+    fixed: Option<&'static str>, // a link or submodule: one line of text for git, nothing to fetch
     old: Oid,
     new: Oid,
     rel: String,
@@ -180,15 +180,16 @@ fn parse_raw(out: &[u8], prefixes: &[String], rules: i32) -> Result<HashMap<Oid,
         let list = map.entry(c).or_default();
         // a type change (file <-> symlink/submodule) keeps only the regular-file side; with line
         // rules 2 symbolic links are files and submodules count as one line, as in git
-        let file = |m: &[u8], o: Oid| o != ZERO && (is_regular(m) || rules >= 2 && m == b"120000");
-        let sub = |m: &[u8], o: Oid| rules >= 2 && o != ZERO && m == b"160000";
+        let file = |m: &[u8], o: Oid| o != ZERO && is_regular(m);
+        let sub = |m: &[u8], o: Oid| rules >= 2 && o != ZERO && (m == b"160000" || m == b"120000");
+        let kind_of = |m: &[u8]| Some(if m == b"120000" { "Link" } else { "Submodule" });
         let (o_reg, n_reg) = (file(om, old), file(nm, new));
         let (o_sub, n_sub) = (sub(om, old), sub(nm, new));
         let st = match (o_reg || o_sub, n_reg || n_sub) {
-            (true, true) if o_sub == n_sub => Some(St::Modified),
+            (true, true) if o_sub == n_sub && (!o_sub || om == nm) => Some(St::Modified),
             (true, true) => {
                 // file <-> submodule: one goes, the other comes
-                list.push(Change { st: St::Removed, sub: o_sub, old, new: ZERO, rel: rel.clone() });
+                list.push(Change { st: St::Removed, fixed: if o_sub { kind_of(om) } else { None }, old, new: ZERO, rel: rel.clone() });
                 Some(St::Added)
             }
             (false, true) => Some(St::Added),
@@ -196,9 +197,9 @@ fn parse_raw(out: &[u8], prefixes: &[String], rules: i32) -> Result<HashMap<Oid,
             (false, false) => None,
         };
         match st {
-            Some(St::Modified) => list.push(Change { st: St::Modified, sub: n_sub, old, new, rel }),
-            Some(St::Added) => list.push(Change { st: St::Added, sub: n_sub, old: ZERO, new, rel }),
-            Some(St::Removed) => list.push(Change { st: St::Removed, sub: o_sub, old, new: ZERO, rel }),
+            Some(St::Modified) => list.push(Change { st: St::Modified, fixed: if n_sub { kind_of(nm) } else { None }, old, new, rel }),
+            Some(St::Added) => list.push(Change { st: St::Added, fixed: if n_sub { kind_of(nm) } else { None }, old: ZERO, new, rel }),
+            Some(St::Removed) => list.push(Change { st: St::Removed, fixed: if o_sub { kind_of(om) } else { None }, old, new: ZERO, rel }),
             None => {}
         }
     }
@@ -311,11 +312,11 @@ pub fn compute(
     let mut moved: HashMap<i64, Vec<(String, String, Oid)>> = HashMap::new(); // (old rel, new rel, blob)
     for (id, list) in changes.iter_mut() {
         let mut removed: HashMap<(Oid, String), Vec<usize>> = HashMap::new();
-        for (i, c) in list.iter().enumerate().filter(|(_, c)| c.st == St::Removed && !c.sub) {
+        for (i, c) in list.iter().enumerate().filter(|(_, c)| c.st == St::Removed && c.fixed.is_none()) {
             removed.entry((c.old, lang_name(&c.rel))).or_default().push(i);
         }
         let mut gone: HashSet<usize> = HashSet::new();
-        for (i, c) in list.iter().enumerate().filter(|(_, c)| c.st == St::Added && !c.sub) {
+        for (i, c) in list.iter().enumerate().filter(|(_, c)| c.st == St::Added && c.fixed.is_none()) {
             if let Some(r) = removed.get_mut(&(c.new, lang_name(&c.rel))).and_then(|v| v.pop()) {
                 moved.entry(*id).or_default().push((list[r].rel.clone(), c.rel.clone(), c.new));
                 gone.insert(i);
@@ -332,7 +333,7 @@ pub fn compute(
     // 3. what the memos must provide
     let mut stat_keys: HashSet<(Oid, String)> = HashSet::new();
     let mut diff_keys: HashSet<(Oid, Oid)> = HashSet::new();
-    for c in changes.values().flatten().filter(|c| !c.sub) {
+    for c in changes.values().flatten().filter(|c| c.fixed.is_none()) {
         let Some(l) = lang_of(&c.rel, rules) else { continue };
         if c.old != ZERO {
             stat_keys.insert((c.old, l.clone()));
@@ -443,18 +444,18 @@ pub fn compute(
         let mut files: Vec<FileChurn> = Vec::new();
         for c in changes.get(&p.id).into_iter().flatten() {
             let (comp, kind) = classify_path(&c.rel, &comp_segs);
-            let lang = if c.sub { None } else { lang_of(&c.rel, rules) };
+            let lang = if c.fixed.is_some() { None } else { lang_of(&c.rel, rules) };
             let l = match &lang {
                 // named after the newer content
                 Some(k) => [&c.new, &c.old].into_iter().find_map(|o| classify::find(&stats, o, k)).map_or_else(|| k.clone(), |x| x.0),
-                None if c.sub => "Submodule".to_string(),
+                None if c.fixed.is_some() => c.fixed.unwrap_or_default().to_string(),
                 None => UNKNOWN_LANG.to_string(),
             };
             let kind = classify::report_kind(kind, &l, opts.markdown_docs);
             let get = |o: &Oid| -> Result<Counts> {
                 match &lang {
                     Some(l) => classify::find(&stats, o, l).map(|x| x.1).ok_or_else(|| anyhow!("blob {} not counted", git::hex(o))),
-                    None if c.sub => Ok(Counts { files: 1, text: 1, ..Default::default() }),
+                    None if c.fixed.is_some() => Ok(Counts { files: 1, text: 1, ..Default::default() }),
                     None => Ok(Counts::default()),
                 }
             };
@@ -474,7 +475,7 @@ pub fn compute(
                 }
                 St::Modified => {
                     ch.files_modified = 1;
-                    if c.sub {
+                    if c.fixed.is_some() {
                         (ch.lines_added, ch.lines_removed) = (1, 1);
                     } else if lang.is_some() {
                         let (o, n) = (get(&c.old)?, get(&c.new)?);
