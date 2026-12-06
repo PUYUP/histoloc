@@ -263,6 +263,60 @@ fn php_string(d: &[u8], mut i: usize, spans: &mut Vec<(usize, usize)>, q: Option
     d.len()
 }
 
+/// Is this assembly for AMD GPUs (LLVM's AMDGPU syntax), or another with ";" comments such as NASM? GNU
+/// assemblers for other processors and Go's use ";" and "#" otherwise.
+pub fn is_amdgpu(d: &[u8]) -> bool {
+    use regex::bytes::Regex;
+    use std::sync::LazyLock;
+    static RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^[ \t]*(;|\.amdgcn_target|\.amdhsa_|[sv]_(mov|load|store|waitcnt|add|mul|and|or|lshl|cmp|cbranch|endpgm|nop)[a-z0-9_]*[ \t]|[sv]_endpgm)").unwrap());
+    RE.is_match(&d[..d.len().min(1 << 20)])
+}
+
+/// AMD GPU assembly, as LLVM's assembler reads it: ";" and "//" start a comment anywhere, "#" only at the
+/// start of a line, and /* */.
+pub fn amdgpu(d: &[u8]) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut i = bom(d);
+    let mut start = true; // nothing but white space so far on this line
+    while i < d.len() {
+        match d[i] {
+            b'\n' => {
+                start = true;
+                i += 1;
+                continue;
+            }
+            b' ' | b'\t' | b'\r' => {
+                i += 1;
+                continue;
+            }
+            b';' => {
+                let e = eol(d, i);
+                spans.push((i, e));
+                i = e;
+            }
+            b'#' if start => {
+                let e = eol(d, i);
+                spans.push((i, e));
+                i = e;
+            }
+            b'/' if d.get(i + 1) == Some(&b'/') => {
+                let e = eol(d, i);
+                spans.push((i, e));
+                i = e;
+            }
+            b'/' if d.get(i + 1) == Some(&b'*') => {
+                let e = find(d, i + 2, b"*/").map_or(d.len(), |p| p + 2);
+                spans.push((i, e));
+                i = e;
+            }
+            b'"' => i = quoted(d, i, false),
+            _ => i += 1,
+        }
+        start = false;
+    }
+    spans
+}
+
 /// CSS, and with `slashes` Sass/SCSS and Less, where "//" starts a comment outside url(...).
 pub fn css(d: &[u8], slashes: bool) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
@@ -577,6 +631,8 @@ mod tests {
         ] {
             assert_eq!(n("a.tsx", text), want, "{text}");
         }
+        assert_eq!(n("k.s", "s_nop 0 # mid\n  # c\n.ascii \"x;y\" // c\ns_mov_b32 s0, 1 ;; c\n/* c\n*/ s_endpgm\n"), (4, 2, 0));
+        assert_eq!(n("k.hip", "// c\n__global__ void k() {}\n"), (1, 1, 0));
         assert_eq!(n("a.css", "a { b: url(//x/y.png); } /* c\n*/\n"), (1, 1, 0));
         assert_eq!(n("a.scss", "$a: 1; // c\n// c\nb { c: url(http://x); }\n"), (2, 1, 0));
         assert_eq!(n("a.ts", "let a = <T>b; // c\nlet c = x < y;\n// c\n"), (2, 1, 0));

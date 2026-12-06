@@ -78,8 +78,11 @@ Go, Rust, PHP, JavaScript/TypeScript dan CSS (5 Des 2026), diadu dengan go/parse
 | nakama | TypeScript, TSX, JavaScript | 1.390/1.390, 394/394, 31/31 |
 | koma | Rust, TypeScript, TSX | 1.020/1.020, 343/343, 262/262 |
 | laravel/rust-framework | Rust | 776/776 |
+| netra-kernel | Assembly GPU AMD, HIP (C++), header C, Python | 199/199 (LLVM `llvm-mc -as-lex`), 106/106 dan 30/30 (clang), 176/176 |
 
-Sumber yang memakai aturan 2: curl, PostgreSQL, CPython (5 Des 2026); Laravel (3 proyek), WordPress (2), Go, Rust, koma, nakama (6 Des 2026). Belum: Chromium, netra-kernel (menunggu pembaca Assembly). Memindahkan sumber: set `line_rules = 2`, set snapshot-nya `pending`, churn pair-nya `pending`, lalu antre `sync_source`.
+Assembly: dialek GPU AMD (LLVM) dibaca sendiri: `;` dan `//` komentar di mana saja, `#` hanya di awal baris, `/* */`. Dikenali dari isinya (instruksi `s_`/`v_`, direktif `.amdgcn`/`.amdhsa`, atau baris yang diawali `;`). Assembly lain (x86, ARM, Go) masih dibaca tokei. `.hip` = C++, `.amdgcn` = Assembly.
+
+Sumber yang memakai aturan 2: curl, PostgreSQL, CPython (5 Des 2026); Laravel (3 proyek), WordPress (2), Go, Rust, koma, nakama (6 Des 2026). netra-kernel (6 Des 2026). Belum: Chromium. Memindahkan sumber: set `line_rules = 2`, set snapshot-nya `pending`, churn pair-nya `pending`, lalu antre `sync_source`.
 
 ## Churn (baris ditambahkan / dibuang)
 

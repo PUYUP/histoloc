@@ -55,6 +55,7 @@ enum Reader {
     Jsx,
     Css,
     Scss,
+    Gas(L), // assembly: AMD GPU syntax read here, other assemblers by tokei
     Tokei(L),
 }
 
@@ -81,6 +82,7 @@ fn reader(l: L) -> Reader {
         L::JavaScript | L::TypeScript => Reader::Js,
         L::Jsx | L::Tsx => Reader::Jsx,
         L::Css => Reader::Css,
+        L::AssemblyGAS | L::Assembly => Reader::Gas(l),
         L::Sass | L::Less => Reader::Scss,
         L::Markdown | L::Mdx | L::Text | L::ReStructuredText | L::AsciiDoc | L::Org | L::Djot => Reader::Text,
         _ => Reader::Tokei(l),
@@ -107,8 +109,18 @@ pub fn name_key(name: &str) -> String {
     if lower.ends_with(".com") {
         return "com?".into();
     }
+    // HIP: C++ for GPUs; .amdgcn: AMD GPU assembly
+    if lower.ends_with(".hip") {
+        return L::Cpp.name().into();
+    }
+    if lower.ends_with(".amdgcn") {
+        return format!("asm:{}", L::AssemblyGAS.name());
+    }
+    // Keys of languages whose reader changed after rules 2 were in use get a new name, so that counts
+    // kept under the old one are not taken for the new reader: assembly (AMD GPU, 6 Dec 2026).
     match crate::classify::lang_key(name) {
-        Some((_, k)) if k == crate::classify::INC => "inc?".into(),
+        Some((_, k)) if k == crate::classify::INC => "inc2?".into(),
+        Some((l, _)) if matches!(l, L::AssemblyGAS | L::Assembly) => format!("asm:{}", l.name()),
         Some((_, k)) => k,
         None => "?".into(),
     }
@@ -124,10 +136,11 @@ fn resolve(key: &str, d: &[u8]) -> (String, Reader) {
         "m4" => ("Autoconf".into(), Reader::M4),
         "rc?" if d.windows(8).take(20_000).any(|w| w == b"#include") => ("Resource script".into(), Reader::C),
         "com?" if d.starts_with(b"$") => ("DCL".into(), Reader::Dcl),
-        "inc?" => {
+        "inc?" | "inc2?" => {
             let (l, name) = crate::classify::include_language(d);
             (name.into(), if name == "Include file" { Reader::Text } else { reader(l) })
         }
+        k if k.starts_with("asm:") => resolve(&k[4..], d),
         k => match L::from_name(k).or_else(|| crate::classify::language(&format!("x.{k}"))) {
             Some(l) if k.ends_with('?') => (l.name().into(), reader(l)),
             Some(l) => (k.to_string(), reader(l)),
@@ -146,7 +159,8 @@ pub fn key_language(key: &str) -> String {
         "m4" => "Autoconf".into(),
         "rc?" => "Resource script".into(),
         "com?" => "DCL".into(),
-        "inc?" => "Include file".into(),
+        "inc?" | "inc2?" => "Include file".into(),
+        k if k.starts_with("asm:") => k[4..].to_string(),
         "?" => TEXT.into(),
         k => k.to_string(),
     }
@@ -218,6 +232,8 @@ fn read(r: Reader, d: &[u8]) -> Lines {
         // plain JavaScript may hold JSX too (WordPress, React projects)
         Reader::Js => crate::langs::apply(&mut m, &crate::langs::js(d, false)),
         Reader::Jsx => crate::langs::apply(&mut m, &crate::langs::js(d, true)),
+        Reader::Gas(_) if crate::langs::is_amdgpu(d) => crate::langs::apply(&mut m, &crate::langs::amdgpu(d)),
+        Reader::Gas(l) => return read(Reader::Tokei(l), d),
         Reader::Css => crate::langs::apply(&mut m, &crate::langs::css(d, false)),
         Reader::Scss => crate::langs::apply(&mut m, &crate::langs::css(d, true)),
         Reader::Text => m.text(0, d.len()),
