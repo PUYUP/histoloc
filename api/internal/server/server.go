@@ -84,6 +84,9 @@ func (s *Server) Router() *gin.Engine {
 	api.POST("/projects/:id/refresh", s.refresh)
 	api.GET("/projects/:id/jobs", s.jobs)
 	api.GET("/projects/:id/churn", s.churn)
+	api.GET("/projects/:id/sizes", s.sizes)
+	api.GET("/projects/:id/test-ratio", s.testRatio)
+	api.GET("/projects/:id/simplify", s.simplify)
 	api.GET("/projects/:id/churn/commits", s.behindBar)
 	api.GET("/projects/:id/contributors", s.contributors)
 	api.GET("/projects/:id/activity", s.activity)
@@ -205,6 +208,105 @@ func (s *Server) churn(c *gin.Context) {
 		return
 	}
 	c.JSON(200, ch)
+}
+
+// GET /api/projects/:id/sizes?bucket=month&kinds=src,tests&count=pr|commit&algo=histogram|myers&series=
+func (s *Server) sizes(c *gin.Context) {
+	pid, ok := id(c)
+	if !ok {
+		return
+	}
+	bucket := c.DefaultQuery("bucket", "month")
+	switch bucket {
+	case "week", "month", "quarter", "year":
+	default:
+		c.JSON(400, gin.H{"error": "bucket must be week, month, quarter or year"})
+		return
+	}
+	kinds := kindsParam(c)
+	count := c.DefaultQuery("count", "pr")
+	if count != "pr" && count != "commit" {
+		c.JSON(400, gin.H{"error": "count must be pr or commit"})
+		return
+	}
+	algo := c.DefaultQuery("algo", "histogram")
+	if algo != "histogram" && algo != "myers" {
+		c.JSON(400, gin.H{"error": "algo must be histogram or myers"})
+		return
+	}
+	series := c.Query("series")
+	myers := algo == "myers"
+	perCommit := count == "commit"
+	slices.Sort(kinds)
+	key := fmt.Sprintf("sizes|%d|%s|%q|%q|%t|%t", pid, bucket, series, kinds, perCommit, myers)
+	r, err := s.cache.get(c.Request.Context(), pid, key, func(ctx context.Context) (any, error) {
+		return s.St.CommitSizes(ctx, pid, bucket, series, kinds, perCommit, myers)
+	})
+	if err != nil {
+		fail(c, err)
+		return
+	}
+	c.JSON(200, r)
+}
+
+// GET /api/projects/:id/test-ratio?series=&count=pr|commit&algo=histogram|myers
+func (s *Server) testRatio(c *gin.Context) {
+	pid, ok := id(c)
+	if !ok {
+		return
+	}
+	count := c.DefaultQuery("count", "pr")
+	if count != "pr" && count != "commit" {
+		c.JSON(400, gin.H{"error": "count must be pr or commit"})
+		return
+	}
+	algo := c.DefaultQuery("algo", "histogram")
+	if algo != "histogram" && algo != "myers" {
+		c.JSON(400, gin.H{"error": "algo must be histogram or myers"})
+		return
+	}
+	series := c.Query("series")
+	myers := algo == "myers"
+	perCommit := count == "commit"
+	key := fmt.Sprintf("testratio|%d|%q|%t|%t", pid, series, perCommit, myers)
+	r, err := s.cache.get(c.Request.Context(), pid, key, func(ctx context.Context) (any, error) {
+		return s.St.TestRatio(ctx, pid, series, perCommit, myers)
+	})
+	if err != nil {
+		fail(c, err)
+		return
+	}
+	c.JSON(200, r)
+}
+
+// GET /api/projects/:id/simplify?series=&count=pr|commit&algo=histogram|myers
+func (s *Server) simplify(c *gin.Context) {
+	pid, ok := id(c)
+	if !ok {
+		return
+	}
+	count := c.DefaultQuery("count", "pr")
+	if count != "pr" && count != "commit" {
+		c.JSON(400, gin.H{"error": "count must be pr or commit"})
+		return
+	}
+	algo := c.DefaultQuery("algo", "histogram")
+	if algo != "histogram" && algo != "myers" {
+		c.JSON(400, gin.H{"error": "algo must be histogram or myers"})
+		return
+	}
+	series := c.Query("series")
+	myers := algo == "myers"
+	perCommit := count == "commit"
+	key := fmt.Sprintf("simplify|%d|%q|%t|%t", pid, series, perCommit, myers)
+	r, err := s.cache.get(c.Request.Context(), pid, key, func(ctx context.Context) (any, error) {
+		return s.St.SimplifyWeeks(ctx, pid, series, perCommit, myers)
+	})
+	if err != nil {
+		fail(c, err)
+		return
+	}
+	c.JSON(200, r)
 }
 
 // The four statistics below go through the cache. Keys are built from the parsed parameters;

@@ -125,6 +125,15 @@ Verifikasi:
 - **Risiko tim** (`/api/projects/:id/risk`): per komponen, siapa yang menambah baris src + tests dalam 24 bulan terakhir pekerjaan (maks. 1.000 baris per commit per komponen, file dipindah = 0, commit AI dihitung untuk orang yang disebutnya), berapa orang yang menulis separuhnya, dan apakah penulis utamanya sudah 180 hari tidak commit. Selalu memakai diff Histogram. Ini ukuran sebaran pengetahuan, bukan kinerja orang.
 - **Hotspot:** file yang paling sering diubah (jumlah commit, jumlah orang, +/−), dari tabel `churn_files`. Proyek di atas 300.000 commit (`store.BigProject`) dibaca sekaligus, bukan per commit. Untuk Chromium ini butuh 2–4 menit di latar belakang, lalu hasilnya disimpan.
 
+## Kesehatan perubahan (6 Des 2026)
+
+Statistik tingkat proyek dari data yang sudah ada, tanpa peringkat orang:
+- **Ukuran perubahan** (`/api/projects/:id/sizes`): sebaran besar commit/PR per bulan (median, 90%, porsi perubahan raksasa).
+- **Rasio tes** (`/api/projects/:id/test-ratio`): baris tests baru dibanding baris src baru, per bulan.
+- **Minggu penyederhanaan** (`/api/projects/:id/simplify`): minggu ketika kode src berkurang sementara tes tetap atau bertambah.
+- **Kode yang cepat diubah lagi** (bagian umur kode): porsi baris baru per bulan yang sudah diubah atau dibuang dalam 2 dan 4 minggu.
+- Grafik churn juga per minggu.
+
 ## Cache statistik
 
 Hasil kueri statistik yang butuh 1 detik atau lebih (kontributor, aktivitas, hotspot, churn, garis waktu di project besar) disimpan di memori API dan di tabel `cached_results`, jadi tetap ada setelah restart. Hasil lama langsung ditampilkan, lalu dihitung ulang di latar belakang dalam sekitar semenit kalau churn baru selesai atau programnya berganti versi. Tabelnya boleh dikosongkan kapan saja.

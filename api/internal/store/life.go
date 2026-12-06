@@ -10,17 +10,26 @@ import (
 
 // LifeReport tells how long source and test lines live on the main branch.
 type LifeReport struct {
-	Series  []string     `json:"series"` // repositories it covers; empty = not computed
-	Until   *time.Time   `json:"until"`
-	Ages    []int        `json:"ages"`    // days; Alive lists below follow this order
-	Alive   []*float64   `json:"alive"`   // share of all lines still there at each age, null = too young to say
-	Written int64        `json:"written"` // lines ever written
-	Today   int64        `json:"today"`   // lines there today
-	Cohorts []LifeCohort `json:"cohorts"` // by the time lines were written, oldest first
-	Layers  []LifeLayer  `json:"layers"`  // lines of every cohort over time
-	AI      *LifeCompare `json:"ai,omitempty"`
-	Own     []string     `json:"own,omitempty"`     // directories counted although the statistics elsewhere call them vendor
-	Missing *LifeMissing `json:"missing,omitempty"` // why Series is empty
+	Series       []string         `json:"series"` // repositories it covers; empty = not computed
+	Until        *time.Time       `json:"until"`
+	Ages         []int            `json:"ages"`    // days; Alive lists below follow this order
+	Alive        []*float64       `json:"alive"`   // share of all lines still there at each age, null = too young to say
+	Written      int64            `json:"written"` // lines ever written
+	Today        int64            `json:"today"`   // lines there today
+	Cohorts      []LifeCohort     `json:"cohorts"` // by the time lines were written, oldest first
+	Layers       []LifeLayer      `json:"layers"`  // lines of every cohort over time
+	MonthlyChurn []LifeChurnMonth `json:"monthly_churn,omitempty"`
+	AI           *LifeCompare     `json:"ai,omitempty"`
+	Own          []string         `json:"own,omitempty"`     // directories counted although the statistics elsewhere call them vendor
+	Missing      *LifeMissing     `json:"missing,omitempty"` // why Series is empty
+}
+
+// LifeChurnMonth is the share of a month's new lines that were changed or removed within 2 and 4 weeks.
+type LifeChurnMonth struct {
+	At      time.Time `json:"at"`
+	Written int64     `json:"written"`
+	Weeks2  *float64  `json:"weeks2,omitempty"`
+	Weeks4  *float64  `json:"weeks4,omitempty"`
 }
 
 type LifeMissing struct {
@@ -258,7 +267,53 @@ func (r *LifeReport) fill(recs []lifeRecord, until int) {
 			r.Layers[i].Lines[c] = sum[c]
 		}
 	}
+	r.MonthlyChurn = monthlyChurn(recs)
 	r.AI = compareAI(recs, r.Ages)
+}
+
+var shortLifeAges = []int{14, 28}
+
+// monthlyChurn computes, per UTC month of birth, the share of new lines already changed or
+// removed within 2 weeks (14 days) and 4 weeks (28 days).
+func monthlyChurn(recs []lifeRecord) []LifeChurnMonth {
+	byMonth := map[time.Time][]lifeRecord{}
+	for _, x := range recs {
+		t := dayTime(x.day)
+		m := time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, time.UTC)
+		byMonth[m] = append(byMonth[m], x)
+	}
+	months := make([]time.Time, 0, len(byMonth))
+	for m := range byMonth {
+		months = append(months, m)
+	}
+	sort.Slice(months, func(i, j int) bool { return months[i].Before(months[j]) })
+
+	out := make([]LifeChurnMonth, 0, len(months))
+	for _, m := range months {
+		group := byMonth[m]
+		var written int64
+		for _, x := range group {
+			written += x.born
+		}
+		if written == 0 {
+			continue
+		}
+		s := survival(group, nil, shortLifeAges)
+		if s[0] == nil && s[1] == nil {
+			continue
+		}
+		item := LifeChurnMonth{At: m, Written: written}
+		if s[0] != nil {
+			v := 1 - *s[0]
+			item.Weeks2 = &v
+		}
+		if s[1] != nil {
+			v := 1 - *s[1]
+			item.Weeks4 = &v
+		}
+		out = append(out, item)
+	}
+	return out
 }
 
 func compareAI(recs []lifeRecord, ages []int) *LifeCompare {

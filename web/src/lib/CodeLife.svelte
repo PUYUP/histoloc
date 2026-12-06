@@ -1,6 +1,7 @@
 <script>
   import { num, short, day } from './fmt.js';
   import StackedArea from './StackedArea.svelte';
+  import ShortLifeChart from './ShortLifeChart.svelte';
 
   let { report, multi = false } = $props();
 
@@ -83,6 +84,11 @@
     </table></div>
   </div>
 
+  {#if report.monthly_churn?.length}
+    <div class="title churn">New code changed or removed soon after, by month</div>
+    <ShortLifeChart months={report.monthly_churn} />
+  {/if}
+
   {#if cmp}
     <div class="title ai">Do lines of commits crediting AI last as long?</div>
     <p class="verdict">{cmp.verdict}</p>
@@ -113,6 +119,7 @@
   .none { margin: 0; }
   .note { margin: 14px 0 0; }
   .title { font-size: 13px; font-weight: 600; margin-bottom: 4px; }
+  .churn { margin-top: 22px; }
   .ai { margin-top: 26px; font-size: 15px; }
   .verdict { margin: 2px 0 10px; }
   i { width: 10px; height: 10px; border-radius: 2px; display: inline-block; flex: none; }

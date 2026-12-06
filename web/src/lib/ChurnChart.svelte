@@ -5,7 +5,7 @@
 
   /** buckets: [{at, commits, added, removed, net_code}] already summed over the chosen series.
    *  onpick(bucket, label): a period was clicked, or chosen with the arrows and Enter */
-  let { buckets = [], bucket = 'month', netLabel = 'Net code', onpick = () => {} } = $props();
+  let { buckets = [], bucket = 'month', netLabel = 'Net code', highlight = new Set(), onpick = () => {} } = $props();
 
   const H = 300;
   const M = { top: 14, right: 16, bottom: 30, left: 56 };
@@ -91,6 +91,9 @@
     <span><i style="background: var(--add)"></i>Lines added</span>
     <span><i style="background: var(--del)"></i>Lines removed</span>
     <span><i class="line"></i>{netLabel}</span>
+    {#if bucket === 'week' && highlight.size}
+      <span><i style="background: var(--series-3); opacity: 0.35"></i>Simplification week</span>
+    {/if}
   </div>
 
   {#if n === 0}
@@ -105,6 +108,9 @@
       {/each}
 
       {#each buckets as b, i}
+        {#if highlight.has(+new Date(b.at))}
+          <rect x={bx(i)} y={M.top} width={Math.max(2, bw)} height={ih} style="fill: var(--series-3)" opacity="0.18" />
+        {/if}
         <path d={bar(bx(i), bw, y(0), y(b.added))} style="fill: var(--add)" opacity={hover === null || hover === i ? 1 : 0.45} />
         <path d={bar(bx(i), bw, y(0), y(-b.removed))} style="fill: var(--del)" opacity={hover === null || hover === i ? 1 : 0.45} />
         {#if i % labelEvery === 0}
@@ -132,6 +138,7 @@
         <div class="row"><i style="background: var(--add)"></i>Added<b class="num"><Delta v={b.added} kind="add" /></b></div>
         <div class="row"><i style="background: var(--del)"></i>Removed<b class="num"><Delta v={b.removed} kind="del" /></b></div>
         <div class="row total"><i class="line"></i>{netLabel}<b class="num"><Delta v={b.net_code} kind="net" /></b></div>
+        {#if highlight.has(+new Date(b.at))}<div class="simp">Simplification week</div>{/if}
         {#if b.commits}<div class="muted">Click for the commits</div>{/if}
       </div>
     {/if}
@@ -169,4 +176,5 @@
   .row { display: flex; align-items: center; gap: 6px; padding: 1px 0; }
   .row b { margin-left: auto; font-weight: 600; }
   .total { border-top: 1px solid var(--border); margin-top: 3px; padding-top: 3px; }
+  .simp { color: var(--series-3); font-weight: 600; margin-top: 3px; }
 </style>

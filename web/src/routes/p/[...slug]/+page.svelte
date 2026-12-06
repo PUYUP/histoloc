@@ -12,6 +12,9 @@
   import AIShare from '$lib/AIShare.svelte';
   import TeamRisk from '$lib/TeamRisk.svelte';
   import CodeLife from '$lib/CodeLife.svelte';
+  import CommitSizes from '$lib/CommitSizes.svelte';
+  import TestRatioChart from '$lib/TestRatioChart.svelte';
+  import SimplifyWeeks from '$lib/SimplifyWeeks.svelte';
   import SurvivingCode from '$lib/SurvivingCode.svelte';
   import Languages from '$lib/Languages.svelte';
 
@@ -31,6 +34,7 @@
   let bucket = $state(null); // chosen automatically from the time span until the user picks one
   let churnSeries = $state('all');
   let churnView = $state('chart');
+  let weekWindow = $state('2y');
   // One choice for everything below "Changes", remembered in the browser. Until something is
   // chosen: git's own counts (Myers) of all files where available, as people know them from GitHub.
   const savedText = (k) => {
@@ -95,6 +99,9 @@
   let churnQuery = $state({});
   let hotspots = $state([]);
   let aiReport = $state(null);
+  let sizeReport = $state(null);
+  let testRatioReport = $state(null);
+  let simplifyReport = $state(null);
   let riskReport = $state(null);
   let lifeReport = $state(null);
 
@@ -109,6 +116,9 @@
       error = e.message;
     }
     loadChurn();
+    loadSizes();
+    loadTestRatio();
+    loadSimplify();
   }
 
   function autoBucket() {
@@ -135,6 +145,52 @@
       if (seq === churnSeq) churn = null;
     }
     if (seq === churnSeq) churnLoading = false;
+  }
+
+  let sizeSeq = 0;
+  async function loadSizes() {
+    if (!pid) return;
+    const seq = ++sizeSeq;
+    const series = churnSeries === 'all' ? '' : churnSeries;
+    const b = bucket ?? autoBucket();
+    try {
+      const r = await api.sizes(pid, {
+        bucket: b === 'day' ? 'week' : b,
+        series,
+        kinds: [...changeKinds].join(','),
+        count: churnCount,
+        algo
+      });
+      if (seq === sizeSeq) sizeReport = r;
+    } catch {
+      if (seq === sizeSeq) sizeReport = null;
+    }
+  }
+
+  let testRatioSeq = 0;
+  async function loadTestRatio() {
+    if (!pid) return;
+    const seq = ++testRatioSeq;
+    const series = churnSeries === 'all' ? '' : churnSeries;
+    try {
+      const r = await api.testRatio(pid, { series, count: churnCount, algo });
+      if (seq === testRatioSeq) testRatioReport = r;
+    } catch {
+      if (seq === testRatioSeq) testRatioReport = null;
+    }
+  }
+
+  let simplifySeq = 0;
+  async function loadSimplify() {
+    if (!pid) return;
+    const seq = ++simplifySeq;
+    const series = churnSeries === 'all' ? '' : churnSeries;
+    try {
+      const r = await api.simplify(pid, { series, count: churnCount, algo });
+      if (seq === simplifySeq) simplifyReport = r;
+    } catch {
+      if (seq === simplifySeq) simplifyReport = null;
+    }
   }
 
   let peopleSeq = 0; // only the latest request may update the tables
@@ -186,6 +242,25 @@
     if (pid && points.length) loadChurn();
   });
 
+  $effect(() => {
+    bucket;
+    changeKinds;
+    churnCount;
+    churnSeries;
+    algo;
+    if (pid && points.length) loadSizes();
+  });
+
+  $effect(() => {
+    churnCount;
+    churnSeries;
+    algo;
+    if (pid && points.length) {
+      loadTestRatio();
+      loadSimplify();
+    }
+  });
+
   let churnSeriesNames = $derived([...new Set((churn?.buckets ?? []).map((b) => b.series))]);
   // sum the chosen series per bucket
   let churnBuckets = $derived.by(() => {
@@ -202,7 +277,17 @@
   const pickChurn = (b, label) => (picked = {
     list: 'churn/commits', at: b.at, label, query: { ...churnQuery, series: churnSeries === 'all' ? '' : churnSeries }
   });
-  let churnTotals = $derived(churnBuckets.reduce((t, b) => ({
+  let visibleChurnBuckets = $derived.by(() => {
+    if ((bucket ?? autoBucket()) !== 'week' || weekWindow === 'all') return churnBuckets;
+    const n = weekWindow === '52w' ? 52 : 104;
+    return churnBuckets.length > n ? churnBuckets.slice(-n) : churnBuckets;
+  });
+  let simplifyHighlight = $derived(
+    (bucket ?? autoBucket()) === 'week'
+      ? new Set((simplifyReport?.all_weeks ?? []).map((d) => +new Date(d)))
+      : new Set()
+  );
+  let churnTotals = $derived(visibleChurnBuckets.reduce((t, b) => ({
     commits: t.commits + b.commits, added: t.added + b.added, removed: t.removed + b.removed
   }), { commits: 0, added: 0, removed: 0 }));
 
@@ -445,6 +530,13 @@
         <button class:on={churnView === 'chart'} onclick={() => (churnView = 'chart')}>Chart</button>
         <button class:on={churnView === 'table'} onclick={() => (churnView = 'table')}>Table</button>
       </div>
+      {#if (bucket ?? autoBucket()) === 'week' && churnBuckets.length > 52}
+        <div class="seg" role="group" aria-label="weekly range">
+          {#each [['52w', '52w'], ['2y', '2y'], ['all', 'All']] as [w, l]}
+            <button class:on={weekWindow === w} onclick={() => (weekWindow = w)}>{l}</button>
+          {/each}
+        </div>
+      {/if}
     </div>
     <div class:stale={churnLoading} aria-busy={churnLoading}>
     <p class="muted small churn-sum">
@@ -452,13 +544,13 @@
       ({kindsText}){#if churn?.pending}{' '}· analysing: {num(churn.done)} of {num(churn.done + churn.pending)} commits done{/if}{#if churnLoading}{' '}· <b>updating…</b>{/if}
     </p>
     {#if churnView === 'chart'}
-      <ChurnChart buckets={churnBuckets} bucket={bucket ?? autoBucket()} {netLabel} onpick={pickChurn} />
+      <ChurnChart buckets={visibleChurnBuckets} bucket={bucket ?? autoBucket()} {netLabel} highlight={simplifyHighlight} onpick={pickChurn} />
     {:else}
       <div class="scroll">
         <table>
           <thead><tr><th>Period</th><th class="num">Commits</th><th class="num">Added</th><th class="num">Removed</th><th class="num">{netLabel}</th></tr></thead>
           <tbody>
-            {#each churnBuckets.slice().reverse() as b}
+            {#each visibleChurnBuckets.slice().reverse() as b}
               <tr>
                 <td>{day(b.at)}</td><td class="num">{#if b.commits}<button class="link" onclick={() => pickChurn(b, `${churnQuery.bucket} from ${day(b.at)}`)}>{num(b.commits)}</button>{:else}0{/if}</td>
                 <td class="num"><Delta v={b.added} kind="add" /></td><td class="num"><Delta v={b.removed} kind="del" /></td>
@@ -480,6 +572,15 @@
     {/if}
     Weeks start on Sunday.
   </p>
+
+  <h3>Change size</h3>
+  <div class="card"><CommitSizes report={sizeReport} bucket={(bucket ?? autoBucket()) === 'day' ? 'week' : (bucket ?? autoBucket())} {kindsText} /></div>
+
+  <h3>Test ratio in new code</h3>
+  <div class="card"><TestRatioChart report={testRatioReport} /></div>
+
+  <h3>Simplification weeks</h3>
+  <div class="card"><SimplifyWeeks report={simplifyReport} onpick={(at) => (picked = { list: 'churn/commits', at, label: `week of ${day(at)}`, query: { bucket: 'week', kinds: 'src,tests', count: churnCount, algo, series: churnSeries === 'all' ? '' : churnSeries } })} /></div>
 
   <h3>AI contribution</h3>
   <div class="card"><AIShare report={aiReport} bucket={bucket ?? autoBucket()} {kindsText} /></div>

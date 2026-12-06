@@ -27,6 +27,9 @@ export const api = {
   behind: (id, list, q) => req(`/api/projects/${id}/${list}?${new URLSearchParams(q)}`),
   hotspots: (id, q) => req(`/api/projects/${id}/hotspots?${new URLSearchParams(q)}`),
   churn: (id, bucket, kinds, count, algo) => req(`/api/projects/${id}/churn?bucket=${bucket}&kinds=${kinds}&count=${count}&algo=${algo}`),
+  sizes: (id, q) => req(`/api/projects/${id}/sizes?${new URLSearchParams(q)}`),
+  testRatio: (id, q) => req(`/api/projects/${id}/test-ratio?${new URLSearchParams(q)}`),
+  simplify: (id, q) => req(`/api/projects/${id}/simplify?${new URLSearchParams(q)}`),
   submit: (url) => req('/api/projects', { method: 'POST', body: JSON.stringify({ url }) }),
   refresh: (id) => req(`/api/projects/${id}/refresh`, { method: 'POST' }),
   events: (id) => new EventSource(`/api/projects/${id}/events`)
