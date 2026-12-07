@@ -18,6 +18,7 @@
       limitsText: ['It is computed from the history of the code alone. Nobody has read the code.', 'It says nothing about quality, security, licences, the product or the people. Use it to decide what to ask, not as a verdict.',
         'Who wrote a part is not who understands it best: reviews, design and advice leave no trace in the code.'],
       rules: `How points are marked: one person wrote two thirds of the recent code, or at least ${100 * RULES.onePerson}% of parts that make up half of it (risk); one person wrote a third, such parts make up a fifth, or fewer than three people wrote half of it (look into); the main author of parts with at least ${100 * RULES.awayShare}% of it has been away for ${RULES.awayDays} days; no change for ${RULES.idleDays} days; less than ${100 * RULES.fewTests}% tests.`,
+      eng: 'Engineering practices', sizeLabel: 'Median change size', p90Label: '90th percentile', giantLabel: 'Changes over 1,000 lines', testNewLabel: 'Tests added vs src added', simpLabel: 'Simplification weeks', bench: 'Compared to public projects',
       made: 'Made with'
     },
     id: {
@@ -32,6 +33,7 @@
       limitsText: ['Laporan ini dihitung dari sejarah kode saja. Tidak ada yang membaca isi kodenya.', 'Laporan ini tidak menilai kualitas, keamanan, lisensi, produk, atau orangnya. Gunakan untuk menentukan apa yang perlu ditanyakan, bukan sebagai vonis.',
         'Penulis sebuah bagian belum tentu orang yang paling memahaminya, karena ulasan, rancangan, dan saran tidak terekam di kode.'],
       rules: `Cara menandai: satu orang menulis dua pertiga kode terbaru, atau paling sedikit ${100 * RULES.onePerson}% dari bagian-bagian yang mencakup separuhnya (risiko); satu orang menulis sepertiga, bagian seperti itu mencakup seperlima, atau kurang dari tiga orang menulis separuhnya (perlu dicek); penulis utama dari bagian yang mencakup paling sedikit ${100 * RULES.awayShare}% tidak aktif ${RULES.awayDays} hari; tidak ada perubahan selama ${RULES.idleDays} hari; pengujian kurang dari ${100 * RULES.fewTests}%.`,
+      eng: 'Praktik rekayasa', sizeLabel: 'Median ukuran perubahan', p90Label: 'Persentil ke-90', giantLabel: 'Perubahan > 1.000 baris', testNewLabel: 'Tes baru dibanding src baru', simpLabel: 'Minggu penyederhanaan', bench: 'Dibandingkan proyek publik',
       made: 'Dibuat dengan'
     }
   };
@@ -54,11 +56,15 @@
       const timeline = await api.timeline(slug);
       const q = { kinds: 'src,tests', bots: 0, ai: 1, algo: 'histogram', series: '' };
       // a part that cannot be had leaves a gap, not an empty page
-      const [risk, life, ai, languages, recent, hotspots] = await Promise.all([
+      const [risk, life, ai, languages, recent, hotspots, sizes, testRatio, simplify, benchmark] = await Promise.all([
         api.risk(timeline.id), api.life(timeline.id), api.ai(timeline.id, { ...q, bucket: 'year' }), api.languages(timeline.id),
-        api.contributors(timeline.id, { ...q, ai: 0, period: '90d', sort: 'commits', limit: 10 }), api.hotspots(timeline.id, { ...q, period: '1y', limit: 25 })
+        api.contributors(timeline.id, { ...q, ai: 0, period: '90d', sort: 'commits', limit: 10 }), api.hotspots(timeline.id, { ...q, period: '1y', limit: 25 }),
+        api.sizes(timeline.id, { bucket: 'quarter', kinds: 'src,tests', count: 'pr', algo: 'histogram' }),
+        api.testRatio(timeline.id, { count: 'pr', algo: 'histogram' }),
+        api.simplify(timeline.id, { count: 'pr', algo: 'histogram' }),
+        api.benchmark(timeline.id)
       ].map((p) => p.catch(() => null)));
-      if (page.params.slug === slug) data = { timeline, risk, life, ai, languages, recent, hotspots, now: Date.now() };
+      if (page.params.slug === slug) data = { timeline, risk, life, ai, languages, recent, hotspots, sizes, testRatio, simplify, benchmark, now: Date.now() };
     })().catch((e) => { if (page.params.slug === slug) error = e.message; });
   });
   const setLang = (l) => goto(`?lang=${l}`, { replaceState: true, noScroll: true, keepFocus: true });
@@ -124,6 +130,27 @@
           <tbody>{#each data.hotspots.filter((h) => handWritten(h.path)).slice(0, 7) as h}<tr><td class="path">{h.path}</td><td class="num">{num(h.commits)}</td><td class="num">{num(h.authors)}</td></tr>{/each}</tbody>
         </table>
         <p class="muted small">{t.hotNote}</p></div>
+      {/if}
+      {#if data.sizes?.commits || data.testRatio?.buckets?.length || data.simplify?.weeks}
+        <div class="keep"><h3>{t.eng}</h3>
+        <table>
+          <tbody>
+            {#if data.sizes?.commits}
+              <tr><td>{t.sizeLabel}</td><td class="num">{num(Math.round(data.sizes.median))}</td></tr>
+              <tr><td>{t.p90Label}</td><td class="num">{num(Math.round(data.sizes.p90))}</td></tr>
+              <tr><td>{t.giantLabel}</td><td class="num">{(100 * data.sizes.giant_share).toFixed(1)}% ({num(data.sizes.giant_count)} / {num(data.sizes.commits)})</td></tr>
+            {/if}
+            {#if data.testRatio?.ratio != null}
+              <tr><td>{t.testNewLabel}</td><td class="num">{(100 * data.testRatio.ratio).toFixed(1)}%</td></tr>
+            {/if}
+            {#if data.simplify?.weeks}
+              <tr><td>{t.simpLabel}</td><td class="num">{num(data.simplify.count)} / {num(data.simplify.weeks)} (−{num(data.simplify.src_reduced)} src)</td></tr>
+            {/if}
+            {#if data.benchmark?.test_share}
+              <tr><td>{t.bench} ({t.testNewLabel.split(' ')[0]})</td><td class="num">{data.benchmark.test_share.percentile}th percentile ({num(data.benchmark.total_projects)} projects)</td></tr>
+            {/if}
+          </tbody>
+        </table></div>
       {/if}
     </section>
 

@@ -40,7 +40,7 @@ func (s *Server) timeline(c *gin.Context) {
 	c.JSON(200, t)
 }
 
-// GET /badge/<slug>.svg?metric=code|lines|growth|ai
+// GET /badge/<slug>.svg?metric=code|lines|growth|ai|tests|survival
 func (s *Server) badge(c *gin.Context) {
 	slug, ok := strings.CutSuffix(strings.Trim(c.Param("slug"), "/"), ".svg")
 	if !ok {
@@ -66,6 +66,21 @@ func (s *Server) badge(c *gin.Context) {
 			var r *store.AIReport
 			if r, err = s.aiResult(c.Request.Context(), t.ID, store.PeopleFilter{Kinds: []string{"src", "tests"}}, "month"); err == nil && r.Commits > 0 {
 				value = fmt.Sprintf("%.0f%%", 100*float64(r.AICommits)/float64(r.Commits))
+			}
+		case "tests":
+			label = "test share"
+			if t, err = s.timelineResult(c.Request.Context(), slug); err == nil && len(t.Points) > 0 {
+				last := t.Points[len(t.Points)-1]
+				if tot := last.Src + last.Tests; tot > 0 {
+					value = fmt.Sprintf("%.0f%%", 100*float64(last.Tests)/float64(tot))
+				}
+			}
+		case "survival":
+			label = "90d code survival"
+			if lr, err := s.lifeResult(c.Request.Context(), t.ID); err == nil {
+				if r, ok := lr.(*store.LifeReport); ok && len(r.Alive) > 2 && r.Alive[2] != nil {
+					value = fmt.Sprintf("%.0f%%", 100**r.Alive[2])
+				}
 			}
 		default:
 			value = share.Short(t.Latest.Code)

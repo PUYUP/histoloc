@@ -13,6 +13,7 @@
   <a href="/" class="brand">histoloc</a>
   <span class="tag">Historical Line of Code</span>
   <nav>
+    <a href="/org">Portfolios</a>
     <a href="/compare">Compare</a>
     {#if session.user}
       <a class="me" href={profilePath(session.user)}><Avatar user={session.user} size={24} />{session.user.name}</a>

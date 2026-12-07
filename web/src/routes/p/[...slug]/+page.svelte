@@ -11,6 +11,7 @@
   import Share from '$lib/Share.svelte';
   import AIShare from '$lib/AIShare.svelte';
   import TeamRisk from '$lib/TeamRisk.svelte';
+  import Benchmark from '$lib/Benchmark.svelte';
   import CodeLife from '$lib/CodeLife.svelte';
   import CommitSizes from '$lib/CommitSizes.svelte';
   import TestRatioChart from '$lib/TestRatioChart.svelte';
@@ -103,6 +104,7 @@
   let testRatioReport = $state(null);
   let simplifyReport = $state(null);
   let riskReport = $state(null);
+  let benchmarkReport = $state(null);
   let lifeReport = $state(null);
 
   async function load() {
@@ -111,6 +113,7 @@
       project = p;
       points = s;
       api.risk(pid).then((r) => (riskReport = r)).catch(() => {});
+      api.benchmark(pid).then((r) => (benchmarkReport = r)).catch(() => {});
       api.life(pid).then((r) => (lifeReport = r)).catch(() => {});
     } catch (e) {
       error = e.message;
@@ -312,6 +315,7 @@
     return () => es.close();
   });
 
+  let orgSlug = $derived(project?.slug?.includes('/') ? project.slug.split('/').slice(0, -1).join('/') : '');
   let checked = $derived(lastCheck(project?.sources));
   let lastCommit = $derived(heads.map((p) => p.at).filter(Boolean).sort((a, b) => +new Date(a) - +new Date(b)).at(-1));
   let now = $state(Date.now());
@@ -401,7 +405,7 @@
         {#if checked}<span title={new Date(checked.at).toLocaleString()}>{checked.failed ? 'Last check failed' : 'Last checked'} {ago(checked.at, now)}</span>{:else}Not checked yet{/if}{#if lastCommit}{' · '}<span title={new Date(lastCommit).toLocaleString()}>latest commit {day(lastCommit)}</span>{/if}
       </div>
     </div>
-    <div class="actions"><button onclick={copyLink}>{copied ? 'Link copied' : 'Copy link'}</button><a href="/report/{project.slug}">Report</a><a href="/compare?p={encodeURIComponent(project.slug)}">Compare</a><button onclick={refresh} disabled={checking}>Refresh</button></div>
+    <div class="actions"><button onclick={copyLink}>{copied ? 'Link copied' : 'Copy link'}</button><a href="/report/{project.slug}">Report</a>{#if orgSlug}<a href="/org/{orgSlug}">Portfolio</a>{/if}<a href="/compare?p={encodeURIComponent(project.slug)}">Compare</a><button onclick={refresh} disabled={checking}>Refresh</button></div>
   </div>
   {#if notice}<p class="muted" role="status">{notice}</p>{/if}
 
@@ -673,6 +677,9 @@
 
   <h2 class="part">Team risk</h2>
   <div class="card"><TeamRisk report={riskReport} multi={project.sources.length > 1} /></div>
+
+  <h2 class="part">Benchmark</h2>
+  <div class="card"><Benchmark report={benchmarkReport} /></div>
 
   <h2 class="part">Releases</h2>
   <p class="muted small since">Lines vs previous compare with the release before it in the same major version; the first release of a major with the first one of the major before. They always use the Histogram diff, over all kinds of files.</p>

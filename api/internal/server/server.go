@@ -88,6 +88,9 @@ func (s *Server) Router() *gin.Engine {
 	api.GET("/projects/:id/sizes", s.sizes)
 	api.GET("/projects/:id/test-ratio", s.testRatio)
 	api.GET("/projects/:id/simplify", s.simplify)
+	api.GET("/projects/:id/benchmark", s.benchmark)
+	api.GET("/org", s.org)
+	api.GET("/orgs", s.orgs)
 	api.GET("/projects/:id/churn/commits", s.behindBar)
 	api.GET("/projects/:id/contributors", s.contributors)
 	api.GET("/projects/:id/activity", s.activity)
@@ -313,6 +316,50 @@ func (s *Server) simplify(c *gin.Context) {
 	key := fmt.Sprintf("simplify|%d|%q|%t|%t", pid, series, perCommit, myers)
 	r, err := s.cache.get(c.Request.Context(), pid, key, func(ctx context.Context) (any, error) {
 		return s.St.SimplifyWeeks(ctx, pid, series, perCommit, myers)
+	})
+	if err != nil {
+		fail(c, err)
+		return
+	}
+	c.JSON(200, r)
+}
+
+// GET /api/projects/:id/benchmark
+func (s *Server) benchmark(c *gin.Context) {
+	pid, ok := id(c)
+	if !ok {
+		return
+	}
+	key := fmt.Sprintf("benchmark|%d", pid)
+	r, err := s.cache.get(c.Request.Context(), pid, key, func(ctx context.Context) (any, error) {
+		return s.St.Benchmark(ctx, pid)
+	})
+	if err != nil {
+		fail(c, err)
+		return
+	}
+	c.JSON(200, r)
+}
+
+// GET /api/org?prefix=github.com/laravel
+func (s *Server) org(c *gin.Context) {
+	prefix := strings.Trim(c.Query("prefix"), "/")
+	if prefix == "" {
+		c.JSON(400, gin.H{"error": "prefix is required"})
+		return
+	}
+	r, err := s.St.OrgPortfolio(c.Request.Context(), prefix)
+	if err != nil {
+		fail(c, err)
+		return
+	}
+	c.JSON(200, r)
+}
+
+// GET /api/orgs
+func (s *Server) orgs(c *gin.Context) {
+	r, err := s.cache.get(c.Request.Context(), 0, "home|orgs", func(ctx context.Context) (any, error) {
+		return s.St.ListOrgs(ctx)
 	})
 	if err != nil {
 		fail(c, err)

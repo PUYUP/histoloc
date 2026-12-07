@@ -31,6 +31,9 @@ export const api = {
   sizes: (id, q) => req(`/api/projects/${id}/sizes?${new URLSearchParams(q)}`),
   testRatio: (id, q) => req(`/api/projects/${id}/test-ratio?${new URLSearchParams(q)}`),
   simplify: (id, q) => req(`/api/projects/${id}/simplify?${new URLSearchParams(q)}`),
+  benchmark: (id) => req(`/api/projects/${id}/benchmark`),
+  org: (prefix) => req(`/api/org?prefix=${encodeURIComponent(prefix)}`),
+  orgs: () => req('/api/orgs'),
   submit: (url) => req('/api/projects', { method: 'POST', body: JSON.stringify({ url }) }),
   refresh: (id) => req(`/api/projects/${id}/refresh`, { method: 'POST' }),
   events: (id) => new EventSource(`/api/projects/${id}/events`)

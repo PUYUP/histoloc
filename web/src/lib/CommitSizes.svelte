@@ -1,5 +1,5 @@
 <script>
-  import { num, short } from './fmt.js';
+  import { day, num, short } from './fmt.js';
   import { dateTicks, niceScale } from './ticks.js';
 
   let { report = null, bucket = 'month', kindsText = '' } = $props();
@@ -106,6 +106,32 @@
       {/if}
     </div>
   {/if}
+
+  {#if report.ai}
+    <div class="ai-cmp">
+      <div class="title">How big are commits crediting AI?</div>
+      <table>
+        <thead><tr><th>Group</th><th class="num">Commits</th><th class="num">Median</th><th class="num">90th pct</th><th class="num">&gt; 1,000 lines</th></tr></thead>
+        <tbody>
+          <tr>
+            <td>Crediting AI</td>
+            <td class="num">{num(report.ai.with.commits)}</td>
+            <td class="num">{num(Math.round(report.ai.with.median))}</td>
+            <td class="num">{num(Math.round(report.ai.with.p90))}</td>
+            <td class="num">{pct(report.ai.with.giant_share)} <span class="muted">({num(report.ai.with.giant_count)})</span></td>
+          </tr>
+          <tr>
+            <td>Other commits</td>
+            <td class="num">{num(report.ai.others.commits)}</td>
+            <td class="num">{num(Math.round(report.ai.others.median))}</td>
+            <td class="num">{num(Math.round(report.ai.others.p90))}</td>
+            <td class="num">{pct(report.ai.others.giant_share)} <span class="muted">({num(report.ai.others.giant_count)})</span></td>
+          </tr>
+        </tbody>
+      </table>
+      <p class="muted small note">Commits since {day(report.ai.since)}, merges and bots left out.</p>
+    </div>
+  {/if}
 {/if}
 
 <style>
@@ -131,4 +157,7 @@
   .tip-h { font-weight: 600; margin-bottom: 4px; }
   .row { display: flex; align-items: center; gap: 6px; padding: 1px 0; }
   .row b { margin-left: auto; font-weight: 600; }
+  .ai-cmp { margin-top: 18px; max-width: 640px; }
+  .title { font-size: 13px; font-weight: 600; margin-bottom: 6px; }
+  .note { margin: 8px 0 0; }
 </style>
