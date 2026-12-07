@@ -31,6 +31,294 @@ fn quoted(d: &[u8], mut i: usize, lines: bool) -> usize {
     d.len()
 }
 
+/// PostgreSQL / SQL: `--` line comments, nested `/* ... */` block comments, standard `'...'`
+/// (with `''` escapes), `E'...'` C-escape strings, `"..."` identifiers, and `$tag$...$tag$`.
+pub fn sql(d: &[u8]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut i = bom(d);
+    while i < d.len() {
+        match d[i] {
+            b'-' if d.get(i + 1) == Some(&b'-') => {
+                let s = i;
+                i = eol(d, i + 2);
+                out.push((s, i));
+            }
+            b'/' if d.get(i + 1) == Some(&b'*') => {
+                let s = i;
+                i += 2;
+                let mut depth = 1usize;
+                while i < d.len() && depth > 0 {
+                    if d[i..].starts_with(b"/*") {
+                        depth += 1;
+                        i += 2;
+                    } else if d[i..].starts_with(b"*/") {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                out.push((s, i));
+            }
+            b'e' | b'E' if d.get(i + 1) == Some(&b'\'') && (i == 0 || !word(d[i - 1])) => {
+                i = sql_escape_string(d, i + 2);
+            }
+            b'\'' | b'"' => i = sql_quote(d, i),
+            b'$' => {
+                if let Some(tag_end) = sql_dollar_tag(d, i) {
+                    let tag = &d[i..tag_end];
+                    i = find(d, tag_end, tag).map_or(d.len(), |e| e + tag.len());
+                } else {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    out
+}
+
+fn sql_quote(d: &[u8], mut i: usize) -> usize {
+    let q = d[i];
+    i += 1;
+    while i < d.len() {
+        if d[i] == q {
+            if d.get(i + 1) == Some(&q) {
+                i += 2;
+                continue;
+            }
+            return i + 1;
+        }
+        i += 1;
+    }
+    d.len()
+}
+
+fn sql_escape_string(d: &[u8], mut i: usize) -> usize {
+    while i < d.len() {
+        match d[i] {
+            b'\\' => i = (i + 2).min(d.len()),
+            b'\'' if d.get(i + 1) == Some(&b'\'') => i += 2,
+            b'\'' => return i + 1,
+            _ => i += 1,
+        }
+    }
+    d.len()
+}
+
+fn sql_dollar_tag(d: &[u8], i: usize) -> Option<usize> {
+    if d.get(i + 1) == Some(&b'$') {
+        return Some(i + 2);
+    }
+    let first = *d.get(i + 1)?;
+    if !(first.is_ascii_alphabetic() || first == b'_' || first >= 0x80) {
+        return None;
+    }
+    let mut j = i + 2;
+    while j < d.len() {
+        let b = d[j];
+        if b == b'$' {
+            return Some(j + 1);
+        }
+        if !(b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80) {
+            return None;
+        }
+        j += 1;
+    }
+    None
+}
+
+/// HTML5: `<!-- ... -->` (plus `--!>` and abrupt `<!-->` / `<!--->`), attribute quotes,
+/// `<textarea>` / `<title>` RCDATA, and embedded JS/CSS in `<script>` / `<style>`.
+pub fn html(d: &[u8]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut i = bom(d);
+    while i < d.len() {
+        let Some(rel) = d[i..].iter().position(|b| *b == b'<') else { break };
+        i += rel;
+        if d[i..].starts_with(b"<!--") {
+            let end = if d.get(i + 4) == Some(&b'>') {
+                i + 5
+            } else if d.get(i + 4..i + 6) == Some(b"->") {
+                i + 6
+            } else {
+                let mut j = i + 4;
+                while j < d.len() {
+                    if d[j..].starts_with(b"-->") {
+                        j += 3;
+                        break;
+                    }
+                    if d[j..].starts_with(b"--!>") {
+                        j += 4;
+                        break;
+                    }
+                    j += 1;
+                }
+                j
+            };
+            out.push((i, end));
+            i = end;
+            continue;
+        }
+        if matches!(d.get(i + 1), Some(b'!' | b'/' | b'?')) {
+            i = d[i + 2..].iter().position(|b| *b == b'>').map_or(d.len(), |p| i + 2 + p + 1);
+            continue;
+        }
+        if d.get(i + 1).is_some_and(|b| b.is_ascii_alphabetic()) {
+            let name_start = i + 1;
+            let mut j = name_start;
+            while j < d.len() && !matches!(d[j], b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' | b'>' | b'/') {
+                j += 1;
+            }
+            let tag = &d[name_start..j];
+            let attrs_start = j;
+            while j < d.len() && d[j] != b'>' {
+                if matches!(d[j], b'"' | b'\'') {
+                    let q = d[j];
+                    j += 1;
+                    while j < d.len() && d[j] != q {
+                        j += 1;
+                    }
+                    if j < d.len() {
+                        j += 1;
+                    }
+                } else {
+                    j += 1;
+                }
+            }
+            let attrs = &d[attrs_start..j];
+            let body_start = if j < d.len() { j + 1 } else { d.len() };
+            if tag.eq_ignore_ascii_case(b"script") {
+                let (body_end, after) = html_close(d, body_start, b"script");
+                if html_script_is_js(attrs) {
+                    for (s, e) in js(&d[body_start..body_end], false) {
+                        out.push((body_start + s, body_start + e));
+                    }
+                }
+                i = after;
+            } else if tag.eq_ignore_ascii_case(b"style") {
+                let (body_end, after) = html_close(d, body_start, b"style");
+                for (s, e) in css(&d[body_start..body_end], false) {
+                    out.push((body_start + s, body_start + e));
+                }
+                i = after;
+            } else if tag.eq_ignore_ascii_case(b"textarea") || tag.eq_ignore_ascii_case(b"title") {
+                let (_, after) = html_close(d, body_start, tag);
+                i = after;
+            } else {
+                i = body_start;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn html_close(d: &[u8], from: usize, tag: &[u8]) -> (usize, usize) {
+    let mut i = from;
+    while i + 2 + tag.len() <= d.len() {
+        if d[i] == b'<'
+            && d[i + 1] == b'/'
+            && d[i + 2..i + 2 + tag.len()].eq_ignore_ascii_case(tag)
+            && matches!(d.get(i + 2 + tag.len()), Some(b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' | b'>' | b'/') | None)
+        {
+            let after = d[i + 2 + tag.len()..].iter().position(|b| *b == b'>').map_or(d.len(), |p| i + 2 + tag.len() + p + 1);
+            return (i, after);
+        }
+        i += 1;
+    }
+    (d.len(), d.len())
+}
+
+fn html_script_is_js(attrs: &[u8]) -> bool {
+    let mut i = 0;
+    while i < attrs.len() {
+        while i < attrs.len() && matches!(attrs[i], b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' | b'/') {
+            i += 1;
+        }
+        let ns = i;
+        while i < attrs.len() && !matches!(attrs[i], b'=' | b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' | b'/') {
+            i += 1;
+        }
+        let name = &attrs[ns..i];
+        while i < attrs.len() && matches!(attrs[i], b' ' | b'\t' | b'\n' | b'\r' | b'\x0c') {
+            i += 1;
+        }
+        let mut val: &[u8] = b"";
+        if i < attrs.len() && attrs[i] == b'=' {
+            i += 1;
+            while i < attrs.len() && matches!(attrs[i], b' ' | b'\t' | b'\n' | b'\r' | b'\x0c') {
+                i += 1;
+            }
+            if i < attrs.len() && matches!(attrs[i], b'"' | b'\'') {
+                let q = attrs[i];
+                i += 1;
+                let vs = i;
+                while i < attrs.len() && attrs[i] != q {
+                    i += 1;
+                }
+                val = &attrs[vs..i];
+                if i < attrs.len() {
+                    i += 1;
+                }
+            } else {
+                let vs = i;
+                while i < attrs.len() && !matches!(attrs[i], b' ' | b'\t' | b'\n' | b'\r' | b'\x0c') {
+                    i += 1;
+                }
+                val = &attrs[vs..i];
+            }
+        }
+        if name.eq_ignore_ascii_case(b"type") {
+            let v = val.trim_ascii();
+            return v.is_empty()
+                || v.eq_ignore_ascii_case(b"module")
+                || v.eq_ignore_ascii_case(b"text/javascript")
+                || v.eq_ignore_ascii_case(b"application/javascript")
+                || v.eq_ignore_ascii_case(b"application/ecmascript")
+                || v.eq_ignore_ascii_case(b"text/ecmascript");
+        }
+    }
+    true
+}
+
+/// Java: `//` (no line splice), `/* ... */`, strings, chars, and `""" ... """` text blocks.
+pub fn java(d: &[u8]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut i = bom(d);
+    while i < d.len() {
+        match d[i] {
+            b'/' if d.get(i + 1) == Some(&b'/') => {
+                let s = i;
+                i = eol(d, i + 2);
+                out.push((s, i));
+            }
+            b'/' if d.get(i + 1) == Some(&b'*') => {
+                let s = i;
+                i = find(d, i + 2, b"*/").map_or(d.len(), |e| e + 2);
+                out.push((s, i));
+            }
+            b'"' if d.get(i..i + 3) == Some(b"\"\"\"") => {
+                i += 3;
+                while i < d.len() {
+                    if d[i] == b'\\' {
+                        i = (i + 2).min(d.len());
+                    } else if d.get(i..i + 3) == Some(b"\"\"\"") {
+                        i += 3;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'"' | b'\'' => i = quoted(d, i, false),
+            _ => i += 1,
+        }
+    }
+    out
+}
+
 /// Go. Directives (//go:build, //go:embed, //line ...) and the C code above `import "C"` change the
 /// program, so they are code.
 pub fn go(d: &[u8]) -> Vec<(usize, usize)> {
@@ -270,6 +558,61 @@ pub fn is_amdgpu(d: &[u8]) -> bool {
     use std::sync::LazyLock;
     static RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^[ \t]*(;|\.amdgcn_target|\.amdhsa_|[sv]_(mov|load|store|waitcnt|add|mul|and|or|lshl|cmp|cbranch|endpgm|nop)[a-z0-9_]*[ \t]|[sv]_endpgm)").unwrap());
     RE.is_match(&d[..d.len().min(1 << 20)])
+}
+
+/// GNU/Clang/Go assembly (x86, x86_64, ARM, ARM64): `//`, `/* ... */`, and `#` or `@` before
+/// any code on the line (except C preprocessor directives like `#include`/`#define`/`#if`).
+pub fn gas(d: &[u8]) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut i = bom(d);
+    let mut line_code = false;
+    while i < d.len() {
+        match d[i] {
+            b'\n' => {
+                line_code = false;
+                i += 1;
+            }
+            b' ' | b'\t' | b'\r' => i += 1,
+            b'/' if d.get(i + 1) == Some(&b'/') => {
+                let e = eol(d, i);
+                spans.push((i, e));
+                i = e;
+            }
+            b'/' if d.get(i + 1) == Some(&b'*') => {
+                let e = find(d, i + 2, b"*/").map_or(d.len(), |p| p + 2);
+                spans.push((i, e));
+                i = e;
+            }
+            b'#' if !line_code && !is_cpp_directive(&d[i + 1..]) => {
+                let e = eol(d, i);
+                spans.push((i, e));
+                i = e;
+            }
+            b'@' if !line_code => {
+                let e = eol(d, i);
+                spans.push((i, e));
+                i = e;
+            }
+            b'"' | b'\'' => {
+                line_code = true;
+                i = quoted(d, i, false);
+            }
+            _ => {
+                line_code = true;
+                i += 1;
+            }
+        }
+    }
+    spans
+}
+
+fn is_cpp_directive(after_hash: &[u8]) -> bool {
+    let rest = after_hash.trim_ascii_start();
+    let len = rest.iter().position(|b| !b.is_ascii_alphabetic()).unwrap_or(rest.len());
+    matches!(
+        &rest[..len],
+        b"include" | b"define" | b"undef" | b"if" | b"ifdef" | b"ifndef" | b"elif" | b"else" | b"endif" | b"pragma" | b"error" | b"warning" | b"line"
+    )
 }
 
 /// AMD GPU assembly, as LLVM's assembler reads it: ";" and "//" start a comment anywhere, "#" only at the
@@ -636,5 +979,49 @@ mod tests {
         assert_eq!(n("a.css", "a { b: url(//x/y.png); } /* c\n*/\n"), (1, 1, 0));
         assert_eq!(n("a.scss", "$a: 1; // c\n// c\nb { c: url(http://x); }\n"), (2, 1, 0));
         assert_eq!(n("a.ts", "let a = <T>b; // c\nlet c = x < y;\n// c\n"), (2, 1, 0));
+    }
+
+    #[test]
+    fn java_reader() {
+        for (text, want) in [
+            ("class A {\n  // c \\\n  int x = 1;\n  String s = \"/* not\"; /* c\n  */\n}\n", (4, 2, 0)),
+            ("class B {\n  String tb = \"\"\"\n    // not a comment\n    /* also not */\n    \\\"\\\"\\\"\n    \"\"\";\n  /** doc\n   * line\n   */\n  char q = '\"'; // c\n}\n", (8, 3, 0)),
+            (
+                "package demo;\n\n/**\n * Javadoc comment\n * with multiple lines\n */\npublic class EdgeCases {\n    // trailing backslash should NOT splice next line \\\n    int afterBackslashComment = 1;\n\n    String s1 = \"/* not a comment */ // also not\";\n    String s2 = \"escaped quote \\\" // still string\";\n    char q1 = '\"'; // comment after char\n    char q2 = '\\'';\n\n    String tb = \"\"\"\n        // inside text block\n        /* also inside text block */\n        \\\"\\\"\\\" still inside\n        \"\"\"; // comment after text block\n\n    /* multi-line\n       comment */ int inlineCode = 2;\n}\n",
+                (14, 6, 4),
+            ),
+        ] {
+            assert_eq!(n("A.java", text), want, "{text}");
+        }
+    }
+
+    #[test]
+    fn html_reader() {
+        for (text, want) in [
+            ("<!DOCTYPE html>\n<!-- c\n-->\n<div title=\"<!-- not -->\">\n  <textarea><!-- literal --></textarea>\n  <title><!-- literal --></title>\n  <!--> <!-- c --!>\n</div>\n", (5, 3, 0)),
+            ("<script>\n// js comment\nconst x = '<!--';\n</script>\n<script type=\"application/json\">\n{\"a\": \"// not js\"}\n</script>\n<style>\n/* css\n*/ body { color: red; }\n</style>\n", (9, 2, 0)),
+        ] {
+            assert_eq!(n("index.html", text), want, "{text}");
+        }
+    }
+
+    #[test]
+    fn gas_x86_arm() {
+        for (text, want) in [
+            ("# x86 comment\n#define FOO 1\nmovq $1, %rax # inline\nnop ; nop\n.asciz \"/* not */ // not\"\n/* multi\n   comment */\n", (4, 3, 0)),
+            ("@ arm32 comment\nmov x0, #42 // arm64\n  # full line\n.text\n", (2, 2, 0)),
+        ] {
+            assert_eq!(n("a.s", text), want, "{text}");
+        }
+    }
+
+    #[test]
+    fn sql_postgres() {
+        for (text, want) in [
+            ("-- line comment\nSELECT 1; /* outer /* inner */\nstill comment */\nSELECT 'it''s -- not /* comment */';\n", (2, 2, 0)),
+            ("SELECT 'backslash \\'; -- comment after literal backslash\nSELECT E'escaped \\' -- still string';\nSELECT \"col--name\", $tag$\n-- inside dollar quote\n/* also inside */\n$tag$;\n-- end\n", (6, 1, 0)),
+        ] {
+            assert_eq!(n("a.sql", text), want, "{text}");
+        }
     }
 }

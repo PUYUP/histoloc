@@ -29,8 +29,8 @@ impl Lines {
 /// Version of the memo rows made with line rules 2 (`blob_stats.ver`, `tree_stats.ver`). Raise it whenever
 /// a reader changes how a file is counted: rows of other versions are never read, so nothing counted
 /// by an earlier reader is reused. 2: first readers (5 Dec 2026); 3: AMD GPU assembly, HIP; 4: links are
-/// one line of text, as submodules (6 Dec 2026).
-pub const MEMO_VER: i32 = 4;
+/// one line of text, as submodules (6 Dec 2026); 5: Java, HTML, x86/ARM assembly, and SQL readers.
+pub const MEMO_VER: i32 = 5;
 
 /// Memo version of a source's line rules.
 pub fn memo_ver(rules: i32) -> i32 {
@@ -62,6 +62,9 @@ enum Reader {
     Go,
     Rust,
     Php,
+    Java,
+    Html,
+    Sql,
     Js,
     Jsx,
     Css,
@@ -90,6 +93,9 @@ fn reader(l: L) -> Reader {
         L::Go => Reader::Go,
         L::Rust => Reader::Rust,
         L::Php => Reader::Php,
+        L::Java => Reader::Java,
+        L::Html => Reader::Html,
+        L::Sql => Reader::Sql,
         L::JavaScript | L::TypeScript => Reader::Js,
         L::Jsx | L::Tsx => Reader::Jsx,
         L::Css => Reader::Css,
@@ -240,11 +246,14 @@ fn read(r: Reader, d: &[u8]) -> Lines {
         Reader::Go => crate::langs::apply(&mut m, &crate::langs::go(d)),
         Reader::Rust => crate::langs::apply(&mut m, &crate::langs::rust(d)),
         Reader::Php => crate::langs::apply(&mut m, &crate::langs::php(d)),
+        Reader::Java => crate::langs::apply(&mut m, &crate::langs::java(d)),
+        Reader::Html => crate::langs::apply(&mut m, &crate::langs::html(d)),
+        Reader::Sql => crate::langs::apply(&mut m, &crate::langs::sql(d)),
         // plain JavaScript may hold JSX too (WordPress, React projects)
         Reader::Js => crate::langs::apply(&mut m, &crate::langs::js(d, false)),
         Reader::Jsx => crate::langs::apply(&mut m, &crate::langs::js(d, true)),
         Reader::Gas(_) if crate::langs::is_amdgpu(d) => crate::langs::apply(&mut m, &crate::langs::amdgpu(d)),
-        Reader::Gas(l) => return read(Reader::Tokei(l), d),
+        Reader::Gas(_) => crate::langs::apply(&mut m, &crate::langs::gas(d)),
         Reader::Css => crate::langs::apply(&mut m, &crate::langs::css(d, false)),
         Reader::Scss => crate::langs::apply(&mut m, &crate::langs::css(d, true)),
         Reader::Text => m.text(0, d.len()),
