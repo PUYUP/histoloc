@@ -76,6 +76,7 @@ func (s *Server) Router() *gin.Engine {
 	api.DELETE("/me", s.deleteMe)
 	api.DELETE("/me/submissions/:id", s.removeSubmission)
 	api.GET("/projects", s.listProjects)
+	api.GET("/highlights", s.highlights)
 	api.POST("/projects", s.submit)
 	api.GET("/resolve", s.resolve)
 	api.GET("/timeline", s.timeline)
@@ -130,6 +131,17 @@ func (s *Server) listProjects(c *gin.Context) {
 		return
 	}
 	c.JSON(200, ps)
+}
+
+func (s *Server) highlights(c *gin.Context) {
+	r, err := s.cache.get(c.Request.Context(), 0, "home|highlights", func(ctx context.Context) (any, error) {
+		return s.St.Highlights(ctx)
+	})
+	if err != nil {
+		fail(c, err)
+		return
+	}
+	c.JSON(200, r)
 }
 
 // GET /api/resolve?slug=github.com/user/repo -> {id}

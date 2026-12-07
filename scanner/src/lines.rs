@@ -29,7 +29,7 @@ impl Lines {
 /// Version of the memo rows made with line rules 2 (`blob_stats.ver`, `tree_stats.ver`). Raise it whenever
 /// a reader changes how a file is counted: rows of other versions are never read, so nothing counted
 /// by an earlier reader is reused. 2: first readers (5 Dec 2026); 3: AMD GPU assembly, HIP; 4: links are
-/// one line of text, as submodules (6 Dec 2026); 5: Java, HTML, x86/ARM assembly, and SQL readers.
+/// one line of text, as submodules (6 Dec 2026); 5: Java, HTML, x86/ARM assembly, SQL, Swift, Kotlin.
 pub const MEMO_VER: i32 = 5;
 
 /// Memo version of a source's line rules.
@@ -65,6 +65,8 @@ enum Reader {
     Java,
     Html,
     Sql,
+    Swift,
+    Kotlin,
     Js,
     Jsx,
     Css,
@@ -96,6 +98,8 @@ fn reader(l: L) -> Reader {
         L::Java => Reader::Java,
         L::Html => Reader::Html,
         L::Sql => Reader::Sql,
+        L::Swift => Reader::Swift,
+        L::Kotlin => Reader::Kotlin,
         L::JavaScript | L::TypeScript => Reader::Js,
         L::Jsx | L::Tsx => Reader::Jsx,
         L::Css => Reader::Css,
@@ -249,6 +253,8 @@ fn read(r: Reader, d: &[u8]) -> Lines {
         Reader::Java => crate::langs::apply(&mut m, &crate::langs::java(d)),
         Reader::Html => crate::langs::apply(&mut m, &crate::langs::html(d)),
         Reader::Sql => crate::langs::apply(&mut m, &crate::langs::sql(d)),
+        Reader::Swift => crate::langs::apply(&mut m, &crate::langs::swift(d)),
+        Reader::Kotlin => crate::langs::apply(&mut m, &crate::langs::kotlin(d)),
         // plain JavaScript may hold JSX too (WordPress, React projects)
         Reader::Js => crate::langs::apply(&mut m, &crate::langs::js(d, false)),
         Reader::Jsx => crate::langs::apply(&mut m, &crate::langs::js(d, true)),

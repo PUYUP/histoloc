@@ -31,6 +31,175 @@ fn quoted(d: &[u8], mut i: usize, lines: bool) -> usize {
     d.len()
 }
 
+/// Nested `/* ... */` block comment (used by SQL, Swift, Kotlin).
+fn nested_block_comment(d: &[u8], mut i: usize) -> usize {
+    i += 2;
+    let mut depth = 1usize;
+    while i < d.len() && depth > 0 {
+        if d[i..].starts_with(b"/*") {
+            depth += 1;
+            i += 2;
+        } else if d[i..].starts_with(b"*/") {
+            depth -= 1;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    i
+}
+
+/// Swift: `//`, nested `/* ... */`, `#"...""#` / `"""..."""` strings with `\#(...)` interpolation.
+pub fn swift(d: &[u8]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    swift_code(d, bom(d), &mut out, false);
+    out
+}
+
+fn swift_code(d: &[u8], mut i: usize, out: &mut Vec<(usize, usize)>, in_interp: bool) -> usize {
+    let mut parens = 0usize;
+    while i < d.len() {
+        match d[i] {
+            b'/' if d.get(i + 1) == Some(&b'/') => {
+                let s = i;
+                i = eol(d, i + 2);
+                out.push((s, i));
+            }
+            b'/' if d.get(i + 1) == Some(&b'*') => {
+                let s = i;
+                i = nested_block_comment(d, i);
+                out.push((s, i));
+            }
+            b'#' => {
+                let mut hashes = 0usize;
+                while d.get(i + hashes) == Some(&b'#') {
+                    hashes += 1;
+                }
+                if d.get(i + hashes) == Some(&b'"') {
+                    i = swift_string(d, i + hashes, hashes, out);
+                } else {
+                    i += hashes;
+                }
+            }
+            b'"' => i = swift_string(d, i, 0, out),
+            b'(' if in_interp => {
+                parens += 1;
+                i += 1;
+            }
+            b')' if in_interp => {
+                if parens == 0 {
+                    return i + 1;
+                }
+                parens -= 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    d.len()
+}
+
+fn swift_string(d: &[u8], mut i: usize, hashes: usize, out: &mut Vec<(usize, usize)>) -> usize {
+    let multi = d.get(i..i + 3) == Some(b"\"\"\"");
+    i += if multi { 3 } else { 1 };
+    while i < d.len() {
+        if d[i] == b'\n' && !multi {
+            return i;
+        }
+        if d[i] == b'\\' && d.get(i + 1..i + 1 + hashes).is_some_and(|s| s.iter().all(|b| *b == b'#')) {
+            let after = i + 1 + hashes;
+            if d.get(after) == Some(&b'(') {
+                i = swift_code(d, after + 1, out, true);
+                continue;
+            }
+            i = (after + 1).min(d.len());
+            continue;
+        }
+        let qlen = if multi { 3 } else { 1 };
+        if (multi && d.get(i..i + 3) == Some(b"\"\"\"") || !multi && d[i] == b'"')
+            && d.get(i + qlen..i + qlen + hashes).is_some_and(|s| s.iter().all(|b| *b == b'#'))
+        {
+            return i + qlen + hashes;
+        }
+        i += 1;
+    }
+    d.len()
+}
+
+/// Kotlin: `//`, nested `/* ... */`, `'...'`, `` `...` ``, `"..."` and `"""..."""` with `${...}`.
+pub fn kotlin(d: &[u8]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    kotlin_code(d, bom(d), &mut out, false);
+    out
+}
+
+fn kotlin_code(d: &[u8], mut i: usize, out: &mut Vec<(usize, usize)>, in_interp: bool) -> usize {
+    let mut braces = 0usize;
+    while i < d.len() {
+        match d[i] {
+            b'/' if d.get(i + 1) == Some(&b'/') => {
+                let s = i;
+                i = eol(d, i + 2);
+                out.push((s, i));
+            }
+            b'/' if d.get(i + 1) == Some(&b'*') => {
+                let s = i;
+                i = nested_block_comment(d, i);
+                out.push((s, i));
+            }
+            b'"' if d.get(i..i + 3) == Some(b"\"\"\"") => i = kotlin_string(d, i + 3, true, out),
+            b'"' => i = kotlin_string(d, i + 1, false, out),
+            b'\'' => i = quoted(d, i, false),
+            b'`' => {
+                i += 1;
+                while i < d.len() && d[i] != b'`' && d[i] != b'\n' {
+                    i += 1;
+                }
+                if i < d.len() && d[i] == b'`' {
+                    i += 1;
+                }
+            }
+            b'{' if in_interp => {
+                braces += 1;
+                i += 1;
+            }
+            b'}' if in_interp => {
+                if braces == 0 {
+                    return i + 1;
+                }
+                braces -= 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    d.len()
+}
+
+fn kotlin_string(d: &[u8], mut i: usize, raw: bool, out: &mut Vec<(usize, usize)>) -> usize {
+    while i < d.len() {
+        if !raw && d[i] == b'\\' {
+            i = (i + 2).min(d.len());
+            continue;
+        }
+        if !raw && d[i] == b'\n' {
+            return i;
+        }
+        if d[i] == b'$' && d.get(i + 1) == Some(&b'{') {
+            i = kotlin_code(d, i + 2, out, true);
+            continue;
+        }
+        if raw && d.get(i..i + 3) == Some(b"\"\"\"") {
+            return i + 3;
+        }
+        if !raw && d[i] == b'"' {
+            return i + 1;
+        }
+        i += 1;
+    }
+    d.len()
+}
+
 /// PostgreSQL / SQL: `--` line comments, nested `/* ... */` block comments, standard `'...'`
 /// (with `''` escapes), `E'...'` C-escape strings, `"..."` identifiers, and `$tag$...$tag$`.
 pub fn sql(d: &[u8]) -> Vec<(usize, usize)> {
@@ -45,19 +214,7 @@ pub fn sql(d: &[u8]) -> Vec<(usize, usize)> {
             }
             b'/' if d.get(i + 1) == Some(&b'*') => {
                 let s = i;
-                i += 2;
-                let mut depth = 1usize;
-                while i < d.len() && depth > 0 {
-                    if d[i..].starts_with(b"/*") {
-                        depth += 1;
-                        i += 2;
-                    } else if d[i..].starts_with(b"*/") {
-                        depth -= 1;
-                        i += 2;
-                    } else {
-                        i += 1;
-                    }
-                }
+                i = nested_block_comment(d, i);
                 out.push((s, i));
             }
             b'e' | b'E' if d.get(i + 1) == Some(&b'\'') && (i == 0 || !word(d[i - 1])) => {
@@ -1023,5 +1180,17 @@ mod tests {
         ] {
             assert_eq!(n("a.sql", text), want, "{text}");
         }
+    }
+
+    #[test]
+    fn swift_and_kotlin() {
+        assert_eq!(
+            n("A.swift", "// c \\\nlet a = 1\n/* outer /* inner */ still */\nlet s = #\"/* not */ \\#(1 /* c */ + 2) \\#\"x\"#\"#\nlet m = \"\"\"\n// text\n\"\"\"\n"),
+            (5, 2, 0)
+        );
+        assert_eq!(
+            n("A.kt", "// c \\\nval a = 1\n/* outer /* inner */ */\nfun `// id`() {}\nval r = \"\"\"\\/* not */ ${1 /* c */}\"\"\"\n"),
+            (3, 2, 0)
+        );
     }
 }

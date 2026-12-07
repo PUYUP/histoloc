@@ -12,6 +12,7 @@ export const api = {
   removeSubmission: (id) => req(`/api/me/submissions/${id}`, { method: 'DELETE' }),
   deleteMe: () => req('/api/me', { method: 'DELETE' }),
   projects: () => req('/api/projects'),
+  highlights: () => req('/api/highlights'),
   resolve: (slug) => req(`/api/resolve?slug=${encodeURIComponent(slug)}`),
   timeline: (slug) => req(`/api/timeline?slug=${encodeURIComponent(slug)}`),
   project: (id) => req(`/api/projects/${id}`),
