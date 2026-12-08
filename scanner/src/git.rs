@@ -274,7 +274,7 @@ impl Scratch {
                 .unwrap_or_default();
             v.push(CommitAuthor {
                 sha: oid_from_hex(f[0])?,
-                name: f[1].trim().to_string(),
+                name: clean_name(f[1]),
                 email: f[2].trim().to_string(),
                 coauthors,
                 title: f.get(4).map(|t| t.trim().chars().take(200).collect()).unwrap_or_default(),
@@ -817,7 +817,15 @@ pub fn parse_person(s: &str) -> Option<(String, String)> {
     if email.is_empty() {
         return None;
     }
-    Some((name.trim().to_string(), email.to_string()))
+    Some((clean_name(name), email.to_string()))
+}
+
+/// A name as it should be shown: a mistyped command can leave "--author=" in it, as in Bitcoin's
+/// "--author=Satoshi Nakamoto" (2010).
+pub fn clean_name(name: &str) -> String {
+    let n = name.trim();
+    let n = n.strip_prefix("--author=").unwrap_or(n);
+    n.trim_matches(|c: char| c == '"' || c == '\'' || c.is_whitespace()).to_string()
 }
 
 /// Automation accounts; hidden from contributor rankings by default.
@@ -1121,6 +1129,13 @@ for (n, e, tool) in [
         ] {
             assert_eq!(ai_trailer(line), tool, "{line}");
         }
+    }
+
+    #[test]
+    fn names_without_command_leftovers() {
+        assert_eq!(super::clean_name("--author=Satoshi Nakamoto"), "Satoshi Nakamoto");
+        assert_eq!(super::clean_name(" --author=\"A B\" "), "A B");
+        assert_eq!(super::clean_name("Ada Lovelace"), "Ada Lovelace");
     }
 
     #[test]
