@@ -30,8 +30,8 @@ impl Lines {
 /// a reader changes how a file is counted: rows of other versions are never read, so nothing counted
 /// by an earlier reader is reused. 2: first readers (5 Dec 2026); 3: AMD GPU assembly, HIP; 4: links are
 /// one line of text, as submodules (6 Dec 2026); 5: Java, HTML, x86/ARM assembly, SQL, Swift, Kotlin; 6: Scheme,
-/// Nix, Fish, Qt translations and forms, SageMath, XPM, Doxyfile, Cap'n Proto (8 Dec 2026).
-pub const MEMO_VER: i32 = 6;
+/// Nix, Fish, Qt translations and forms, SageMath, XPM, Doxyfile, Cap'n Proto (8 Dec 2026); 7: PO files, Django and Jinja template comments (8 Dec 2026).
+pub const MEMO_VER: i32 = 7;
 
 /// Memo version of a source's line rules.
 pub fn memo_ver(rules: i32) -> i32 {
@@ -107,6 +107,7 @@ fn reader(l: L) -> Reader {
         L::Jsx | L::Tsx => Reader::Jsx,
         L::Css => Reader::Css,
         L::AssemblyGAS | L::Assembly => Reader::Gas(l),
+        L::Po => Reader::Hash,
         L::Scheme => Reader::Scheme,
         L::Nix => Reader::Nix,
         L::Fish => Reader::Shell,
@@ -291,6 +292,10 @@ fn read(r: Reader, d: &[u8]) -> Lines {
         Reader::Rust => crate::langs::apply(&mut m, &crate::langs::rust(d)),
         Reader::Php => crate::langs::apply(&mut m, &crate::langs::php(d)),
         Reader::Java => crate::langs::apply(&mut m, &crate::langs::java(d)),
+        // Django and Jinja templates: their comments are left out of the page as well
+        Reader::Html if d.windows(2).any(|w| w == b"{%" || w == b"{#" || w == b"{{") => {
+            crate::langs::apply(&mut m, &crate::langs::union(crate::langs::html(d), crate::langs::template_comments(d)))
+        }
         Reader::Html => crate::langs::apply(&mut m, &crate::langs::html(d)),
         Reader::Sql => crate::langs::apply(&mut m, &crate::langs::sql(d)),
         Reader::Swift => crate::langs::apply(&mut m, &crate::langs::swift(d)),

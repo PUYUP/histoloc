@@ -94,9 +94,20 @@ Bitcoin (8 Des 2026), total 959.059 baris = git di 3.099 file:
 
 `.ts` yang isinya XML = terjemahan Qt ("Qt Linguist"), bukan TypeScript. SageMath (`.sage`) dibaca sebagai Python; wasit Python menolak sintaks Sage, dicek manual. Bot Bitcoin: `merge-script`, `DrahtBot`.
 
+Flask, FastAPI, Django (8 Des 2026), total = git (36.338, 417.735, 1.124.657 baris):
+
+| Bahasa | Wasit | Flask | FastAPI | Django |
+|---|---|---|---|---|
+| Python | Python 3.13 | 83/83 | 1.233/1.233 | 2.943/2.943 (1 file uji sengaja tidak valid) |
+| JavaScript | Babel 7 | – | 4/4 | 110/110 (1 template Django berakhiran `.js`) |
+| HTML + komentar template | tree-sitter HTML/CSS/JS + lexer Django dan Jinja | 20/20 | 5/5 | 371/371 |
+| CSS, YAML, TOML, SVG, XML, shell, SQL, Make | tree-sitter | 22/22 | 106/106 | 128/128 |
+
+Template Django dan Jinja: `{# ... #}` dan `{% comment %} ... {% endcomment %}` = komentar (tidak ikut tampil di halaman). File `.po`: baris yang diawali `#` = komentar, menurut format gettext.
+
 Assembly: dialek GPU AMD (LLVM) dibaca sendiri: `;` dan `//` komentar di mana saja, `#` hanya di awal baris, `/* */`. Dikenali dari isinya (instruksi `s_`/`v_`, direktif `.amdgcn`/`.amdhsa`, atau baris yang diawali `;`). Assembly lain (x86, ARM, Go) masih dibaca tokei. `.hip` = C++, `.amdgcn` = Assembly.
 
-Sumber yang memakai aturan 2: curl, PostgreSQL, CPython (5 Des 2026); Laravel (3 proyek), WordPress (2), Go, Rust, koma, nakama (6 Des 2026). netra-kernel (6 Des 2026); Bitcoin (8 Des 2026). Belum: Chromium. Memindahkan sumber: set `line_rules = 2`, set snapshot-nya `pending`, churn pair-nya `pending`, lalu antre `sync_source`.
+Sumber yang memakai aturan 2: curl, PostgreSQL, CPython (5 Des 2026); Laravel (3 proyek), WordPress (2), Go, Rust, koma, nakama (6 Des 2026). netra-kernel (6 Des 2026); Bitcoin, Flask, FastAPI, Django (8 Des 2026). Belum: Chromium. Memindahkan sumber: set `line_rules = 2`, set snapshot-nya `pending`, churn pair-nya `pending`, lalu antre `sync_source`.
 
 ## Churn (baris ditambahkan / dibuang)
 

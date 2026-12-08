@@ -918,6 +918,60 @@ fn nix_code(d: &[u8], mut i: usize, spans: &mut Vec<(usize, usize)>, brace: bool
     d.len()
 }
 
+/// Comments of Django and Jinja templates: {# ... #}, and Django's {% comment %} ... {% endcomment %}.
+/// They are left out of the page, so the page is the same without them.
+pub fn template_comments(d: &[u8]) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while let Some(p) = find(d, i, b"{") {
+        i = p;
+        if d[i..].starts_with(b"{#") {
+            let e = find(d, i + 2, b"#}").map_or(d.len(), |q| q + 2);
+            spans.push((i, e));
+            i = e;
+        } else if d[i..].starts_with(b"{%") && tag_name(d, i) == b"comment" {
+            let mut k = i;
+            let mut e = d.len();
+            while let Some(q) = find(d, k + 2, b"{%") {
+                if tag_name(d, q) == b"endcomment" {
+                    e = find(d, q, b"%}").map_or(d.len(), |r| r + 2);
+                    break;
+                }
+                k = q;
+            }
+            spans.push((i, e));
+            i = e;
+        } else {
+            i += 1;
+        }
+    }
+    spans
+}
+
+/// The word after "{%" (and an optional "-" of Jinja's whitespace control).
+fn tag_name(d: &[u8], i: usize) -> &[u8] {
+    let mut k = i + 2;
+    while matches!(d.get(k), Some(b' ' | b'\t' | b'-' | b'+')) {
+        k += 1;
+    }
+    let n = d[k..].iter().take_while(|b| b.is_ascii_alphanumeric() || **b == b'_').count();
+    &d[k..k + n]
+}
+
+/// Two sorted lists of spans as one, overlapping spans joined.
+pub fn union(a: Vec<(usize, usize)>, b: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    let mut all: Vec<(usize, usize)> = a.into_iter().chain(b).collect();
+    all.sort();
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for (s, e) in all {
+        match out.last_mut() {
+            Some(last) if s <= last.1 => last.1 = last.1.max(e),
+            _ => out.push((s, e)),
+        }
+    }
+    out
+}
+
 /// CSS, and with `slashes` Sass/SCSS and Less, where "//" starts a comment outside url(...).
 pub fn css(d: &[u8], slashes: bool) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
@@ -1240,6 +1294,8 @@ mod tests {
         assert_eq!(n("a.ts", "// c\nlet a = 1;\n"), (1, 1, 0));
         assert_eq!(n("p.sage", "# c\nx = 1\n"), (1, 1, 0));
         assert_eq!(n("c.fish", "# c\nset -l a \"#x\"\n"), (1, 1, 0));
+        assert_eq!(n("t.html", "{# c #}\n<p>{{ a }}</p>\n{% comment %}\n<p>x</p>\n{% endcomment %}\n<!-- c -->\n"), (1, 5, 0));
+        assert_eq!(n("de.po", "# c\n#~ msgid \"old\"\nmsgid \"a\"\nmsgstr \"\"\n\"# text\"\n"), (3, 2, 0));
         assert_eq!(n("a.css", "a { b: url(//x/y.png); } /* c\n*/\n"), (1, 1, 0));
         assert_eq!(n("a.scss", "$a: 1; // c\n// c\nb { c: url(http://x); }\n"), (2, 1, 0));
         assert_eq!(n("a.ts", "let a = <T>b; // c\nlet c = x < y;\n// c\n"), (2, 1, 0));
