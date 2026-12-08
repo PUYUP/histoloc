@@ -817,6 +817,107 @@ pub fn amdgpu(d: &[u8]) -> Vec<(usize, usize)> {
     spans
 }
 
+/// Scheme (Guix): ";" to the end of the line and #| |# nested. A datum after #; is code.
+pub fn scheme(d: &[u8]) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut i = bom(d);
+    while i < d.len() {
+        match d[i] {
+            b';' => {
+                let e = eol(d, i);
+                spans.push((i, e));
+                i = e;
+            }
+            b'#' if d.get(i + 1) == Some(&b'|') => {
+                let (start, mut depth) = (i, 0);
+                while i < d.len() {
+                    if d[i..].starts_with(b"#|") {
+                        depth += 1;
+                        i += 2;
+                    } else if d[i..].starts_with(b"|#") {
+                        depth -= 1;
+                        i += 2;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                spans.push((start, i.min(d.len())));
+            }
+            b'#' if d.get(i + 1) == Some(&b'\\') => i += 3, // a character such as #\; or #\"
+            b'"' => i = quoted(d, i, true),
+            _ => i += 1,
+        }
+    }
+    spans
+}
+
+/// Nix: "#" to the end of the line, /* */, and strings ("..." and ''...'') with ${...} inside.
+pub fn nix(d: &[u8]) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    nix_code(d, bom(d), &mut spans, false);
+    spans
+}
+
+fn nix_code(d: &[u8], mut i: usize, spans: &mut Vec<(usize, usize)>, brace: bool) -> usize {
+    let mut depth = 0;
+    while i < d.len() {
+        match d[i] {
+            b'#' => {
+                let e = eol(d, i);
+                spans.push((i, e));
+                i = e;
+            }
+            b'/' if d.get(i + 1) == Some(&b'*') => {
+                let e = find(d, i + 2, b"*/").map_or(d.len(), |p| p + 2);
+                spans.push((i, e));
+                i = e;
+            }
+            b'"' => {
+                i += 1;
+                while i < d.len() && d[i] != b'"' {
+                    i = match d[i] {
+                        b'\\' => i + 2,
+                        b'$' if d.get(i + 1) == Some(&b'{') => nix_code(d, i + 2, spans, true),
+                        _ => i + 1,
+                    };
+                }
+                i += 1;
+            }
+            b'\'' if d.get(i + 1) == Some(&b'\'') => {
+                i += 2;
+                while i < d.len() {
+                    if d[i..].starts_with(b"'''") || d[i..].starts_with(b"''$") || d[i..].starts_with(b"''\\") {
+                        i += 3; // escapes inside ''...''
+                    } else if d[i..].starts_with(b"''") {
+                        i += 2;
+                        break;
+                    } else if d[i..].starts_with(b"${") {
+                        i = nix_code(d, i + 2, spans, true);
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                if brace && depth == 0 {
+                    return i + 1;
+                }
+                depth -= 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    d.len()
+}
+
 /// CSS, and with `slashes` Sass/SCSS and Less, where "//" starts a comment outside url(...).
 pub fn css(d: &[u8], slashes: bool) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
@@ -1133,6 +1234,12 @@ mod tests {
         }
         assert_eq!(n("k.s", "s_nop 0 # mid\n  # c\n.ascii \"x;y\" // c\ns_mov_b32 s0, 1 ;; c\n/* c\n*/ s_endpgm\n"), (4, 2, 0));
         assert_eq!(n("k.hip", "// c\n__global__ void k() {}\n"), (1, 1, 0));
+        assert_eq!(n("a.scm", ";; c\n(define a \"; no\") #| c\n|#\n#;(x)\n(display #\\;)\n"), (3, 2, 0));
+        assert_eq!(n("a.nix", "# c\n{ a = \"#${b}\"; /* c */\n  s = ''\n    # text\n  ''; }\n"), (4, 1, 0));
+        assert_eq!(n("de.ts", "<?xml version=\"1.0\"?>\n<TS>\n<!-- c -->\n</TS>\n"), (3, 1, 0));
+        assert_eq!(n("a.ts", "// c\nlet a = 1;\n"), (1, 1, 0));
+        assert_eq!(n("p.sage", "# c\nx = 1\n"), (1, 1, 0));
+        assert_eq!(n("c.fish", "# c\nset -l a \"#x\"\n"), (1, 1, 0));
         assert_eq!(n("a.css", "a { b: url(//x/y.png); } /* c\n*/\n"), (1, 1, 0));
         assert_eq!(n("a.scss", "$a: 1; // c\n// c\nb { c: url(http://x); }\n"), (2, 1, 0));
         assert_eq!(n("a.ts", "let a = <T>b; // c\nlet c = x < y;\n// c\n"), (2, 1, 0));

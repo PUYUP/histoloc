@@ -837,6 +837,7 @@ pub fn is_bot(name: &str, email: &str) -> bool {
         || ["bumpbot", "potbot"].contains(&n.as_str()) // WordPress: version bumps, translation templates
         || ["bors", "rustbot"].contains(&n.as_str()) // Rust: merge queue, submodule updates
         || n.ends_with(" robot") // Go: "Gopher Robot"
+        || ["merge-script", "drahtbot"].contains(&n.as_str()) // Bitcoin: the maintainers' merge script, CI bot
         || machine(&n)
         || machine(local)
         || e.contains("gserviceaccount.com") // Google Cloud service accounts are never people

@@ -29,8 +29,9 @@ impl Lines {
 /// Version of the memo rows made with line rules 2 (`blob_stats.ver`, `tree_stats.ver`). Raise it whenever
 /// a reader changes how a file is counted: rows of other versions are never read, so nothing counted
 /// by an earlier reader is reused. 2: first readers (5 Dec 2026); 3: AMD GPU assembly, HIP; 4: links are
-/// one line of text, as submodules (6 Dec 2026); 5: Java, HTML, x86/ARM assembly, SQL, Swift, Kotlin.
-pub const MEMO_VER: i32 = 5;
+/// one line of text, as submodules (6 Dec 2026); 5: Java, HTML, x86/ARM assembly, SQL, Swift, Kotlin; 6: Scheme,
+/// Nix, Fish, Qt translations and forms, SageMath, XPM, Doxyfile, Cap'n Proto (8 Dec 2026).
+pub const MEMO_VER: i32 = 6;
 
 /// Memo version of a source's line rules.
 pub fn memo_ver(rules: i32) -> i32 {
@@ -71,6 +72,8 @@ enum Reader {
     Jsx,
     Css,
     Scss,
+    Scheme,
+    Nix,
     Gas(L), // assembly: AMD GPU syntax read here, other assemblers by tokei
     Tokei(L),
 }
@@ -104,6 +107,9 @@ fn reader(l: L) -> Reader {
         L::Jsx | L::Tsx => Reader::Jsx,
         L::Css => Reader::Css,
         L::AssemblyGAS | L::Assembly => Reader::Gas(l),
+        L::Scheme => Reader::Scheme,
+        L::Nix => Reader::Nix,
+        L::Fish => Reader::Shell,
         L::Sass | L::Less => Reader::Scss,
         L::Markdown | L::Mdx | L::Text | L::ReStructuredText | L::AsciiDoc | L::Org | L::Djot => Reader::Text,
         _ => Reader::Tokei(l),
@@ -130,6 +136,29 @@ pub fn name_key(name: &str) -> String {
     if lower.ends_with(".com") {
         return "com?".into();
     }
+    // Qt: Designer forms and resource lists are XML; .ts files are XML translations or TypeScript (content)
+    if lower.ends_with(".ui") || lower.ends_with(".qrc") {
+        return "xml:Qt".into();
+    }
+    if lower.ends_with(".ts") {
+        return "ts?".into();
+    }
+    // SageMath is Python; XPM images are C; Doxygen and Cap'n Proto have "#" comments
+    if lower.ends_with(".sage") {
+        return "sage".into();
+    }
+    if lower.ends_with(".xpm") {
+        return "xpm".into();
+    }
+    if lower == "doxyfile" {
+        return "hash:Doxyfile".into();
+    }
+    if lower.ends_with(".capnp") {
+        return "hash:Cap'n Proto".into();
+    }
+    if lower == ".clang-format" || lower == "_clang-format" {
+        return L::Yaml.name().into();
+    }
     // HIP: C++ for GPUs; .amdgcn: AMD GPU assembly
     if lower.ends_with(".hip") {
         return L::Cpp.name().into();
@@ -154,6 +183,12 @@ fn resolve(key: &str, d: &[u8]) -> (String, Reader) {
     }
     match key {
         "make" => (L::Makefile.name().into(), Reader::Make),
+        "xml:Qt" => ("Qt XML".into(), Reader::Xml),
+        "ts?" if d.trim_ascii_start().starts_with(b"<") => ("Qt Linguist".into(), Reader::Xml),
+        "ts?" => (L::TypeScript.name().into(), Reader::Js),
+        "sage" => ("SageMath".into(), Reader::Python),
+        "xpm" => ("XPM".into(), Reader::C),
+        k if k.starts_with("hash:") => (k[5..].to_string(), Reader::Hash),
         "m4" => ("Autoconf".into(), Reader::M4),
         "rc?" if d.windows(8).take(20_000).any(|w| w == b"#include") => ("Resource script".into(), Reader::C),
         "com?" if d.starts_with(b"$") => ("DCL".into(), Reader::Dcl),
@@ -183,6 +218,11 @@ pub fn key_language(key: &str) -> String {
         "inc?" | "inc2?" => "Include file".into(),
         k if k.starts_with("asm:") => k[4..].to_string(),
         "?" => TEXT.into(),
+        "xml:Qt" => "Qt XML".into(),
+        "ts?" => L::TypeScript.name().into(),
+        "sage" => "SageMath".into(),
+        "xpm" => "XPM".into(),
+        k if k.starts_with("hash:") => k[5..].to_string(),
         k => k.to_string(),
     }
 }
@@ -258,6 +298,8 @@ fn read(r: Reader, d: &[u8]) -> Lines {
         // plain JavaScript may hold JSX too (WordPress, React projects)
         Reader::Js => crate::langs::apply(&mut m, &crate::langs::js(d, false)),
         Reader::Jsx => crate::langs::apply(&mut m, &crate::langs::js(d, true)),
+        Reader::Scheme => crate::langs::apply(&mut m, &crate::langs::scheme(d)),
+        Reader::Nix => crate::langs::apply(&mut m, &crate::langs::nix(d)),
         Reader::Gas(_) if crate::langs::is_amdgpu(d) => crate::langs::apply(&mut m, &crate::langs::amdgpu(d)),
         Reader::Gas(_) => crate::langs::apply(&mut m, &crate::langs::gas(d)),
         Reader::Css => crate::langs::apply(&mut m, &crate::langs::css(d, false)),
