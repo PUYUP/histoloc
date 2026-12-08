@@ -80,9 +80,23 @@ Go, Rust, PHP, JavaScript/TypeScript dan CSS (5 Des 2026), diadu dengan go/parse
 | laravel/rust-framework | Rust | 776/776 |
 | netra-kernel | Assembly GPU AMD, HIP (C++), header C, Python | 199/199 (LLVM `llvm-mc -as-lex`), 106/106 dan 30/30 (clang), 176/176 |
 
+Bitcoin (8 Des 2026), total 959.059 baris = git di 3.099 file:
+
+| Bahasa | Wasit | File sama persis |
+|---|---|---|
+| C, C++, header, Objective-C++, XPM | clang | 1.581/1.581 |
+| Python | `tokenize` + `ast` Python 3.13 | 393/393 |
+| Terjemahan Qt (`.ts`, XML), `.ui`/`.qrc`, SVG | tree-sitter XML | 142/142 |
+| CMake, shell, Bash, Fish, YAML, TOML, Dockerfile, Rust, Scheme, Nix | tree-sitter | 280/280 |
+| Make/Automake | tree-sitter | 50/52 (2 sisanya baris `#` di dalam `define`: isinya dijalankan lewat `$(eval)` atau shell, jadi tetap komentar) |
+| Assembly ARM | LLVM `llvm-mc -as-lex` | 2/2 |
+| HTML | tree-sitter HTML | 0/1 (selisih 1 baris: komentar CSS di dalam `<style>`, yang tidak dibaca tree-sitter) |
+
+`.ts` yang isinya XML = terjemahan Qt ("Qt Linguist"), bukan TypeScript. SageMath (`.sage`) dibaca sebagai Python; wasit Python menolak sintaks Sage, dicek manual. Bot Bitcoin: `merge-script`, `DrahtBot`.
+
 Assembly: dialek GPU AMD (LLVM) dibaca sendiri: `;` dan `//` komentar di mana saja, `#` hanya di awal baris, `/* */`. Dikenali dari isinya (instruksi `s_`/`v_`, direktif `.amdgcn`/`.amdhsa`, atau baris yang diawali `;`). Assembly lain (x86, ARM, Go) masih dibaca tokei. `.hip` = C++, `.amdgcn` = Assembly.
 
-Sumber yang memakai aturan 2: curl, PostgreSQL, CPython (5 Des 2026); Laravel (3 proyek), WordPress (2), Go, Rust, koma, nakama (6 Des 2026). netra-kernel (6 Des 2026). Belum: Chromium. Memindahkan sumber: set `line_rules = 2`, set snapshot-nya `pending`, churn pair-nya `pending`, lalu antre `sync_source`.
+Sumber yang memakai aturan 2: curl, PostgreSQL, CPython (5 Des 2026); Laravel (3 proyek), WordPress (2), Go, Rust, koma, nakama (6 Des 2026). netra-kernel (6 Des 2026); Bitcoin (8 Des 2026). Belum: Chromium. Memindahkan sumber: set `line_rules = 2`, set snapshot-nya `pending`, churn pair-nya `pending`, lalu antre `sync_source`.
 
 ## Churn (baris ditambahkan / dibuang)
 
