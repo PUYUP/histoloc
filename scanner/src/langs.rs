@@ -345,6 +345,11 @@ pub fn html(d: &[u8]) -> Vec<(usize, usize)> {
             }
             let attrs = &d[attrs_start..j];
             let body_start = if j < d.len() { j + 1 } else { d.len() };
+            // <textarea/> in XHTML (and SVG, MathML) closes itself: there is no body to read
+            if j > attrs_start && d[j - 1] == b'/' {
+                i = body_start;
+                continue;
+            }
             if tag.eq_ignore_ascii_case(b"script") {
                 let (body_end, after) = html_close(d, body_start, b"script");
                 if html_script_is_js(attrs) {
@@ -972,6 +977,124 @@ pub fn union(a: Vec<(usize, usize)>, b: Vec<(usize, usize)>) -> Vec<(usize, usiz
     out
 }
 
+/// GN, Chromium's build files: "#" to the end of the line, strings "..." with backslash escapes.
+pub fn gn(d: &[u8]) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut i = bom(d);
+    while i < d.len() {
+        match d[i] {
+            b'#' => {
+                let e = eol(d, i);
+                spans.push((i, e));
+                i = e;
+            }
+            b'"' => i = quoted(d, i, false),
+            _ => i += 1,
+        }
+    }
+    spans
+}
+
+/// JSON, also with the comments that many readers allow (// and /* */), which strict JSON has none of.
+pub fn jsonc(d: &[u8]) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut i = bom(d);
+    while i < d.len() {
+        match d[i] {
+            b'/' if d.get(i + 1) == Some(&b'/') => {
+                let e = eol(d, i);
+                spans.push((i, e));
+                i = e;
+            }
+            b'/' if d.get(i + 1) == Some(&b'*') => {
+                let e = find(d, i + 2, b"*/").map_or(d.len(), |p| p + 2);
+                spans.push((i, e));
+                i = e;
+            }
+            b'"' | b'\'' => i = quoted(d, i, false),
+            _ => i += 1,
+        }
+    }
+    spans
+}
+
+/// C#: // and /* */, strings "..." with escapes, verbatim @"..." where "" is a quote, raw """...""",
+/// characters 'x', and interpolation {...} in $"..." which may hold strings of its own.
+pub fn csharp(d: &[u8]) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    cs_code(d, bom(d), &mut spans, false);
+    spans
+}
+
+fn cs_code(d: &[u8], mut i: usize, spans: &mut Vec<(usize, usize)>, brace: bool) -> usize {
+    let mut depth = 0;
+    while i < d.len() {
+        match d[i] {
+            b'/' if d.get(i + 1) == Some(&b'/') => {
+                let e = eol(d, i);
+                spans.push((i, e));
+                i = e;
+            }
+            b'/' if d.get(i + 1) == Some(&b'*') => {
+                let e = find(d, i + 2, b"*/").map_or(d.len(), |p| p + 2);
+                spans.push((i, e));
+                i = e;
+            }
+            b'\'' => i = quoted(d, i, false),
+            b'@' | b'$' | b'"' => {
+                // prefixes: @, $, $@, @$, and $$ for raw strings
+                let mut k = i;
+                let (mut verbatim, mut interp) = (false, false);
+                while matches!(d.get(k), Some(b'@' | b'$')) {
+                    verbatim |= d[k] == b'@';
+                    interp |= d[k] == b'$';
+                    k += 1;
+                }
+                if d.get(k) != Some(&b'"') {
+                    i = k.max(i + 1);
+                    continue;
+                }
+                i = cs_string(d, k, verbatim, interp, spans);
+            }
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                if brace && depth == 0 {
+                    return i + 1;
+                }
+                depth -= 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    d.len()
+}
+
+fn cs_string(d: &[u8], i: usize, verbatim: bool, interp: bool, spans: &mut Vec<(usize, usize)>) -> usize {
+    let quotes = d[i..].iter().take_while(|b| **b == b'"').count();
+    if quotes >= 3 {
+        // raw string: ends with as many quotes as it starts with
+        let end = vec![b'"'; quotes];
+        return find(d, i + quotes, &end).map_or(d.len(), |p| p + quotes);
+    }
+    let mut k = i + 1;
+    while k < d.len() {
+        match d[k] {
+            b'\\' if !verbatim => k += 2,
+            b'"' if verbatim && d.get(k + 1) == Some(&b'"') => k += 2,
+            b'"' => return k + 1,
+            b'\n' if !verbatim => return k,
+            b'{' if interp && d.get(k + 1) == Some(&b'{') => k += 2,
+            b'{' if interp => k = cs_code(d, k + 1, spans, true),
+            _ => k += 1,
+        }
+    }
+    d.len()
+}
+
 /// CSS, and with `slashes` Sass/SCSS and Less, where "//" starts a comment outside url(...).
 pub fn css(d: &[u8], slashes: bool) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
@@ -1296,6 +1419,13 @@ mod tests {
         assert_eq!(n("c.fish", "# c\nset -l a \"#x\"\n"), (1, 1, 0));
         assert_eq!(n("t.html", "{# c #}\n<p>{{ a }}</p>\n{% comment %}\n<p>x</p>\n{% endcomment %}\n<!-- c -->\n"), (1, 5, 0));
         assert_eq!(n("de.po", "# c\n#~ msgid \"old\"\nmsgid \"a\"\nmsgstr \"\"\n\"# text\"\n"), (3, 2, 0));
+        assert_eq!(n("BUILD.gn", "# c\nsources = [ \"a#b.cc\" ]  # c\n"), (1, 1, 0));
+        assert_eq!(n("a.json", "{\n  // c\n  \"a\": \"//x\", /* c */\n  \"b\": 1\n}\n"), (4, 1, 0));
+        assert_eq!(n("a.cs", "var p = @\"C:\\dir\\\";\n// c\nvar s = $\"{(x ? \"}\" : \"y\")}\"; /* c */\n\"\"\"\n// raw\n\"\"\";\n"), (5, 1, 0));
+        assert_eq!(n("a.mojom", "// c\ninterface A { B(string s); };\n"), (1, 1, 0));
+        assert_eq!(n("de.xtb", "<?xml version=\"1.0\" ?>\n<!-- c -->\n<translationbundle/>\n"), (2, 1, 0));
+        assert_eq!(n("t.xht", "<p>a</p>\n<!-- c -->\n"), (1, 1, 0));
+        assert_eq!(n("t.xhtml", "<textarea id=\"a\"/>\n<!-- c -->\n<p/>\n"), (2, 1, 0));
         assert_eq!(n("a.css", "a { b: url(//x/y.png); } /* c\n*/\n"), (1, 1, 0));
         assert_eq!(n("a.scss", "$a: 1; // c\n// c\nb { c: url(http://x); }\n"), (2, 1, 0));
         assert_eq!(n("a.ts", "let a = <T>b; // c\nlet c = x < y;\n// c\n"), (2, 1, 0));

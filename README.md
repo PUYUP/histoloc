@@ -105,9 +105,23 @@ Flask, FastAPI, Django (8 Des 2026), total = git (36.338, 417.735, 1.124.657 bar
 
 Template Django dan Jinja: `{# ... #}` dan `{% comment %} ... {% endcomment %}` = komentar (tidak ikut tampil di halaman). File `.po`: baris yang diawali `#` = komentar, menurut format gettext.
 
+Chromium (8 Des 2026), sampel acak hingga 80 file per jenis dari HEAD (3.615 file, 704.894 baris = git):
+
+| Bahasa | Wasit | File sama persis |
+|---|---|---|
+| C, C++, header, Objective-C/C++, Mojom, WebIDL, ikon vektor, Protobuf | clang | 840/840 |
+| Python | Python 3.13 | 80/80 |
+| JavaScript, TypeScript | Babel 7 (dengan decorator) | 160/160 |
+| HTML, XHTML | tree-sitter HTML/CSS/JS | 316/316 |
+| Java, Kotlin, Swift, C#, Rust, JSON, GN, PHP, SQL, XML, XTB, GRD, GLIF, SVG, YAML, TOML, CMake, Perl | tree-sitter / PPI | 1.578/1.578 |
+| Shell | tree-sitter | 78/80 (2 sisanya tidak terbaca penuh oleh tree-sitter; dicek manual) |
+| PDL | dicek manual (komentar `#`) | 57/57 |
+
+Pembaca baru: GN, JSON dengan komentar `//` dan `/* */`, C# (teks `@"..."`, `$"..."`, `"""..."""`), Protobuf, format XML Chromium (`.xtb`, `.grd`, `.glif`), format bergaya C (`.idl`, `.mojom`, `.icon`), PDL, halaman uji `.xht`/`.xhtml`/`.htm`. Tag HTML yang ditutup `/>` (XHTML) tidak punya isi.
+
 Assembly: dialek GPU AMD (LLVM) dibaca sendiri: `;` dan `//` komentar di mana saja, `#` hanya di awal baris, `/* */`. Dikenali dari isinya (instruksi `s_`/`v_`, direktif `.amdgcn`/`.amdhsa`, atau baris yang diawali `;`). Assembly lain (x86, ARM, Go) masih dibaca tokei. `.hip` = C++, `.amdgcn` = Assembly.
 
-Sumber yang memakai aturan 2: curl, PostgreSQL, CPython (5 Des 2026); Laravel (3 proyek), WordPress (2), Go, Rust, koma, nakama (6 Des 2026). netra-kernel (6 Des 2026); Bitcoin, Flask, FastAPI, Django (8 Des 2026). Belum: Chromium. Memindahkan sumber: set `line_rules = 2`, set snapshot-nya `pending`, churn pair-nya `pending`, lalu antre `sync_source`.
+Sumber yang memakai aturan 2: curl, PostgreSQL, CPython (5 Des 2026); Laravel (3 proyek), WordPress (2), Go, Rust, koma, nakama (6 Des 2026). netra-kernel (6 Des 2026); Bitcoin, Flask, FastAPI, Django, Chromium (8 Des 2026). Memindahkan sumber: set `line_rules = 2`, set snapshot-nya `pending`, churn pair-nya `pending`, lalu antre `sync_source`.
 
 ## Churn (baris ditambahkan / dibuang)
 

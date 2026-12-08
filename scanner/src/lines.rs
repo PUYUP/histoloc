@@ -30,8 +30,9 @@ impl Lines {
 /// a reader changes how a file is counted: rows of other versions are never read, so nothing counted
 /// by an earlier reader is reused. 2: first readers (5 Dec 2026); 3: AMD GPU assembly, HIP; 4: links are
 /// one line of text, as submodules (6 Dec 2026); 5: Java, HTML, x86/ARM assembly, SQL, Swift, Kotlin; 6: Scheme,
-/// Nix, Fish, Qt translations and forms, SageMath, XPM, Doxyfile, Cap'n Proto (8 Dec 2026); 7: PO files, Django and Jinja template comments (8 Dec 2026).
-pub const MEMO_VER: i32 = 7;
+/// Nix, Fish, Qt translations and forms, SageMath, XPM, Doxyfile, Cap'n Proto (8 Dec 2026); 7: PO files, Django and Jinja template comments; 8: GN, JSON comments, C#, Protocol Buffers,
+/// Chromium's XML and C-like formats, more HTML extensions (8 Dec 2026).
+pub const MEMO_VER: i32 = 8;
 
 /// Memo version of a source's line rules.
 pub fn memo_ver(rules: i32) -> i32 {
@@ -58,7 +59,6 @@ enum Reader {
     Semicolon,
     Batch,
     Hash,
-    Code, // a format without comments
     Text,
     Go,
     Rust,
@@ -74,6 +74,9 @@ enum Reader {
     Scss,
     Scheme,
     Nix,
+    Gn,
+    Jsonc,
+    CSharp,
     Gas(L), // assembly: AMD GPU syntax read here, other assemblers by tokei
     Tokei(L),
 }
@@ -94,7 +97,9 @@ fn reader(l: L) -> Reader {
         L::ModuleDef | L::Elisp => Reader::Semicolon,
         L::Batch => Reader::Batch,
         L::Dockerfile => Reader::Hash,
-        L::Json => Reader::Code,
+        L::Json => Reader::Jsonc,
+        L::CSharp => Reader::CSharp,
+        L::Protobuf => Reader::Cpp,
         L::Go => Reader::Go,
         L::Rust => Reader::Rust,
         L::Php => Reader::Php,
@@ -136,6 +141,27 @@ pub fn name_key(name: &str) -> String {
     }
     if lower.ends_with(".com") {
         return "com?".into();
+    }
+    // Chromium: GN build files; translations (.xtb) and font glyphs (.glif) are XML; web test pages are
+    // HTML; interface definitions and vector icons are read like C
+    if lower.ends_with(".gn") || lower.ends_with(".gni") {
+        return "gn".into();
+    }
+    for (ext, name) in [(".xtb", "XTB"), (".glif", "GLIF"), (".grd", "GRD"), (".grdp", "GRD")] {
+        if lower.ends_with(ext) {
+            return format!("xml:{name}");
+        }
+    }
+    if lower.ends_with(".xht") || lower.ends_with(".xhtml") || lower.ends_with(".htm") {
+        return L::Html.name().into();
+    }
+    if lower.ends_with(".pdl") {
+        return "hash:PDL".into(); // DevTools protocol: "#" comments
+    }
+    for (ext, name) in [(".idl", "WebIDL"), (".mojom", "Mojom"), (".icon", "Vector icon")] {
+        if lower.ends_with(ext) {
+            return format!("c:{name}");
+        }
     }
     // Qt: Designer forms and resource lists are XML; .ts files are XML translations or TypeScript (content)
     if lower.ends_with(".ui") || lower.ends_with(".qrc") {
@@ -185,6 +211,9 @@ fn resolve(key: &str, d: &[u8]) -> (String, Reader) {
     match key {
         "make" => (L::Makefile.name().into(), Reader::Make),
         "xml:Qt" => ("Qt XML".into(), Reader::Xml),
+        "gn" => ("GN".into(), Reader::Gn),
+        k if k.starts_with("xml:") => (k[4..].to_string(), Reader::Xml),
+        k if k.starts_with("c:") => (k[2..].to_string(), Reader::Cpp),
         "ts?" if d.trim_ascii_start().starts_with(b"<") => ("Qt Linguist".into(), Reader::Xml),
         "ts?" => (L::TypeScript.name().into(), Reader::Js),
         "sage" => ("SageMath".into(), Reader::Python),
@@ -220,6 +249,9 @@ pub fn key_language(key: &str) -> String {
         k if k.starts_with("asm:") => k[4..].to_string(),
         "?" => TEXT.into(),
         "xml:Qt" => "Qt XML".into(),
+        "gn" => "GN".into(),
+        k if k.starts_with("xml:") => k[4..].to_string(),
+        k if k.starts_with("c:") => k[2..].to_string(),
         "ts?" => L::TypeScript.name().into(),
         "sage" => "SageMath".into(),
         "xpm" => "XPM".into(),
@@ -287,7 +319,6 @@ fn read(r: Reader, d: &[u8]) -> Lines {
             l.starts_with(b"::") || l.len() >= 3 && l[..3].eq_ignore_ascii_case(b"rem") && !l.get(3).is_some_and(|b| word(*b))
         }),
         Reader::Hash => by_line(&mut m, false, |l| l.starts_with(b"#")),
-        Reader::Code => m.mark(0, d.len(), false),
         Reader::Go => crate::langs::apply(&mut m, &crate::langs::go(d)),
         Reader::Rust => crate::langs::apply(&mut m, &crate::langs::rust(d)),
         Reader::Php => crate::langs::apply(&mut m, &crate::langs::php(d)),
@@ -304,6 +335,9 @@ fn read(r: Reader, d: &[u8]) -> Lines {
         Reader::Js => crate::langs::apply(&mut m, &crate::langs::js(d, false)),
         Reader::Jsx => crate::langs::apply(&mut m, &crate::langs::js(d, true)),
         Reader::Scheme => crate::langs::apply(&mut m, &crate::langs::scheme(d)),
+        Reader::Gn => crate::langs::apply(&mut m, &crate::langs::gn(d)),
+        Reader::Jsonc => crate::langs::apply(&mut m, &crate::langs::jsonc(d)),
+        Reader::CSharp => crate::langs::apply(&mut m, &crate::langs::csharp(d)),
         Reader::Nix => crate::langs::apply(&mut m, &crate::langs::nix(d)),
         Reader::Gas(_) if crate::langs::is_amdgpu(d) => crate::langs::apply(&mut m, &crate::langs::amdgpu(d)),
         Reader::Gas(_) => crate::langs::apply(&mut m, &crate::langs::gas(d)),
