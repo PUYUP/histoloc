@@ -15,9 +15,20 @@ pub fn apply(m: &mut Marks, spans: &[(usize, usize)]) {
     m.mark(i, m.d.len(), false);
 }
 
+/// As `apply`, for the bytes before `end` only.
+pub fn apply_to(m: &mut Marks, spans: &[(usize, usize)], end: usize) {
+    let mut i = 0;
+    for &(a, b) in spans {
+        m.mark(i, a.min(end), false);
+        m.mark(a.min(end), b.min(end), true);
+        i = b.min(end);
+    }
+    m.mark(i, end, false);
+}
+
 /// End of a quoted string starting at i (the quote), with backslash escapes. `lines`: the string may
 /// span lines; otherwise it ends with its line.
-fn quoted(d: &[u8], mut i: usize, lines: bool) -> usize {
+pub(crate) fn quoted(d: &[u8], mut i: usize, lines: bool) -> usize {
     let q = d[i];
     i += 1;
     while i < d.len() {
@@ -32,7 +43,7 @@ fn quoted(d: &[u8], mut i: usize, lines: bool) -> usize {
 }
 
 /// Nested `/* ... */` block comment (used by SQL, Swift, Kotlin).
-fn nested_block_comment(d: &[u8], mut i: usize) -> usize {
+pub(crate) fn nested_block_comment(d: &[u8], mut i: usize) -> usize {
     i += 2;
     let mut depth = 1usize;
     while i < d.len() && depth > 0 {

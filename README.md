@@ -119,9 +119,23 @@ Chromium (8 Des 2026), sampel acak hingga 80 file per jenis dari HEAD (3.615 fil
 
 Pembaca baru: GN, JSON dengan komentar `//` dan `/* */`, C# (teks `@"..."`, `$"..."`, `"""..."""`), Protobuf, format XML Chromium (`.xtb`, `.grd`, `.glif`), format bergaya C (`.idl`, `.mojom`, `.icon`), PDL, halaman uji `.xht`/`.xhtml`/`.htm`. Tag HTML yang ditutup `/>` (XHTML) tidak punya isi.
 
+Rails, Neovim, Flutter, Svelte (8 Des 2026), semua file HEAD (751.245 + 1.757.168 + 4.003.948 + 327.914 baris = git):
+
+| Bahasa | Wasit | File sama persis |
+|---|---|---|
+| Ruby, Rakefile (Rails) | Ripper (Ruby 3.4) | 3.609/3.609 |
+| Dart (Flutter) | tree-sitter | 6.704/6.704 |
+| Svelte | kompiler Svelte 5.60 (`parse`, modern) | 5.113/5.116 (124 file uji sengaja rusak tidak terbaca kompiler) |
+| Lua (Neovim) | tree-sitter | 858/865 |
+| Vim script (Neovim) | tree-sitter | 2.043/2.062 |
+
+Semua selisih dicek per baris dan pembaca kita yang benar: Lua, shebang `#!` = komentar (Lua melewati baris itu, sama dengan Python dan shell); Vim, tree-sitter tidak membaca Vim9 (`#` di dalam `def`), `:"`, file keymap (setelah `loadkeymap` atau singkatannya), dan string yang berlanjut ke baris `\` berikutnya, serta menganggap Python/Ruby/Perl di dalam `python3 << EOF` sebagai kode (di sini dibaca dengan pembaca bahasanya, jadi docstring dan `#` = komentar); Svelte, `<script>` di dalam elemen (bukan skrip komponen) dibaca sebagai JavaScript seperti di HTML, komentarnya tetap komentar.
+
+Pembaca baru: Ruby (heredoc `<<~`/`<<-`, `%w[]`/`%r{}` dan sejenisnya, `/regex/` vs pembagian, `?#`, `$'`, `=begin`/`=end`, setelah `__END__` = teks), ERB dan template Thor `.tt` (isi tag = Ruby, `<%# %>` = komentar, teks di sekitarnya dibaca dalam bahasa file hasilnya), Lua (`--[==[ ]==]`), Vim script (Vim9, heredoc `=<<`, Lua/Python/Perl/Ruby di dalamnya), Dart dan Gradle/Groovy (`/* */` bersarang, `${}` di string, `r'...'`), Svelte (skrip, style SCSS/Less, ekspresi `{...}`, komentar di dalam tag). Juga: Gemfile, Podfile, `.gemspec`, `.podspec`, `.ru`, `.builder`, `.jbuilder` = Ruby; `.arb` (terjemahan Flutter) = JSON; `.plist`, `.storyboard`, `.xib`, `.xcscheme`, `.entitlements` = XML; `.pbxproj` = komentar C; `.properties` = komentar `#`/`!`; `.tmpl` = bahasa file hasilnya (seperti `.in`). Cek per baris: `histoloc-scanner line-classes <file>`.
+
 Assembly: dialek GPU AMD (LLVM) dibaca sendiri: `;` dan `//` komentar di mana saja, `#` hanya di awal baris, `/* */`. Dikenali dari isinya (instruksi `s_`/`v_`, direktif `.amdgcn`/`.amdhsa`, atau baris yang diawali `;`). Assembly lain (x86, ARM, Go) masih dibaca tokei. `.hip` = C++, `.amdgcn` = Assembly.
 
-Sumber yang memakai aturan 2: curl, PostgreSQL, CPython (5 Des 2026); Laravel (3 proyek), WordPress (2), Go, Rust, koma, nakama (6 Des 2026). netra-kernel (6 Des 2026); Bitcoin, Flask, FastAPI, Django, Chromium (8 Des 2026). Memindahkan sumber: set `line_rules = 2`, set snapshot-nya `pending`, churn pair-nya `pending`, lalu antre `sync_source`.
+Sumber yang memakai aturan 2: curl, PostgreSQL, CPython (5 Des 2026); Laravel (3 proyek), WordPress (2), Go, Rust, koma, nakama (6 Des 2026). netra-kernel (6 Des 2026); Bitcoin, Flask, FastAPI, Django, Chromium, Rails, Neovim, Flutter, Svelte (8 Des 2026). Memindahkan sumber: set `line_rules = 2`, set snapshot-nya `pending`, churn pair-nya `pending`, lalu antre `sync_source`.
 
 ## Churn (baris ditambahkan / dibuang)
 

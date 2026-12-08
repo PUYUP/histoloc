@@ -31,8 +31,9 @@ impl Lines {
 /// by an earlier reader is reused. 2: first readers (5 Dec 2026); 3: AMD GPU assembly, HIP; 4: links are
 /// one line of text, as submodules (6 Dec 2026); 5: Java, HTML, x86/ARM assembly, SQL, Swift, Kotlin; 6: Scheme,
 /// Nix, Fish, Qt translations and forms, SageMath, XPM, Doxyfile, Cap'n Proto (8 Dec 2026); 7: PO files, Django and Jinja template comments; 8: GN, JSON comments, C#, Protocol Buffers,
-/// Chromium's XML and C-like formats, more HTML extensions (8 Dec 2026).
-pub const MEMO_VER: i32 = 8;
+/// Chromium's XML and C-like formats, more HTML extensions (8 Dec 2026); 9: Ruby, ERB, Lua, Vim script, Dart, Svelte,
+/// Gradle, Apple's XML and Xcode formats, Flutter translations, .tmpl templates (8 Dec 2026).
+pub const MEMO_VER: i32 = 9;
 
 /// Memo version of a source's line rules.
 pub fn memo_ver(rules: i32) -> i32 {
@@ -77,6 +78,13 @@ enum Reader {
     Gn,
     Jsonc,
     CSharp,
+    Ruby,
+    Erb,
+    Lua,
+    Vim,
+    Dart,
+    Svelte,
+    Props,
     Gas(L), // assembly: AMD GPU syntax read here, other assemblers by tokei
     Tokei(L),
 }
@@ -117,6 +125,12 @@ fn reader(l: L) -> Reader {
         L::Nix => Reader::Nix,
         L::Fish => Reader::Shell,
         L::Sass | L::Less => Reader::Scss,
+        L::Ruby | L::Rakefile => Reader::Ruby,
+        L::RubyHtml => Reader::Erb,
+        L::Lua => Reader::Lua,
+        L::VimScript => Reader::Vim,
+        L::Dart | L::Groovy => Reader::Dart,
+        L::Svelte => Reader::Svelte,
         L::Markdown | L::Mdx | L::Text | L::ReStructuredText | L::AsciiDoc | L::Org | L::Djot => Reader::Text,
         _ => Reader::Tokei(l),
     }
@@ -133,8 +147,41 @@ pub fn name_key(name: &str) -> String {
         return "m4".into();
     }
     // a template is in the language of the file made from it
-    if let Some(inner) = name.strip_suffix(".in").filter(|n| !n.is_empty()) {
+    if let Some(inner) = name.strip_suffix(".in").or_else(|| name.strip_suffix(".tmpl")).filter(|n| !n.is_empty()) {
         return name_key(inner);
+    }
+    // ERB templates (Rails' .erb, Thor's .tt): Ruby in <% %>, around it the file they make
+    if let Some(inner) = name.strip_suffix(".erb").or_else(|| name.strip_suffix(".tt")).filter(|n| !n.is_empty()) {
+        let k = name_key(inner);
+        return if k == "?" && name.ends_with(".erb") { format!("erb:{}", L::Html.name()) } else { format!("erb:{k}") };
+    }
+    // Ruby: build files, gem specifications, Rack and Builder files, CocoaPods
+    if matches!(lower.as_str(), "gemfile" | "guardfile" | "vagrantfile" | "podfile" | "fastfile" | "appfile" | "brewfile" | "steepfile" | "capfile")
+        || [".gemspec", ".ru", ".builder", ".jbuilder", ".podspec", ".thor"].iter().any(|e| lower.ends_with(e))
+    {
+        return L::Ruby.name().into();
+    }
+    if lower.ends_with(".rbs") {
+        return "hash:RBS".into();
+    }
+    // Flutter and Apple: translations (.arb) are JSON; property lists, storyboards and schemes are XML;
+    // Xcode projects have C comments; .properties have "#" and "!" comments; Gradle is Groovy
+    if lower.ends_with(".arb") {
+        return "json:ARB".into();
+    }
+    for (ext, name) in [(".plist", "Property list"), (".storyboard", "Storyboard"), (".xib", "Interface Builder"), (".xcscheme", "Xcode scheme"), (".xcworkspacedata", "Xcode workspace"), (".entitlements", "Entitlements")] {
+        if lower.ends_with(ext) {
+            return format!("xml:{name}");
+        }
+    }
+    if lower.ends_with(".pbxproj") {
+        return "c:Xcode project".into();
+    }
+    if lower.ends_with(".properties") {
+        return "props".into();
+    }
+    if lower.ends_with(".gradle") {
+        return "Gradle".into();
     }
     if lower.ends_with(".rc") && !lower.starts_with('.') {
         return "rc?".into();
@@ -212,6 +259,10 @@ fn resolve(key: &str, d: &[u8]) -> (String, Reader) {
         "make" => (L::Makefile.name().into(), Reader::Make),
         "xml:Qt" => ("Qt XML".into(), Reader::Xml),
         "gn" => ("GN".into(), Reader::Gn),
+        "props" => ("Properties".into(), Reader::Props),
+        "Gradle" => ("Gradle".into(), Reader::Dart),
+        k if k.starts_with("json:") => (k[5..].to_string(), Reader::Jsonc),
+        k if k.starts_with("erb:") => ("ERB".into(), Reader::Erb),
         k if k.starts_with("xml:") => (k[4..].to_string(), Reader::Xml),
         k if k.starts_with("c:") => (k[2..].to_string(), Reader::Cpp),
         "ts?" if d.trim_ascii_start().starts_with(b"<") => ("Qt Linguist".into(), Reader::Xml),
@@ -250,6 +301,9 @@ pub fn key_language(key: &str) -> String {
         "?" => TEXT.into(),
         "xml:Qt" => "Qt XML".into(),
         "gn" => "GN".into(),
+        "props" => "Properties".into(),
+        k if k.starts_with("json:") => k[5..].to_string(),
+        k if k.starts_with("erb:") => "ERB".into(),
         k if k.starts_with("xml:") => k[4..].to_string(),
         k if k.starts_with("c:") => k[2..].to_string(),
         "ts?" => L::TypeScript.name().into(),
@@ -294,65 +348,167 @@ pub fn count(name: &str, d: &[u8]) -> (String, Lines) {
 
 pub fn count_key(key: &str, d: &[u8]) -> (String, Lines) {
     let (lang, r) = resolve(key, d);
-    (lang, if is_binary(d) { Lines::default() } else { read(r, d) })
+    if is_binary(d) {
+        return (lang, Lines::default());
+    }
+    if r == Reader::Erb {
+        let inner = key.strip_prefix("erb:").map_or(Reader::Html, |k| resolve(k, d).1);
+        return (lang, erb_lines(inner, d));
+    }
+    (lang, read(r, d))
+}
+
+/// An ERB template: per line, what the tags hold (Ruby code, comments) and what the text around them
+/// is in the language of the file the template makes.
+fn erb_lines(inner: Reader, d: &[u8]) -> Lines {
+    let mut n = Lines::default();
+    for c in erb_classes(inner, d) {
+        match c {
+            3 => n.code += 1,
+            2 => n.comment += 1,
+            1 => n.text += 1,
+            _ => n.blank += 1,
+        }
+    }
+    n
+}
+
+fn erb_classes(inner: Reader, d: &[u8]) -> Vec<u8> {
+    let (comments, tags) = crate::langs2::erb(d);
+    let mut masked = d.to_vec();
+    for &(a, b) in &tags {
+        for x in &mut masked[a..b] {
+            if *x != b'\n' {
+                *x = b' ';
+            }
+        }
+    }
+    let outer = classes(if inner == Reader::Erb { Reader::Html } else { inner }, &masked);
+    let mut m = Marks::new(d);
+    m.per_line = Some(Vec::new());
+    let (mut i, mut c) = (0, 0);
+    for &(a, b) in &tags {
+        m.skip(i, a);
+        let mut j = a;
+        while c < comments.len() && comments[c].0 < b {
+            m.mark(j, comments[c].0, false);
+            m.mark(comments[c].0, comments[c].1, true);
+            j = comments[c].1;
+            c += 1;
+        }
+        m.mark(j, b, false);
+        i = b;
+    }
+    m.skip(i, d.len());
+    m.finish();
+    let tags = m.per_line.unwrap_or_default();
+    outer.iter().enumerate().map(|(k, o)| (*o).max(tags.get(k).copied().unwrap_or(0))).collect()
+}
+
+/// Which lines of a program in this language are comments (for programs inside other files).
+pub fn comment_lines(l: L, d: &[u8]) -> Vec<bool> {
+    classes(reader(l), d).into_iter().map(|c| c == 2).collect()
+}
+
+/// The class of every line of a file (0 blank, 1 text, 2 comment, 3 code), for checking a reader.
+pub fn line_classes(name: &str, d: &[u8]) -> Vec<u8> {
+    let key = name_key(name);
+    let (_, r) = resolve(&key, d);
+    if is_binary(d) {
+        return Vec::new();
+    }
+    if r == Reader::Erb {
+        let inner = key.strip_prefix("erb:").map_or(Reader::Html, |k| resolve(k, d).1);
+        return erb_classes(inner, d);
+    }
+    classes(r, d)
+}
+
+/// The class of every line as a reader sees it: 0 blank, 1 text, 2 comment, 3 code.
+fn classes(r: Reader, d: &[u8]) -> Vec<u8> {
+    if let Reader::Tokei(_) = r {
+        return d.split(|b| *b == b'\n').take(git_lines(d) as usize).map(|l| if l.trim_ascii().is_empty() { 0 } else { 3 }).collect();
+    }
+    let mut m = Marks::new(d);
+    m.per_line = Some(Vec::new());
+    read_into(r, &mut m);
+    m.per_line.unwrap_or_default()
 }
 
 fn read(r: Reader, d: &[u8]) -> Lines {
-    let mut m = Marks { d, code: false, comment: false, text: false, n: Lines::default() };
+    if let Reader::Tokei(l) = r {
+        let (code, comment, blank) = crate::classify::count(l, d);
+        let mut n = Lines { code, comment, blank, text: 0 };
+        n.code += git_lines(d) - n.total();
+        return n;
+    }
+    let mut m = Marks::new(d);
+    read_into(r, &mut m);
+    m.n
+}
+
+fn read_into(r: Reader, m: &mut Marks) {
+    let d = m.d;
+    let m = m;
     match r {
-        Reader::C => c(&mut m, false),
-        Reader::Cpp => c(&mut m, true),
-        Reader::Python => python(&mut m),
-        Reader::Perl => crate::scripts::perl(&mut m),
-        Reader::Shell => crate::scripts::shell(&mut m),
-        Reader::Cmake => cmake(&mut m),
-        Reader::Toml => toml(&mut m),
-        Reader::Xml => xml(&mut m),
-        Reader::Yaml => yaml(&mut m),
-        Reader::Make => by_line(&mut m, true, |l| l.starts_with(b"#")),
+        Reader::C => c(m, false),
+        Reader::Cpp => c(m, true),
+        Reader::Python => python(m),
+        Reader::Perl => crate::scripts::perl(m),
+        Reader::Shell => crate::scripts::shell(m),
+        Reader::Cmake => cmake(m),
+        Reader::Toml => toml(m),
+        Reader::Xml => xml(m),
+        Reader::Yaml => yaml(m),
+        Reader::Make => by_line(m, true, |l| l.starts_with(b"#")),
         // "#include" and the like belong to the C programs inside
-        Reader::M4 => by_line(&mut m, false, |l| l.starts_with(b"dnl") && !l.get(3).is_some_and(|b| word(*b)) || l.starts_with(b"#") && !l.get(1).is_some_and(|b| b.is_ascii_lowercase())),
-        Reader::Dcl => by_line(&mut m, false, |l| l.starts_with(b"!") || l.strip_prefix(b"$").is_some_and(|r| r.trim_ascii_start().starts_with(b"!"))),
-        Reader::Semicolon => by_line(&mut m, false, |l| l.starts_with(b";")),
-        Reader::Batch => by_line(&mut m, false, |l| {
+        Reader::M4 => by_line(m, false, |l| l.starts_with(b"dnl") && !l.get(3).is_some_and(|b| word(*b)) || l.starts_with(b"#") && !l.get(1).is_some_and(|b| b.is_ascii_lowercase())),
+        Reader::Dcl => by_line(m, false, |l| l.starts_with(b"!") || l.strip_prefix(b"$").is_some_and(|r| r.trim_ascii_start().starts_with(b"!"))),
+        Reader::Semicolon => by_line(m, false, |l| l.starts_with(b";")),
+        Reader::Batch => by_line(m, false, |l| {
             let l = l.strip_prefix(b"@").unwrap_or(l);
             l.starts_with(b"::") || l.len() >= 3 && l[..3].eq_ignore_ascii_case(b"rem") && !l.get(3).is_some_and(|b| word(*b))
         }),
-        Reader::Hash => by_line(&mut m, false, |l| l.starts_with(b"#")),
-        Reader::Go => crate::langs::apply(&mut m, &crate::langs::go(d)),
-        Reader::Rust => crate::langs::apply(&mut m, &crate::langs::rust(d)),
-        Reader::Php => crate::langs::apply(&mut m, &crate::langs::php(d)),
-        Reader::Java => crate::langs::apply(&mut m, &crate::langs::java(d)),
+        Reader::Hash => by_line(m, false, |l| l.starts_with(b"#")),
+        Reader::Go => crate::langs::apply(m, &crate::langs::go(d)),
+        Reader::Rust => crate::langs::apply(m, &crate::langs::rust(d)),
+        Reader::Php => crate::langs::apply(m, &crate::langs::php(d)),
+        Reader::Java => crate::langs::apply(m, &crate::langs::java(d)),
         // Django and Jinja templates: their comments are left out of the page as well
         Reader::Html if d.windows(2).any(|w| w == b"{%" || w == b"{#" || w == b"{{") => {
-            crate::langs::apply(&mut m, &crate::langs::union(crate::langs::html(d), crate::langs::template_comments(d)))
+            crate::langs::apply(m, &crate::langs::union(crate::langs::html(d), crate::langs::template_comments(d)))
         }
-        Reader::Html => crate::langs::apply(&mut m, &crate::langs::html(d)),
-        Reader::Sql => crate::langs::apply(&mut m, &crate::langs::sql(d)),
-        Reader::Swift => crate::langs::apply(&mut m, &crate::langs::swift(d)),
-        Reader::Kotlin => crate::langs::apply(&mut m, &crate::langs::kotlin(d)),
+        Reader::Html => crate::langs::apply(m, &crate::langs::html(d)),
+        Reader::Sql => crate::langs::apply(m, &crate::langs::sql(d)),
+        Reader::Swift => crate::langs::apply(m, &crate::langs::swift(d)),
+        Reader::Kotlin => crate::langs::apply(m, &crate::langs::kotlin(d)),
         // plain JavaScript may hold JSX too (WordPress, React projects)
-        Reader::Js => crate::langs::apply(&mut m, &crate::langs::js(d, false)),
-        Reader::Jsx => crate::langs::apply(&mut m, &crate::langs::js(d, true)),
-        Reader::Scheme => crate::langs::apply(&mut m, &crate::langs::scheme(d)),
-        Reader::Gn => crate::langs::apply(&mut m, &crate::langs::gn(d)),
-        Reader::Jsonc => crate::langs::apply(&mut m, &crate::langs::jsonc(d)),
-        Reader::CSharp => crate::langs::apply(&mut m, &crate::langs::csharp(d)),
-        Reader::Nix => crate::langs::apply(&mut m, &crate::langs::nix(d)),
-        Reader::Gas(_) if crate::langs::is_amdgpu(d) => crate::langs::apply(&mut m, &crate::langs::amdgpu(d)),
-        Reader::Gas(_) => crate::langs::apply(&mut m, &crate::langs::gas(d)),
-        Reader::Css => crate::langs::apply(&mut m, &crate::langs::css(d, false)),
-        Reader::Scss => crate::langs::apply(&mut m, &crate::langs::css(d, true)),
-        Reader::Text => m.text(0, d.len()),
-        Reader::Tokei(l) => {
-            let (code, comment, blank) = crate::classify::count(l, d);
-            let mut n = Lines { code, comment, blank, text: 0 };
-            n.code += git_lines(d) - n.total();
-            return n;
+        Reader::Js => crate::langs::apply(m, &crate::langs::js(d, false)),
+        Reader::Jsx => crate::langs::apply(m, &crate::langs::js(d, true)),
+        Reader::Scheme => crate::langs::apply(m, &crate::langs::scheme(d)),
+        Reader::Gn => crate::langs::apply(m, &crate::langs::gn(d)),
+        Reader::Jsonc => crate::langs::apply(m, &crate::langs::jsonc(d)),
+        Reader::CSharp => crate::langs::apply(m, &crate::langs::csharp(d)),
+        Reader::Nix => crate::langs::apply(m, &crate::langs::nix(d)),
+        Reader::Gas(_) if crate::langs::is_amdgpu(d) => crate::langs::apply(m, &crate::langs::amdgpu(d)),
+        Reader::Gas(_) => crate::langs::apply(m, &crate::langs::gas(d)),
+        Reader::Css => crate::langs::apply(m, &crate::langs::css(d, false)),
+        Reader::Scss => crate::langs::apply(m, &crate::langs::css(d, true)),
+        Reader::Ruby => {
+            let (spans, end) = crate::langs2::ruby(d);
+            crate::langs::apply_to(m, &spans, end);
+            m.text(end, d.len());
         }
+        Reader::Erb => crate::langs::apply(m, &crate::langs2::erb(d).0),
+        Reader::Lua => crate::langs::apply(m, &crate::langs2::lua(d)),
+        Reader::Vim => crate::langs::apply(m, &crate::langs2::vim(d)),
+        Reader::Dart => crate::langs::apply(m, &crate::langs2::dart(d)),
+        Reader::Svelte => crate::langs::apply(m, &crate::langs2::svelte(d)),
+        Reader::Props => by_line(m, false, |l| l.starts_with(b"#") || l.starts_with(b"!")),
+        Reader::Text => m.text(0, d.len()),
+        Reader::Tokei(_) => m.mark(0, d.len(), false),
     }
     m.finish();
-    m.n
 }
 
 /// Lines as git counts them.
@@ -371,15 +527,35 @@ pub struct Marks<'a> {
     comment: bool,
     text: bool,
     n: Lines,
+    per_line: Option<Vec<u8>>, // the class of every line, when asked for
 }
 
-impl Marks<'_> {
+impl<'a> Marks<'a> {
+    fn new(d: &'a [u8]) -> Self {
+        Marks { d, code: false, comment: false, text: false, n: Lines::default(), per_line: None }
+    }
+
     fn end_line(&mut self) {
-        match (self.code, self.comment, self.text) {
-            (true, ..) => self.n.code += 1,
-            (_, true, _) => self.n.comment += 1,
-            (.., true) => self.n.text += 1,
-            _ => self.n.blank += 1,
+        let class = match (self.code, self.comment, self.text) {
+            (true, ..) => {
+                self.n.code += 1;
+                3
+            }
+            (_, true, _) => {
+                self.n.comment += 1;
+                2
+            }
+            (.., true) => {
+                self.n.text += 1;
+                1
+            }
+            _ => {
+                self.n.blank += 1;
+                0
+            }
+        };
+        if let Some(p) = &mut self.per_line {
+            p.push(class);
         }
         (self.code, self.comment, self.text) = (false, false, false);
     }
@@ -392,6 +568,15 @@ impl Marks<'_> {
                 b' ' | b'\t' | b'\r' | 0x0b | 0x0c => {}
                 _ if comment => self.comment = true,
                 _ => self.code = true,
+            }
+        }
+    }
+
+    /// Bytes a..b are left to another reading: only their line ends count.
+    fn skip(&mut self, a: usize, b: usize) {
+        for i in a..b.min(self.d.len()) {
+            if self.d[i] == b'\n' {
+                self.end_line();
             }
         }
     }

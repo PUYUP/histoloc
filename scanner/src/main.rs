@@ -5,6 +5,7 @@ mod git;
 mod identity;
 mod jobs;
 mod langs;
+mod langs2;
 mod life;
 mod lines;
 mod scan;
@@ -123,6 +124,10 @@ enum Cmd {
         #[arg(long)]
         lean: bool,
     },
+    /// How every line of a file is counted: c code, m comment, b blank, t text, then the line
+    LineClasses {
+        files: Vec<PathBuf>,
+    },
     /// Golden test for the totals: every file of a commit must have as many lines as git counts
     VerifyLines {
         /// a local clone with the files of the commit
@@ -224,6 +229,16 @@ fn main() -> Result<()> {
         }
         Cmd::VerifyDiff { common, url, branch, limit } => verify_diff(&common, &url, &branch, limit),
         Cmd::VerifyLines { repo, rev, files } => verify_lines(&repo, &rev, files),
+        Cmd::LineClasses { files } => {
+            for f in files {
+                let d = std::fs::read(&f)?;
+                let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                for (class, line) in lines::line_classes(&name, &d).iter().zip(d.split(|b| *b == b'\n')) {
+                    println!("{} {}", b"btmc"[*class as usize] as char, String::from_utf8_lossy(line));
+                }
+            }
+            Ok(())
+        }
         Cmd::VerifyLife { repo, branch, files, lean } => {
             let t = std::time::Instant::now();
             let repo = git::Scratch::open(&repo);
