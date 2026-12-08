@@ -13,6 +13,8 @@
   <a href="/" class="brand">histoloc</a>
   <span class="tag">Historical Line of Code</span>
   <nav>
+    <a href="/index">Index</a>
+    <a href="/ai">AI</a>
     <a href="/org">Portfolios</a>
     <a href="/compare">Compare</a>
     {#if session.user}

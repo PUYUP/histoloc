@@ -100,6 +100,12 @@
         {/each}
       </tbody>
     </table></div>
+    {#if cmp.with.weeks2 != null || cmp.with.weeks4 != null}
+      <p class="muted small note">
+        Replaced within 2 weeks: <b>{pct(cmp.with.weeks2, 1)}</b> (AI) vs <b>{pct(cmp.others.weeks2, 1)}</b> (other)
+        · within 4 weeks: <b>{pct(cmp.with.weeks4, 1)}</b> (AI) vs <b>{pct(cmp.others.weeks4, 1)}</b> (other).
+      </p>
+    {/if}
     <p class="muted small note">
       Commits since {day(cmp.since)}, the first one crediting a tool; merges and bots left out. The bars are 95% ranges. This compares what commits say, not who typed:
       other commits may have used AI too, and the two groups may do different kinds of work.

@@ -91,6 +91,8 @@ func (s *Server) Router() *gin.Engine {
 	api.GET("/projects/:id/benchmark", s.benchmark)
 	api.GET("/org", s.org)
 	api.GET("/orgs", s.orgs)
+	api.GET("/index", s.index)
+	api.GET("/ai", s.globalAI)
 	api.GET("/projects/:id/churn/commits", s.behindBar)
 	api.GET("/projects/:id/contributors", s.contributors)
 	api.GET("/projects/:id/activity", s.activity)
@@ -360,6 +362,30 @@ func (s *Server) org(c *gin.Context) {
 func (s *Server) orgs(c *gin.Context) {
 	r, err := s.cache.get(c.Request.Context(), 0, "home|orgs", func(ctx context.Context) (any, error) {
 		return s.St.ListOrgs(ctx)
+	})
+	if err != nil {
+		fail(c, err)
+		return
+	}
+	c.JSON(200, r)
+}
+
+// GET /api/index
+func (s *Server) index(c *gin.Context) {
+	r, err := s.cache.get(c.Request.Context(), 0, "home|index", func(ctx context.Context) (any, error) {
+		return s.St.WeeklyIndex(ctx)
+	})
+	if err != nil {
+		fail(c, err)
+		return
+	}
+	c.JSON(200, r)
+}
+
+// GET /api/ai
+func (s *Server) globalAI(c *gin.Context) {
+	r, err := s.cache.get(c.Request.Context(), 0, "home|ai", func(ctx context.Context) (any, error) {
+		return s.St.GlobalAI(ctx)
 	})
 	if err != nil {
 		fail(c, err)

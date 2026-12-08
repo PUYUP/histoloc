@@ -8,11 +8,28 @@ import (
 
 // TestRatioReport compares newly added test lines against newly added src lines, per month.
 type TestRatioReport struct {
-	SrcAdded   int64            `json:"src_added"`
-	TestsAdded int64            `json:"tests_added"`
-	Ratio      *float64         `json:"ratio,omitempty"`
-	Share      float64          `json:"share"`
-	Buckets    []TestRatioMonth `json:"buckets"`
+	SrcAdded   int64             `json:"src_added"`
+	TestsAdded int64             `json:"tests_added"`
+	Ratio      *float64          `json:"ratio,omitempty"`
+	Share      float64           `json:"share"`
+	Buckets    []TestRatioMonth  `json:"buckets"`
+	AI         *TestRatioCompare `json:"ai,omitempty"`
+}
+
+// TestRatioCompare compares test-to-code additions of AI-credited commits vs other non-merge,
+// non-bot commits since the first commit that credits an AI tool.
+type TestRatioCompare struct {
+	Since  time.Time      `json:"since"`
+	With   TestRatioGroup `json:"with"`
+	Others TestRatioGroup `json:"others"`
+}
+
+type TestRatioGroup struct {
+	Commits    int64    `json:"commits"`
+	SrcAdded   int64    `json:"src_added"`
+	TestsAdded int64    `json:"tests_added"`
+	Ratio      *float64 `json:"ratio,omitempty"`
+	Share      float64  `json:"share"`
 }
 
 // TestRatioMonth is one UTC calendar month of added src vs test lines.
@@ -102,5 +119,70 @@ HAVING COALESCE(sum(cs.lines_added) FILTER (WHERE cs.kind IN ('src', 'tests')), 
 		return nil, err
 	}
 	out.Ratio, out.Share = computeRatio(out.TestsAdded, out.SrcAdded)
+	if !myers {
+		out.AI, err = s.testRatioAI(ctx, project, src, series)
+		if err != nil {
+			return nil, err
+		}
+	}
 	return out, nil
+}
+
+func (s *Store) testRatioAI(ctx context.Context, project int64, src, series string) (*TestRatioCompare, error) {
+	rows, err := s.DB.Query(ctx, `
+WITH pc AS (
+    SELECT p.committed_at,
+           (p.ai_tools <> '{}') AS is_ai,
+           COALESCE(sum(cs.lines_added) FILTER (WHERE cs.kind = 'src'), 0)::bigint AS src_added,
+           COALESCE(sum(cs.lines_added) FILTER (WHERE cs.kind = 'tests'), 0)::bigint AS tests_added
+      FROM churn_pairs p
+      JOIN sources so ON so.id = p.source_id
+      JOIN churn_stats cs ON cs.pair_id = p.id
+     WHERE p.source_id IN (`+src+`) AND so.project_id = $1
+       AND ($2 = '' OR so.series = $2)
+       AND p.kind IN ('commit', 'side') AND NOT p.is_merge AND NOT p.author_bot
+       AND p.status = 'done' AND p.committed_at IS NOT NULL
+       AND cs.kind IN ('src', 'tests')
+     GROUP BY p.id, p.committed_at, p.ai_tools
+    HAVING COALESCE(sum(cs.lines_added) FILTER (WHERE cs.kind IN ('src', 'tests')), 0) > 0
+),
+since AS (
+    SELECT min(committed_at) AS t FROM pc WHERE is_ai
+)
+SELECT s.t, pc.is_ai,
+       count(*)::bigint,
+       COALESCE(sum(pc.src_added), 0)::bigint,
+       COALESCE(sum(pc.tests_added), 0)::bigint
+  FROM pc CROSS JOIN since s
+ WHERE s.t IS NOT NULL AND pc.committed_at >= s.t
+ GROUP BY s.t, pc.is_ai`, project, series)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var cmp TestRatioCompare
+	var hasAI, hasOthers bool
+	for rows.Next() {
+		var isAI bool
+		var g TestRatioGroup
+		if err := rows.Scan(&cmp.Since, &isAI, &g.Commits, &g.SrcAdded, &g.TestsAdded); err != nil {
+			return nil, err
+		}
+		g.Ratio, g.Share = computeRatio(g.TestsAdded, g.SrcAdded)
+		if isAI {
+			cmp.With = g
+			hasAI = true
+		} else {
+			cmp.Others = g
+			hasOthers = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if !hasAI || !hasOthers || cmp.With.Commits < lifeMinCommits || cmp.Others.Commits < lifeMinCommits {
+		return nil, nil
+	}
+	return &cmp, nil
 }

@@ -1,5 +1,5 @@
 <script>
-  import { num, short } from './fmt.js';
+  import { day, num, short } from './fmt.js';
   import { dateTicks, niceScale } from './ticks.js';
 
   let { report = null } = $props();
@@ -109,6 +109,34 @@
       </div>
     {/if}
   </div>
+
+  {#if report.ai}
+    <div class="ai-cmp">
+      <div class="title">Do commits crediting AI add tests at the same rate?</div>
+      <table>
+        <thead><tr><th>Group</th><th class="num">Commits</th><th class="num">src added</th><th class="num">tests added</th><th class="num">Tests / src</th><th class="num">Test share</th></tr></thead>
+        <tbody>
+          <tr>
+            <td>Crediting AI</td>
+            <td class="num">{num(report.ai.with.commits)}</td>
+            <td class="num">+{num(report.ai.with.src_added)}</td>
+            <td class="num">+{num(report.ai.with.tests_added)}</td>
+            <td class="num"><b>{pct(report.ai.with.ratio)}</b></td>
+            <td class="num">{pct(report.ai.with.share)}</td>
+          </tr>
+          <tr>
+            <td>Other commits</td>
+            <td class="num">{num(report.ai.others.commits)}</td>
+            <td class="num">+{num(report.ai.others.src_added)}</td>
+            <td class="num">+{num(report.ai.others.tests_added)}</td>
+            <td class="num"><b>{pct(report.ai.others.ratio)}</b></td>
+            <td class="num">{pct(report.ai.others.share)}</td>
+          </tr>
+        </tbody>
+      </table>
+      <p class="muted small note">Commits since {day(report.ai.since)}, merges and bots left out.</p>
+    </div>
+  {/if}
 {/if}
 
 <style>
@@ -135,4 +163,7 @@
   .tip-h { font-weight: 600; margin-bottom: 4px; }
   .row { display: flex; align-items: center; gap: 6px; padding: 1px 0; }
   .row b { margin-left: auto; font-weight: 600; }
+  .ai-cmp { margin-top: 18px; max-width: 680px; }
+  .title { font-size: 13px; font-weight: 600; margin-bottom: 6px; }
+  .note { margin: 8px 0 0; }
 </style>

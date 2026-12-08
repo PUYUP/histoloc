@@ -8,15 +8,28 @@
   let projects = $state([]);
   let projectsLoading = $state(true);
   let highlights = $state(null);
+  let highlightsLoading = $state(true);
+  let indexReport = $state(null);
+  let indexLoading = $state(true);
+  let globalAI = $state(null);
+  let globalAILoading = $state(true);
   let error = $state('');
   let url = $state(page.url.searchParams.get('url') ?? ''); // filled in again after signing in
   let busy = $state(false);
 
   const pct = (v) => `${(100 * v).toFixed(1)}%`;
+  const AI_NAME = {
+    claude: 'Claude', amp: 'Amp', cursor: 'Cursor', copilot: 'GitHub Copilot',
+    codex: 'Codex', gemini: 'Gemini', 'google-agent': 'Google Agent',
+    devin: 'Devin', jules: 'Jules', openhands: 'OpenHands', aider: 'Aider',
+    droid: 'Droid', sweep: 'Sweep', other: 'Other AI'
+  };
 
   $effect(() => {
     api.projects().then((p) => (projects = p)).catch((e) => (error = e.message)).finally(() => (projectsLoading = false));
-    api.highlights().then((h) => (highlights = h)).catch(() => {});
+    api.highlights().then((h) => (highlights = h)).catch(() => {}).finally(() => (highlightsLoading = false));
+    api.index().then((r) => (indexReport = r)).catch(() => {}).finally(() => (indexLoading = false));
+    api.globalAI().then((r) => (globalAI = r)).catch(() => {}).finally(() => (globalAILoading = false));
   });
 
   async function submit(e) {
@@ -48,62 +61,120 @@
   {#if session.submit_needs_login && !session.user}<p class="muted small hint">Adding a new repository needs a free sign-in. Reading does not.</p>{/if}
 </section>
 
-{#if highlights && (highlights.growing.length || highlights.active.length || highlights.tested.length || highlights.ai.length)}
-  <section class="highlights">
-    {#if highlights.growing.length}
-      <div class="card hl">
-        <h3>Grew most last 7 days</h3>
-        <ul>
-          {#each highlights.growing as it}
-            <li>
+<section class="highlights">
+  <div class="card hl">
+    <div class="hl-head">
+      <h3>Weekly LOC Index</h3>
+      <a class="small" href="/index">complete list</a>
+    </div>
+    {#if indexLoading}
+      <p class="muted small empty">Loading…</p>
+    {:else if indexReport?.items?.length}
+      <ul>
+        {#each indexReport.items.slice(0, 5) as it}
+          <li>
+            <span class="idx-l">
+              <b class="rank">#{it.rank}</b>
+              {#if it.change > 0}<span class="up small">▲{it.change}</span>{:else if it.change < 0}<span class="down small">▼{Math.abs(it.change)}</span>{:else}<span class="muted small">–</span>{/if}
               <a href="/p/{it.slug}">{it.name}</a>
-              <span class="num"><b class="add">+{short(it.value)}</b> <span class="muted small">({num(it.commits)} commits)</span></span>
-            </li>
-          {/each}
-        </ul>
-      </div>
+            </span>
+            <span class="num"><b>{it.share > 0 ? pct(it.share) : '–'}</b> <span class="muted small">({it.gain >= 0 ? '+' : '−'}{short(Math.abs(it.gain))})</span></span>
+          </li>
+        {/each}
+      </ul>
+    {:else}
+      <p class="muted small empty">No data yet.</p>
     {/if}
-    {#if highlights.active.length}
-      <div class="card hl">
-        <h3>Most active last 7 days</h3>
-        <ul>
-          {#each highlights.active as it}
-            <li>
-              <a href="/p/{it.slug}">{it.name}</a>
-              <span class="num"><b>{num(it.commits)}</b> <span class="muted small">commits ({it.extra >= 0 ? '+' : '−'}{short(Math.abs(it.extra))})</span></span>
-            </li>
-          {/each}
-        </ul>
-      </div>
+  </div>
+  <div class="card hl">
+    <h3>Grew most last 7 days</h3>
+    {#if highlightsLoading}
+      <p class="muted small empty">Loading…</p>
+    {:else if highlights?.growing?.length}
+      <ul>
+        {#each highlights.growing as it}
+          <li>
+            <a href="/p/{it.slug}">{it.name}</a>
+            <span class="num"><b class="add">+{short(it.value)}</b> <span class="muted small">({num(it.commits)} commits)</span></span>
+          </li>
+        {/each}
+      </ul>
+    {:else}
+      <p class="muted small empty">No data yet.</p>
     {/if}
-    {#if highlights.tested.length}
-      <div class="card hl">
-        <h3>Highest test share</h3>
-        <ul>
-          {#each highlights.tested as it}
-            <li>
-              <a href="/p/{it.slug}">{it.name}</a>
-              <span class="num"><b>{pct(it.value)}</b> <span class="muted small">({short(it.commits)} test lines)</span></span>
-            </li>
-          {/each}
-        </ul>
-      </div>
+  </div>
+  <div class="card hl">
+    <h3>Most active last 7 days</h3>
+    {#if highlightsLoading}
+      <p class="muted small empty">Loading…</p>
+    {:else if highlights?.active?.length}
+      <ul>
+        {#each highlights.active as it}
+          <li>
+            <a href="/p/{it.slug}">{it.name}</a>
+            <span class="num"><b>{num(it.commits)}</b> <span class="muted small">commits ({it.extra >= 0 ? '+' : '−'}{short(Math.abs(it.extra))})</span></span>
+          </li>
+        {/each}
+      </ul>
+    {:else}
+      <p class="muted small empty">No data yet.</p>
     {/if}
-    {#if highlights.ai.length}
-      <div class="card hl">
-        <h3>AI-assisted (last 30 days)</h3>
-        <ul>
-          {#each highlights.ai as it}
-            <li>
-              <a href="/p/{it.slug}">{it.name}</a>
-              <span class="num"><b>{pct(it.value)}</b> <span class="muted small">({num(it.commits)}/{num(it.extra)})</span></span>
-            </li>
-          {/each}
-        </ul>
-      </div>
+  </div>
+  <div class="card hl">
+    <h3>Highest test share</h3>
+    {#if highlightsLoading}
+      <p class="muted small empty">Loading…</p>
+    {:else if highlights?.tested?.length}
+      <ul>
+        {#each highlights.tested as it}
+          <li>
+            <a href="/p/{it.slug}">{it.name}</a>
+            <span class="num"><b>{pct(it.value)}</b> <span class="muted small">({short(it.commits)} test lines)</span></span>
+          </li>
+        {/each}
+      </ul>
+    {:else}
+      <p class="muted small empty">No data yet.</p>
     {/if}
-  </section>
-{/if}
+  </div>
+  <div class="card hl">
+    <div class="hl-head">
+      <h3>AI tools used</h3>
+      <a class="small" href="/ai">complete list</a>
+    </div>
+    {#if globalAILoading}
+      <p class="muted small empty">Loading…</p>
+    {:else if globalAI?.tools?.length}
+      <ul>
+        {#each globalAI.tools.slice(0, 5) as t}
+          <li>
+            <span><b>{AI_NAME[t.tool] ?? t.tool}</b> <span class="muted small">({num(t.projects)} repos)</span></span>
+            <span class="num"><b>{short(t.added)}</b> <span class="muted small">({num(t.commits)} commits)</span></span>
+          </li>
+        {/each}
+      </ul>
+    {:else}
+      <p class="muted small empty">No data yet.</p>
+    {/if}
+  </div>
+  <div class="card hl">
+    <h3>AI-assisted (last 30 days)</h3>
+    {#if highlightsLoading}
+      <p class="muted small empty">Loading…</p>
+    {:else if highlights?.ai?.length}
+      <ul>
+        {#each highlights.ai as it}
+          <li>
+            <a href="/p/{it.slug}">{it.name}</a>
+            <span class="num"><b>{pct(it.value)}</b> <span class="muted small">({num(it.commits)}/{num(it.extra)})</span></span>
+          </li>
+        {/each}
+      </ul>
+    {:else}
+      <p class="muted small empty">No data yet.</p>
+    {/if}
+  </div>
+</section>
 
 <h2>Projects</h2>
 <div class="card">
@@ -146,6 +217,12 @@
     gap: 14px; margin-top: 20px;
   }
   .hl h3 { margin: 0 0 10px; font-size: 14px; font-weight: 600; }
+  .hl-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 10px; }
+  .hl-head h3 { margin: 0; }
+  .idx-l { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+  .rank { font-variant-numeric: tabular-nums; }
+  .up { color: var(--diff-add, #1a7f37); font-weight: 600; }
+  .down { color: var(--danger, #b71c1c); font-weight: 600; }
   .hl ul { list-style: none; margin: 0; padding: 0; }
   .hl li {
     display: flex; justify-content: space-between; align-items: baseline; gap: 10px;
@@ -156,4 +233,5 @@
   .hl a { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .hl span.num { white-space: nowrap; }
   .add { color: var(--diff-add, #1a7f37); }
+  .empty { margin: 0; }
 </style>

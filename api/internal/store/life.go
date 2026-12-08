@@ -77,6 +77,8 @@ type LifeGroup struct {
 	Alive   []*float64 `json:"alive"`
 	Low     []*float64 `json:"low"`
 	High    []*float64 `json:"high"`
+	Weeks2  *float64   `json:"weeks2,omitempty"`
+	Weeks4  *float64   `json:"weeks4,omitempty"`
 }
 
 var lifeAges = []int{7, 30, 90, 180, 365, 730, 1825, 3650}
@@ -343,6 +345,15 @@ func compareAI(recs []lifeRecord, ages []int) *LifeCompare {
 		}
 		out[i].Alive = survival(g[i], nil, ages)
 		out[i].Low, out[i].High = interval(g[i], ages)
+		short := survival(g[i], nil, shortLifeAges)
+		if short[0] != nil {
+			v := 1 - *short[0]
+			out[i].Weeks2 = &v
+		}
+		if short[1] != nil {
+			v := 1 - *short[1]
+			out[i].Weeks4 = &v
+		}
 	}
 	return &LifeCompare{Since: dayTime(since), With: out[1], Others: out[0]}
 }
