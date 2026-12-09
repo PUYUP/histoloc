@@ -19,7 +19,7 @@
 <div class="head">
   <a href="/">← All projects</a>
   <h1>Weekly LOC Index</h1>
-  <p class="muted">Repositories ranked by net lines of code added in the last 7 days vs the 7 days before (excluding comments and docs).</p>
+  <p class="muted">Projects ranked by net lines of their commits in the last 7 days: lines added − lines deleted (docs excluded). Last week's rank uses the 7 days before.</p>
 </div>
 
 {#if error}
@@ -34,8 +34,10 @@
           <th>Change</th>
           <th>Project</th>
           <th class="num">Rating</th>
-          <th class="num">This week LOC</th>
-          <th class="num">Last week LOC</th>
+          <th class="num">Added</th>
+          <th class="num">Deleted</th>
+          <th class="num">Net</th>
+          <th class="num">Last week net</th>
           <th class="num">Total LOC</th>
         </tr>
       </thead>
@@ -53,14 +55,16 @@
                 <span class="muted">–</span>
               {/if}
             </td>
-            <td><a href="/p/{it.slug}">{it.name}</a></td>
+            <td><a href="/p/{it.slug}">{it.name}</a>{#if it.pending}<span class="muted pend" title="Some commits of these two weeks are still being counted"> · counting…</span>{/if}</td>
             <td class="num">{it.share > 0 ? pct(it.share) : '–'}</td>
-            <td class="num"><Delta v={it.gain} kind="net" /></td>
+            <td class="num"><Delta v={it.added} kind="add" /></td>
+            <td class="num"><Delta v={it.deleted} kind="del" /></td>
+            <td class="num"><b><Delta v={it.gain} kind="net" /></b></td>
             <td class="num muted"><Delta v={it.prev_gain} kind="net" /></td>
             <td class="num">{short(it.code)}</td>
           </tr>
         {:else}
-          <tr><td colspan="8" class="muted">{loading ? 'Loading…' : 'No projects yet.'}</td></tr>
+          <tr><td colspan="10" class="muted">{loading ? 'Loading…' : 'No projects yet.'}</td></tr>
         {/each}
       </tbody>
     </table>
@@ -74,5 +78,6 @@
   .chg { white-space: nowrap; font-variant-numeric: tabular-nums; font-weight: 600; }
   .up { color: var(--diff-add, #1a7f37); }
   .down { color: var(--danger, #b71c1c); }
+  .pend { font-size: 12px; }
   .err { color: var(--danger); }
 </style>
