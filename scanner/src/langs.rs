@@ -942,9 +942,15 @@ pub fn template_comments(d: &[u8]) -> Vec<(usize, usize)> {
     while let Some(p) = find(d, i, b"{") {
         i = p;
         if d[i..].starts_with(b"{#") {
-            let e = find(d, i + 2, b"#}").map_or(d.len(), |q| q + 2);
-            spans.push((i, e));
-            i = e;
+            // unclosed is no comment: Jinja refuses the template, Django shows it as text
+            // (and Thymeleaf's ${#dates...} is no template comment at all)
+            match find(d, i + 2, b"#}") {
+                Some(q) => {
+                    spans.push((i, q + 2));
+                    i = q + 2;
+                }
+                None => i += 2,
+            }
         } else if d[i..].starts_with(b"{%") && tag_name(d, i) == b"comment" {
             let mut k = i;
             let mut e = d.len();
@@ -962,6 +968,12 @@ pub fn template_comments(d: &[u8]) -> Vec<(usize, usize)> {
         }
     }
     spans
+}
+
+/// A Thymeleaf template: its th: attributes. Its expressions (${#temporals...}) look like Jinja
+/// comments, but its own comments are HTML comments.
+pub fn is_thymeleaf(d: &[u8]) -> bool {
+    d.windows(9).any(|w| w == b"xmlns:th=") || d.windows(4).any(|w| matches!(w[0], b' ' | b'\t' | b'\n') && &w[1..] == b"th:")
 }
 
 /// The word after "{%" (and an optional "-" of Jinja's whitespace control).
@@ -1429,6 +1441,9 @@ mod tests {
         assert_eq!(n("p.sage", "# c\nx = 1\n"), (1, 1, 0));
         assert_eq!(n("c.fish", "# c\nset -l a \"#x\"\n"), (1, 1, 0));
         assert_eq!(n("t.html", "{# c #}\n<p>{{ a }}</p>\n{% comment %}\n<p>x</p>\n{% endcomment %}\n<!-- c -->\n"), (1, 5, 0));
+        // Thymeleaf: ${#...} is an expression; unclosed {# is no comment anywhere
+        assert_eq!(n("t.html", "<html xmlns:th=\"x\">\n<p th:text=\"${#dates.format(d)}\">x</p>\n<p>{# c #}</p>\n</html>\n"), (4, 0, 0));
+        assert_eq!(n("t.html", "<p>{{ a }}</p>\n<p>${#arr[@]}</p>\n<p>y</p>\n"), (3, 0, 0));
         assert_eq!(n("de.po", "# c\n#~ msgid \"old\"\nmsgid \"a\"\nmsgstr \"\"\n\"# text\"\n"), (3, 2, 0));
         assert_eq!(n("BUILD.gn", "# c\nsources = [ \"a#b.cc\" ]  # c\n"), (1, 1, 0));
         assert_eq!(n("a.json", "{\n  // c\n  \"a\": \"//x\", /* c */\n  \"b\": 1\n}\n"), (4, 1, 0));

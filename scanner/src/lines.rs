@@ -33,6 +33,8 @@ impl Lines {
 /// Nix, Fish, Qt translations and forms, SageMath, XPM, Doxyfile, Cap'n Proto (8 Dec 2026); 7: PO files, Django and Jinja template comments; 8: GN, JSON comments, C#, Protocol Buffers,
 /// Chromium's XML and C-like formats, more HTML extensions (8 Dec 2026); 9: Ruby, ERB, Lua, Vim script, Dart, Svelte,
 /// Gradle, Apple's XML and Xcode formats, Flutter translations, .tmpl templates (8 Dec 2026).
+/// A change to one reader alone may instead forget that reader's rows (and the folder totals holding
+/// them) in a migration: 024 did so for HTML (Thymeleaf, unclosed "{#") on 9 Dec 2026.
 pub const MEMO_VER: i32 = 9;
 
 /// Memo version of a source's line rules.
@@ -479,7 +481,7 @@ fn read_into(r: Reader, m: &mut Marks) {
         Reader::Php => crate::langs::apply(m, &crate::langs::php(d)),
         Reader::Java => crate::langs::apply(m, &crate::langs::java(d)),
         // Django and Jinja templates: their comments are left out of the page as well
-        Reader::Html if d.windows(2).any(|w| w == b"{%" || w == b"{#" || w == b"{{") => {
+        Reader::Html if d.windows(2).any(|w| w == b"{%" || w == b"{#" || w == b"{{") && !crate::langs::is_thymeleaf(d) => {
             crate::langs::apply(m, &crate::langs::union(crate::langs::html(d), crate::langs::template_comments(d)))
         }
         Reader::Html => crate::langs::apply(m, &crate::langs::html(d)),
