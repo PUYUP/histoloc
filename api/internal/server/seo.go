@@ -113,8 +113,10 @@ func (s *Server) projectPage(ctx context.Context, u *url.URL, m *pageMeta) {
 	l := t.Latest
 	esc := escapeSlug(t.Slug)
 	m.title = fmt.Sprintf("%s: %s lines of code", t.Name, share.Comma(l.Code))
-	m.description = fmt.Sprintf("How %s grew to %s lines of code in %s files: size over time, code churn, contributors and hotspots.",
-		t.Name, share.Comma(l.Code), share.Comma(l.Files))
+	// the numbers first, as on a snapshot: what a searcher wants to see in the result
+	m.description = fmt.Sprintf("%s today: %s lines of code, %s comment lines, %s blank lines and %s lines of text in %s files. %s",
+		t.Name, share.Comma(l.Code), share.Comma(l.Comment), share.Comma(l.Blank), share.Comma(l.Text), share.Comma(l.Files),
+		blurb(t.Name, t.Slug, t.Description))
 	// apps keep pictures by address for a long time: a new size is a new address
 	m.image = fmt.Sprintf("/og/p/%s.png?v=%d", esc, l.Code)
 	m.path = "/p/" + esc
@@ -167,9 +169,7 @@ func (s *Server) projectPage(ctx context.Context, u *url.URL, m *pageMeta) {
 			"contentUrl": s.abs("/api/timeline?slug=" + url.QueryEscape(t.Slug)),
 		},
 	}
-	if t.Description != "" {
-		ds["abstract"] = t.Description
-	}
+	ds["abstract"] = blurb(t.Name, t.Slug, t.Description)
 	if s.Cfg.PublicURL != "" {
 		ds["image"] = s.abs(m.image)
 	}
@@ -184,7 +184,7 @@ func (s *Server) projectPage(ctx context.Context, u *url.URL, m *pageMeta) {
 	m.ld = append(m.ld, ds, s.crumbs("/p/"+esc, t.Name))
 
 	data := map[string]any{
-		"Name": t.Name, "Description": t.Description, "Slug": t.Slug, "Esc": template.URL(esc), "Repo": template.URL(repo),
+		"Name": t.Name, "Description": blurb(t.Name, t.Slug, t.Description), "Slug": t.Slug, "Esc": template.URL(esc), "Repo": template.URL(repo),
 		"RepoText": t.Slug, "Report": report,
 		"Code": share.Comma(l.Code), "Comment": share.Comma(l.Comment), "Blank": share.Comma(l.Blank),
 		"Text": share.Comma(l.Text), "Files": share.Comma(l.Files), "Total": share.Comma(l.Code + l.Comment + l.Blank + l.Text),
@@ -259,6 +259,25 @@ func (s *Server) indexPage(ctx context.Context, m *pageMeta) {
 	page["mainEntity"] = map[string]any{"@type": "ItemList", "name": "Weekly LOC Index", "itemListOrder": "https://schema.org/ItemListOrderDescending", "itemListElement": items}
 	m.ld = append(m.ld, page, s.crumbs(m.path, "Weekly LOC Index"))
 	m.body = render(indexTpl, map[string]any{"P": m.description, "Rows": rows})
+}
+
+// blurb is a project's description, or one made from its repository's name when it has none, so a
+// search result still says what the repository is: "swift (swiftlang/swift on GitHub): its source code
+// counted line by line ...".
+func blurb(name, slug, desc string) string {
+	if d := strings.Join(strings.Fields(desc), " "); d != "" {
+		return d
+	}
+	parts := strings.Split(slug, "/")
+	where := ""
+	if len(parts) >= 3 {
+		host := map[string]string{"github.com": "GitHub", "gitlab.com": "GitLab", "codeberg.org": "Codeberg", "bitbucket.org": "Bitbucket"}[parts[0]]
+		if host == "" {
+			host = parts[0]
+		}
+		where = " (" + strings.Join(parts[1:], "/") + " on " + host + ")"
+	}
+	return name + where + ": its source code counted line by line, as code, comments, blank lines and text, for every release and every day of its history."
 }
 
 // snapshotLabel names a snapshot the way people search for it: "Swift 6.0.13", "Swift core 6.0.13",
@@ -336,11 +355,7 @@ func (s *Server) snapshotPage(ctx context.Context, idText string, m *pageMeta) {
 	// the numbers first: they are what a searcher wants to see in the result
 	m.description = fmt.Sprintf("%s (%s): %s lines of code, %s comment lines, %s blank lines and %s lines of text in %s files.",
 		label, when, share.Comma(t.Code), share.Comma(t.Comment), share.Comma(t.Blank), share.Comma(t.Text), share.Comma(t.Files))
-	if d := strings.TrimSpace(sn.Project.Description); d != "" {
-		m.description += " " + d
-	} else {
-		m.description += fmt.Sprintf(" How %s grew, release by release, on histoloc.", sn.Project.Name)
-	}
+	m.description += " " + blurb(sn.Project.Name, sn.Project.Slug, sn.Project.Description)
 	m.image = fmt.Sprintf("/og/p/%s.png?v=%d", esc, t.Code)
 
 	measured := []any{
@@ -377,7 +392,7 @@ func (s *Server) snapshotPage(ctx context.Context, idText string, m *pageMeta) {
 	}, s.crumbs("/p/"+esc, sn.Project.Name, m.path, label))
 
 	m.body = render(snapshotTpl, map[string]any{
-		"Label": label, "Name": sn.Project.Name, "Description": sn.Project.Description, "Esc": template.URL(esc),
+		"Label": label, "Name": sn.Project.Name, "Description": blurb(sn.Project.Name, sn.Project.Slug, sn.Project.Description), "Esc": template.URL(esc),
 		"Date": date, "When": when, "Commit": sn.Commit, "CommitURL": template.URL(commitURL), "Repo": template.URL(sn.Project.Repo),
 		"Code": share.Comma(t.Code), "Comment": share.Comma(t.Comment), "Blank": share.Comma(t.Blank), "Text": share.Comma(t.Text),
 		"Files": share.Comma(t.Files), "Total": share.Comma(t.Code + t.Comment + t.Blank + t.Text), "Langs": langs,
@@ -480,12 +495,12 @@ func render(t *template.Template, data any) template.HTML {
 }
 
 var (
-	homeTpl = template.Must(template.New("home").Funcs(template.FuncMap{"comma": share.Comma}).Parse(`<article>
+	homeTpl = template.Must(template.New("home").Funcs(template.FuncMap{"comma": share.Comma, "blurb": blurb}).Parse(`<article>
 <h1>histoloc: historical lines of code</h1>
 <p>{{.About}}</p>
 <h2>Tracked projects</h2>
 <ul>{{range .Projects}}
-<li><a href="/p/{{.Slug}}">{{.Name}}</a>{{if .Latest.Code}}: {{comma .Latest.Code}} lines of code{{end}}{{if .Description}}. {{.Description}}{{end}}</li>{{end}}
+<li><a href="/p/{{.Slug}}">{{.Name}}</a>{{if .Latest.Code}}: {{comma .Latest.Code}} lines of code{{end}}. {{blurb .Name .Slug .Description}}</li>{{end}}
 </ul>
 </article>`))
 	projectTpl = template.Must(template.New("project").Parse(`<article>
@@ -626,9 +641,7 @@ func (s *Server) llms(c *gin.Context) {
 		l := p.Latest
 		fmt.Fprintf(&b, "- [%s](%s): %s lines of code, %s comment lines, %s blank, %s text, %s files",
 			mdText(p.Name), s.abs("/p/"+esc), share.Comma(l.Code), share.Comma(l.Comment), share.Comma(l.Blank), share.Comma(l.Text), share.Comma(l.Files))
-		if p.Description != "" {
-			fmt.Fprintf(&b, ". %s", mdText(p.Description))
-		}
+		fmt.Fprintf(&b, ". %s", mdText(blurb(p.Name, p.Slug, p.Description)))
 		b.WriteString("\n")
 	}
 	b.WriteString("\n## Data\n\n")

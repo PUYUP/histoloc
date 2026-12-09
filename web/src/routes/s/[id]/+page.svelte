@@ -56,6 +56,16 @@
     if (snap.series && snap.series !== 'main' && snap.series.toLowerCase() !== name.toLowerCase()) name += ' ' + snap.series;
     return `${name} ${snap.ref === 'HEAD' ? 'latest' : snap.ref}`.trim();
   });
+  // the project's description, or one made from its repository's name (as the server does for search results)
+  let blurb = $derived.by(() => {
+    const p = snap?.project;
+    if (!p) return '';
+    if (p.description?.trim()) return p.description;
+    const parts = p.slug.split('/');
+    const hosts = { 'github.com': 'GitHub', 'gitlab.com': 'GitLab', 'codeberg.org': 'Codeberg', 'bitbucket.org': 'Bitbucket' };
+    const where = parts.length >= 3 ? ` (${parts.slice(1).join('/')} on ${hosts[parts[0]] ?? parts[0]})` : '';
+    return `${p.name}${where}: its source code counted line by line, as code, comments, blank lines and text, for every release and every day of its history.`;
+  });
   let sums = $derived(groups.reduce((t, g) => ({ comment: t.comment + g.comment, blank: t.blank + g.blank, text: t.text + g.text, files: t.files + g.files }),
     { comment: 0, blank: 0, text: 0, files: 0 }));
 </script>
@@ -70,7 +80,7 @@
     <a href="/">histoloc</a> › <a href="/p/{snap.project.slug}">{snap.project.name}</a> › <span>{snap.ref}</span>
   </nav>
   <h1>{label}</h1>
-  {#if snap.project.description}<p class="desc">{snap.project.description}</p>{/if}
+  <p class="desc">{blurb}</p>
   <p class="muted">
     <time datetime={snap.at}>{day(snap.at)}</time> · commit
     {#if snap.project.repo && /github\.com\/|gitlab\.com\//.test(snap.project.repo)}

@@ -71,3 +71,12 @@ func TestMarkdownTextStaysInItsLine(t *testing.T) {
 		t.Errorf("%q", got)
 	}
 }
+
+func TestBlurbNamesTheRepository(t *testing.T) {
+	if got := blurb("swift", "github.com/swiftlang/swift", " "); !strings.HasPrefix(got, "swift (swiftlang/swift on GitHub): its source code") {
+		t.Errorf("%q", got)
+	}
+	if got := blurb("x", "github.com/a/x", "Own  words\n"); got != "Own words" {
+		t.Errorf("%q", got)
+	}
+}
