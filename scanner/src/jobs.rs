@@ -734,6 +734,7 @@ impl Worker {
         let (mut pid, mut comp, mut kind, mut lang) = (vec![], vec![], vec![], vec![]);
         let (mut fa, mut fr, mut fm, mut fmv) = (vec![], vec![], vec![], vec![]);
         let (mut la, mut lr, mut nc, mut ncm, mut nb, mut nt) = (vec![], vec![], vec![], vec![], vec![], vec![]);
+        let (mut ca, mut cr) = (vec![], vec![]);
         // per-file rows, commits only
         let (mut f_pid, mut f_path, mut f_comp, mut f_kind, mut f_lang, mut f_st, mut f_a, mut f_r) =
             (vec![], vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
@@ -761,6 +762,8 @@ impl Worker {
                 fmv.push(v.files_moved as i32);
                 la.push(v.lines_added);
                 lr.push(v.lines_removed);
+                ca.push(v.code_added);
+                cr.push(v.code_removed);
                 nc.push(v.net_code);
                 ncm.push(v.net_comment);
                 nb.push(v.net_blank);
@@ -771,10 +774,12 @@ impl Worker {
         tx.execute("DELETE FROM churn_stats WHERE pair_id = ANY($1)", &[&ids])?;
         tx.execute(
             "INSERT INTO churn_stats (pair_id, component, kind, language, files_added, files_removed,
-                    files_modified, files_moved, lines_added, lines_removed, net_code, net_comment, net_blank, net_text)
+                    files_modified, files_moved, lines_added, lines_removed, net_code, net_comment, net_blank, net_text,
+                    code_added, code_removed)
              SELECT * FROM unnest($1::int8[], $2::text[], $3::text[], $4::text[], $5::int4[], $6::int4[],
-                                  $7::int4[], $8::int4[], $9::int8[], $10::int8[], $11::int8[], $12::int8[], $13::int8[], $14::int8[])",
-            &[&pid, &comp, &kind, &lang, &fa, &fr, &fm, &fmv, &la, &lr, &nc, &ncm, &nb, &nt],
+                                  $7::int4[], $8::int4[], $9::int8[], $10::int8[], $11::int8[], $12::int8[], $13::int8[], $14::int8[],
+                                  $15::int8[], $16::int8[])",
+            &[&pid, &comp, &kind, &lang, &fa, &fr, &fm, &fmv, &la, &lr, &nc, &ncm, &nb, &nt, &ca, &cr],
         )?;
         tx.execute("DELETE FROM churn_files WHERE pair_id = ANY($1)", &[&ids])?;
         tx.execute(

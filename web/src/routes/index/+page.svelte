@@ -19,7 +19,7 @@
 <div class="head">
   <a href="/">← All projects</a>
   <h1>Weekly LOC Index</h1>
-  <p class="muted">Projects ranked by net lines of their commits in the last 7 days: lines added − lines deleted (docs excluded). Last week's rank uses the 7 days before.</p>
+  <p class="muted">Projects ranked by net code of their commits in the last 7 days: code lines added − code lines deleted. Only real code counts: comments, blank lines, text and docs do not. Last week's rank uses the 7 days before.</p>
 </div>
 
 {#if error}
@@ -34,9 +34,9 @@
           <th>Change</th>
           <th>Project</th>
           <th class="num">Rating</th>
-          <th class="num">Added</th>
-          <th class="num">Deleted</th>
-          <th class="num">Net</th>
+          <th class="num">Code added</th>
+          <th class="num">Code deleted</th>
+          <th class="num">Net code</th>
           <th class="num">Last week net</th>
           <th class="num">Total LOC</th>
         </tr>

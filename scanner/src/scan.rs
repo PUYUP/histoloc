@@ -38,6 +38,7 @@ pub struct MemMemo {
     trees: HashMap<Oid, Agg>,
     blobs: BlobCounts<Oid>,
     diffs: HashMap<(Oid, Oid), (i64, i64)>,
+    code_diffs: HashMap<crate::churn::CodeKey, (i64, i64)>,
 }
 
 impl crate::churn::DiffMemo for MemMemo {
@@ -46,6 +47,13 @@ impl crate::churn::DiffMemo for MemMemo {
     }
     fn put_diffs(&mut self, rows: &[((Oid, Oid), (i64, i64))]) -> Result<()> {
         self.diffs.extend(rows.iter().copied());
+        Ok(())
+    }
+    fn known_code_diffs(&mut self, keys: &[crate::churn::CodeKey]) -> Result<HashMap<crate::churn::CodeKey, (i64, i64)>> {
+        Ok(keys.iter().filter_map(|k| self.code_diffs.get(k).map(|d| (k.clone(), *d))).collect())
+    }
+    fn put_code_diffs(&mut self, rows: &[(crate::churn::CodeKey, (i64, i64))]) -> Result<()> {
+        self.code_diffs.extend(rows.iter().cloned());
         Ok(())
     }
 }

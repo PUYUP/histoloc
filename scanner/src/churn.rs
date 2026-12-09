@@ -21,6 +21,9 @@ use std::collections::{HashMap, HashSet};
 /// Bump when the line-diff algorithm changes.
 pub const DIFF_VER: i32 = 1;
 
+/// Bump when the code-diff algorithm changes (the readers' own version is part of the memo key).
+pub const CODE_DIFF_VER: i32 = 1;
+
 /// Diffs (two blobs each) per download round. All blobs of a round are in memory at once, and
 /// files that change often are much larger than average.
 const MAX_ROUND: usize = 2500;
@@ -28,7 +31,13 @@ const MAX_ROUND: usize = 2500;
 pub trait DiffMemo {
     fn known_diffs(&mut self, keys: &[(Oid, Oid)]) -> Result<HashMap<(Oid, Oid), (i64, i64)>>;
     fn put_diffs(&mut self, rows: &[((Oid, Oid), (i64, i64))]) -> Result<()>;
+    /// Code lines added/removed between two versions of a file read as `lang`, before reconciling.
+    fn known_code_diffs(&mut self, keys: &[CodeKey]) -> Result<HashMap<CodeKey, (i64, i64)>>;
+    fn put_code_diffs(&mut self, rows: &[(CodeKey, (i64, i64))]) -> Result<()>;
 }
+
+/// (old blob, new blob, language key)
+pub type CodeKey = (Oid, Oid, String);
 
 pub trait FullMemo: Memo + DiffMemo {}
 impl<T: Memo + DiffMemo> FullMemo for T {}
@@ -41,6 +50,8 @@ pub struct Churn {
     pub files_moved: i64,
     pub lines_added: i64,
     pub lines_removed: i64,
+    pub code_added: i64,   // code lines among lines_added (a line that turned into code counts too)
+    pub code_removed: i64, // code lines among lines_removed; code_added - code_removed = net_code
     pub net_code: i64,
     pub net_comment: i64,
     pub net_blank: i64,
@@ -55,6 +66,8 @@ impl Churn {
         self.files_moved += o.files_moved;
         self.lines_added += o.lines_added;
         self.lines_removed += o.lines_removed;
+        self.code_added += o.code_added;
+        self.code_removed += o.code_removed;
         self.net_code += o.net_code;
         self.net_comment += o.net_comment;
         self.net_blank += o.net_blank;
@@ -96,6 +109,46 @@ pub fn line_diff(old: &[u8], new: &[u8]) -> (i64, i64) {
     let input = InternedInput::new(byte_lines(old), byte_lines(new));
     let diff = Diff::compute(Algorithm::Histogram, &input);
     (diff.count_additions() as i64, diff.count_removals() as i64)
+}
+
+/// Code lines added and removed between two versions, given each version's line classes
+/// (3 = code). A line both versions share counts when its class changes: kept text that a closed
+/// comment turns back into code is added code. So added - removed is the change in code lines.
+pub fn code_diff(old: &[u8], new: &[u8], old_cls: &[u8], new_cls: &[u8]) -> (i64, i64) {
+    use imara_diff::{sources::byte_lines, Algorithm, Diff, InternedInput};
+    let input = InternedInput::new(byte_lines(old), byte_lines(new));
+    let diff = Diff::compute(Algorithm::Histogram, &input);
+    let code = |cls: &[u8], i: usize| cls.get(i) == Some(&3);
+    let (n_old, n_new) = (input.before.len(), input.after.len());
+    let (mut added, mut removed) = (0, 0);
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < n_old || j < n_new {
+        if i < n_old && diff.is_removed(i as u32) {
+            removed += code(old_cls, i) as i64;
+            i += 1;
+        } else if j < n_new && diff.is_added(j as u32) {
+            added += code(new_cls, j) as i64;
+            j += 1;
+        } else if i < n_old && j < n_new {
+            match (code(old_cls, i), code(new_cls, j)) {
+                (true, false) => removed += 1,
+                (false, true) => added += 1,
+                _ => {}
+            }
+            i += 1;
+            j += 1;
+        } else {
+            break; // cannot happen: kept lines pair up
+        }
+    }
+    (added, removed)
+}
+
+/// Fit code lines added/removed to the exact counts, so added - removed = new code - old code even
+/// where a line class and the file count disagree (rules 1, files too large to read).
+pub fn reconcile(d: (i64, i64), old_code: i64, new_code: i64) -> (i64, i64) {
+    let gap = (new_code - old_code) - (d.0 - d.1);
+    if gap > 0 { (d.0 + gap, d.1) } else { (d.0, d.1 - gap) }
 }
 
 /// (component, kind) for a path relative to the source prefix; same rules as scan::aggregate.
@@ -333,6 +386,7 @@ pub fn compute(
     // 3. what the memos must provide
     let mut stat_keys: HashSet<(Oid, String)> = HashSet::new();
     let mut diff_keys: HashSet<(Oid, Oid)> = HashSet::new();
+    let mut code_keys: HashSet<CodeKey> = HashSet::new();
     for c in changes.values().flatten().filter(|c| c.fixed.is_none()) {
         let Some(l) = lang_of(&c.rel, rules) else { continue };
         if c.old != ZERO {
@@ -343,6 +397,7 @@ pub fn compute(
         }
         if c.st == St::Modified {
             diff_keys.insert((c.old, c.new));
+            code_keys.insert((c.old, c.new, l.clone()));
         }
     }
     for (_, new_rel, o) in moved.values().flatten() {
@@ -352,6 +407,7 @@ pub fn compute(
     }
     let stat_keys: Vec<_> = stat_keys.into_iter().collect();
     let diff_keys: Vec<_> = diff_keys.into_iter().collect();
+    let code_keys: Vec<_> = code_keys.into_iter().collect();
     let mut stats: BlobCounts<Oid> = HashMap::new();
     for chunk in stat_keys.chunks(5000) {
         stats.extend(memo.known_blobs(&classify::stored_keys(rules, chunk))?);
@@ -360,10 +416,20 @@ pub fn compute(
     for chunk in diff_keys.chunks(5000) {
         diffs.extend(memo.known_diffs(chunk)?);
     }
+    let mut code_diffs: HashMap<CodeKey, (i64, i64)> = HashMap::new();
+    for chunk in code_keys.chunks(5000) {
+        code_diffs.extend(memo.known_code_diffs(chunk)?);
+    }
 
     // 4. fetch only what is missing; work items keep both sides of a diff in one round
     let missing_stats: Vec<(Oid, String)> = stat_keys.iter().filter(|k| classify::find(&stats, &k.0, &k.1).is_none()).cloned().collect();
-    let missing_diffs: Vec<(Oid, Oid)> = diff_keys.iter().filter(|k| !diffs.contains_key(*k)).cloned().collect();
+    // a pair is fetched when its line diff or any of its code diffs is missing
+    let mut code_langs: HashMap<(Oid, Oid), Vec<String>> = HashMap::new();
+    for k in code_keys.iter().filter(|k| !code_diffs.contains_key(*k)) {
+        code_langs.entry((k.0, k.1)).or_default().push(k.2.clone());
+    }
+    let missing_diffs: Vec<(Oid, Oid)> =
+        diff_keys.iter().filter(|k| !diffs.contains_key(*k) || code_langs.contains_key(*k)).cloned().collect();
     let mut stat_langs: HashMap<Oid, Vec<String>> = HashMap::new();
     for (o, l) in &missing_stats {
         stat_langs.entry(*o).or_default().push(l.clone());
@@ -414,17 +480,41 @@ pub fn compute(
                 })
             })
             .collect();
-        let new_diffs: Vec<((Oid, Oid), (i64, i64))> = chunk
+        let computed: Vec<(Option<((Oid, Oid), (i64, i64))>, Vec<(CodeKey, (i64, i64))>)> = chunk
             .par_iter()
             .filter(|it| it.len() == 2)
             .map(|it| {
+                let k = (it[0], it[1]);
                 let (a, b) = (&data[&it[0]], &data[&it[1]]);
-                let d = if a.len() > diff_max || b.len() > diff_max { (0, 0) } else { line_diff(a, b) };
-                ((it[0], it[1]), d)
+                let big = a.len() > diff_max || b.len() > diff_max;
+                let line = (!diffs.contains_key(&k)).then(|| (k, if big { (0, 0) } else { line_diff(a, b) }));
+                let code = code_langs
+                    .get(&k)
+                    .into_iter()
+                    .flatten()
+                    .map(|l| {
+                        // rules 1 keep no line classes: reconcile then takes the counts' difference
+                        let d = if big || rules < 2 {
+                            (0, 0)
+                        } else {
+                            code_diff(a, b, &crate::lines::key_classes(l, a), &crate::lines::key_classes(l, b))
+                        };
+                        ((it[0], it[1], l.clone()), d)
+                    })
+                    .collect();
+                (line, code)
             })
             .collect();
+        let mut new_diffs = Vec::new();
+        let mut new_code = Vec::new();
+        for (line, code) in computed {
+            new_diffs.extend(line);
+            new_code.extend(code);
+        }
         memo.put_blobs(&rows)?;
         memo.put_diffs(&new_diffs)?;
+        memo.put_code_diffs(&new_code)?;
+        code_diffs.extend(new_code);
         for r in rows {
             stat_langs.remove(&r.oid);
             stats.insert((r.oid, r.lang), (r.detected, r.counts));
@@ -465,12 +555,14 @@ pub fn compute(
                     let n = get(&c.new)?;
                     ch.files_added = 1;
                     ch.lines_added = n.code + n.comment + n.blank + n.text;
+                    ch.code_added = n.code;
                     (ch.net_code, ch.net_comment, ch.net_blank, ch.net_text) = (n.code, n.comment, n.blank, n.text);
                 }
                 St::Removed => {
                     let o = get(&c.old)?;
                     ch.files_removed = 1;
                     ch.lines_removed = o.code + o.comment + o.blank + o.text;
+                    ch.code_removed = o.code;
                     (ch.net_code, ch.net_comment, ch.net_blank, ch.net_text) = (-o.code, -o.comment, -o.blank, -o.text);
                 }
                 St::Modified => {
@@ -481,6 +573,10 @@ pub fn compute(
                         let (o, n) = (get(&c.old)?, get(&c.new)?);
                         let (a, r) = *diffs.get(&(c.old, c.new)).ok_or_else(|| anyhow!("diff missing"))?;
                         (ch.lines_added, ch.lines_removed) = (a, r);
+                        let cd = *code_diffs
+                            .get(&(c.old, c.new, lang.clone().unwrap_or_default()))
+                            .ok_or_else(|| anyhow!("code diff missing"))?;
+                        (ch.code_added, ch.code_removed) = reconcile(cd, o.code, n.code);
                         (ch.net_code, ch.net_comment, ch.net_blank, ch.net_text) = (n.code - o.code, n.comment - o.comment, n.blank - o.blank, n.text - o.text);
                     }
                 }
@@ -536,6 +632,24 @@ mod tests {
         let b = b"a\nB\nc\nd\ne\n";
         assert_eq!(line_diff(a, b), (2, 1));
         assert_eq!(line_diff(b"", b"x\ny\n"), (2, 0));
+    }
+
+    #[test]
+    fn code_diff_counts_code_only() {
+        use crate::lines::key_classes;
+        let old = b"// note\nint a;\n\nint b;\n";
+        let new = b"// note\n// more\nint a;\n\nint c;\nint d;\n";
+        let (oc, nc) = (key_classes("c", old), key_classes("c", new));
+        // added: "int c;", "int d;" (the comment and nothing else); removed: "int b;"
+        assert_eq!(code_diff(old, new, &oc, &nc), (2, 1));
+        // a kept line turned into a comment is removed code
+        let new2 = b"/*\nint a;\n*/\n";
+        let old2 = b"int a;\n";
+        let d = code_diff(old2, new2, &key_classes("c", old2), &key_classes("c", new2));
+        assert_eq!(d, (0, 1));
+        assert_eq!(reconcile((0, 0), 10, 7), (0, 3));
+        assert_eq!(reconcile((2, 1), 10, 12), (3, 1));
+        assert_eq!(reconcile((2, 1), 10, 11), (2, 1));
     }
 
     #[test]

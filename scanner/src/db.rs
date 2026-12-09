@@ -135,6 +135,51 @@ impl crate::churn::DiffMemo for PgMemo<'_> {
         }
         Ok(())
     }
+
+    fn known_code_diffs(&mut self, keys: &[crate::churn::CodeKey]) -> Result<HashMap<crate::churn::CodeKey, (i64, i64)>> {
+        let olds: Vec<&[u8]> = keys.iter().map(|k| k.0.as_slice()).collect();
+        let news: Vec<&[u8]> = keys.iter().map(|k| k.1.as_slice()).collect();
+        let langs: Vec<&str> = keys.iter().map(|k| k.2.as_str()).collect();
+        let rows = self.c.query(
+            "SELECT d.old_sha, d.new_sha, d.lang, d.added, d.removed
+               FROM unnest($1::bytea[], $2::bytea[], $3::text[]) AS q(o, n, l)
+               JOIN blob_code_diff d ON d.old_sha = q.o AND d.new_sha = q.n AND d.lang = q.l AND d.ver = $4",
+            &[&olds, &news, &langs, &self.code_ver()],
+        )?;
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let (o, n): (Vec<u8>, Vec<u8>) = (r.get(0), r.get(1));
+                ((oid(&o), oid(&n), r.get(2)), (r.get(3), r.get(4)))
+            })
+            .collect())
+    }
+
+    fn put_code_diffs(&mut self, rows: &[(crate::churn::CodeKey, (i64, i64))]) -> Result<()> {
+        let ver = self.code_ver();
+        for chunk in rows.chunks(5000) {
+            let olds: Vec<&[u8]> = chunk.iter().map(|r| r.0 .0.as_slice()).collect();
+            let news: Vec<&[u8]> = chunk.iter().map(|r| r.0 .1.as_slice()).collect();
+            let langs: Vec<&str> = chunk.iter().map(|r| r.0 .2.as_str()).collect();
+            let added: Vec<i64> = chunk.iter().map(|r| r.1 .0).collect();
+            let removed: Vec<i64> = chunk.iter().map(|r| r.1 .1).collect();
+            self.c.execute(
+                "INSERT INTO blob_code_diff (old_sha, new_sha, lang, ver, added, removed)
+                 SELECT o, n, l, $6, a, r FROM unnest($1::bytea[], $2::bytea[], $3::text[], $4::int8[], $5::int8[]) AS t(o, n, l, a, r)
+                  ORDER BY o, n, l
+                 ON CONFLICT DO NOTHING",
+                &[&olds, &news, &langs, &added, &removed, &ver],
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl PgMemo<'_> {
+    /// Code diffs follow the readers' memo version and the code-diff algorithm's.
+    fn code_ver(&self) -> i32 {
+        self.ver * 100 + crate::churn::CODE_DIFF_VER
+    }
 }
 
 #[derive(Clone)]

@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// IndexReport is a TIOBE-style weekly ranking of listed projects by net lines (added - deleted) in their commits.
+// IndexReport is a TIOBE-style weekly ranking of listed projects by net code (added - deleted) in their commits.
 type IndexReport struct {
 	UpdatedAt time.Time   `json:"updated_at"`
 	Items     []IndexItem `json:"items"`
@@ -20,8 +20,8 @@ type IndexItem struct {
 	Rank        int     `json:"rank"`
 	PrevRank    int     `json:"prev_rank"`
 	Change      int     `json:"change"`  // prev_rank - rank (+ = moved up, - = moved down)
-	Added       int64   `json:"added"`   // lines added by this week's commits (without docs)
-	Deleted     int64   `json:"deleted"` // lines deleted by this week's commits (without docs)
+	Added       int64   `json:"added"`   // code lines added by this week's commits (no comments, blank lines, text or docs)
+	Deleted     int64   `json:"deleted"` // code lines deleted by this week's commits
 	Gain        int64   `json:"gain"`    // net = added - deleted
 	PrevAdded   int64   `json:"prev_added"`
 	PrevDeleted int64   `json:"prev_deleted"`
@@ -31,7 +31,7 @@ type IndexItem struct {
 	Share       float64 `json:"share"`   // share of positive weekly net across listed projects
 }
 
-// WeeklyIndex ranks all listed projects by net lines (added - deleted) of the first-parent commits
+// WeeklyIndex ranks all listed projects by net code lines (added - deleted) of the first-parent commits
 // made in the last 7 days, and in the 7 days before for the previous rank. Commits rather than two
 // snapshots keep it fair: a snapshot recounted with newer readers, or a sparse sample, is not growth.
 func (s *Store) WeeklyIndex(ctx context.Context) (*IndexReport, error) {
@@ -50,12 +50,12 @@ pairs AS (
 ),
 w AS (
     SELECT pr.project_id,
-           COALESCE(sum(cs.lines_added) FILTER (WHERE pr.this_week), 0)::bigint AS a0,
-           COALESCE(sum(cs.lines_removed) FILTER (WHERE pr.this_week), 0)::bigint AS d0,
-           COALESCE(sum(cs.lines_added) FILTER (WHERE NOT pr.this_week), 0)::bigint AS a1,
-           COALESCE(sum(cs.lines_removed) FILTER (WHERE NOT pr.this_week), 0)::bigint AS d1
+           COALESCE(sum(cs.code_added) FILTER (WHERE pr.this_week), 0)::bigint AS a0,
+           COALESCE(sum(cs.code_removed) FILTER (WHERE pr.this_week), 0)::bigint AS d0,
+           COALESCE(sum(cs.code_added) FILTER (WHERE NOT pr.this_week), 0)::bigint AS a1,
+           COALESCE(sum(cs.code_removed) FILTER (WHERE NOT pr.this_week), 0)::bigint AS d1
       FROM pairs pr
-      CROSS JOIN LATERAL (SELECT sum(lines_added) AS lines_added, sum(lines_removed) AS lines_removed
+      CROSS JOIN LATERAL (SELECT sum(code_added) AS code_added, sum(code_removed) AS code_removed
                             FROM churn_stats WHERE pair_id = pr.id AND kind <> 'docs') cs
      WHERE pr.status = 'done'
      GROUP BY pr.project_id

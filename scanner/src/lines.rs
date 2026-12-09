@@ -412,8 +412,12 @@ pub fn comment_lines(l: L, d: &[u8]) -> Vec<bool> {
 
 /// The class of every line of a file (0 blank, 1 text, 2 comment, 3 code), for checking a reader.
 pub fn line_classes(name: &str, d: &[u8]) -> Vec<u8> {
-    let key = name_key(name);
-    let (_, r) = resolve(&key, d);
+    key_classes(&name_key(name), d)
+}
+
+/// The class of every line of a blob stored under `key` (what churn keeps per file).
+pub fn key_classes(key: &str, d: &[u8]) -> Vec<u8> {
+    let (_, r) = resolve(key, d);
     if is_binary(d) {
         return Vec::new();
     }
