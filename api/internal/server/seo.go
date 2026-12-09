@@ -8,6 +8,8 @@ import (
 	"html"
 	"html/template"
 	"net/url"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -74,8 +76,10 @@ func (s *Server) metaFor(ctx context.Context, u *url.URL) pageMeta {
 		m.description = "Lines of code of every tracked repository of " + name + ", over time."
 		m.body = render(simpleTpl, map[string]any{"H1": name, "P": m.description})
 		m.ld = append(m.ld, s.webPage(m))
-	case u.Path == "/login", strings.HasPrefix(u.Path, "/u/"), strings.HasPrefix(u.Path, "/s/"):
-		// sign-in and personal pages are not for search results; snapshots are reached from their project
+	case strings.HasPrefix(u.Path, "/s/"):
+		s.snapshotPage(ctx, strings.Trim(strings.TrimPrefix(u.Path, "/s/"), "/"), &m)
+	case u.Path == "/login", strings.HasPrefix(u.Path, "/u/"):
+		// sign-in and personal pages are not for search results
 		m.noindex = true
 	default:
 		m.noindex = true // the app shows "not found"
@@ -257,6 +261,129 @@ func (s *Server) indexPage(ctx context.Context, m *pageMeta) {
 	m.body = render(indexTpl, map[string]any{"P": m.description, "Rows": rows})
 }
 
+// snapshotLabel names a snapshot the way people search for it: "Swift 6.0.13", "Swift core 6.0.13",
+// "Rust 2026-12-07"; HEAD is the latest state.
+func snapshotLabel(sn *store.Snapshot) string {
+	name := sn.Project.Name
+	if sn.Series != "" && sn.Series != "main" && !strings.EqualFold(sn.Series, name) {
+		name += " " + sn.Series
+	}
+	ref := sn.Ref
+	if ref == "HEAD" {
+		ref = "latest"
+	}
+	return name + " " + ref
+}
+
+func (s *Server) snapshotPage(ctx context.Context, idText string, m *pageMeta) {
+	id, err := strconv.ParseInt(idText, 10, 64)
+	if err != nil {
+		m.noindex = true
+		return
+	}
+	sn, err := s.St.GetSnapshot(ctx, id)
+	if err != nil || len(sn.Stats) == 0 {
+		m.noindex = true // unknown, or not counted yet
+		return
+	}
+	var t store.Totals
+	type lang struct {
+		Name                             string
+		Files, Code, Comment, Blank, Txt int64
+	}
+	by := map[string]*lang{}
+	for _, r := range sn.Stats {
+		t.Files += r.Files
+		t.Code += r.Code
+		t.Comment += r.Comment
+		t.Blank += r.Blank
+		t.Text += r.Text
+		l := by[r.Language]
+		if l == nil {
+			l = &lang{Name: r.Language}
+			by[r.Language] = l
+		}
+		l.Files += r.Files
+		l.Code += r.Code
+		l.Comment += r.Comment
+		l.Blank += r.Blank
+		l.Txt += r.Text
+	}
+	langs := make([]*lang, 0, len(by))
+	for _, l := range by {
+		langs = append(langs, l)
+	}
+	sort.Slice(langs, func(i, j int) bool {
+		a, b := langs[i], langs[j]
+		if a.Code+a.Comment+a.Blank+a.Txt != b.Code+b.Comment+b.Blank+b.Txt {
+			return a.Code+a.Comment+a.Blank+a.Txt > b.Code+b.Comment+b.Blank+b.Txt
+		}
+		return a.Name < b.Name
+	})
+	if len(langs) > 12 {
+		langs = langs[:12]
+	}
+
+	label := snapshotLabel(sn)
+	date := sn.At.UTC().Format("2006-01-02")
+	when := sn.At.UTC().Format("2 January 2006")
+	esc := escapeSlug(sn.Project.Slug)
+	m.path = "/s/" + strconv.FormatInt(sn.ID, 10)
+	m.title = label + " · " + date + " · histoloc"
+	if sn.Ref == date {
+		m.title = label + " · histoloc" // a daily snapshot is named by its date already
+	}
+	// the numbers first: they are what a searcher wants to see in the result
+	m.description = fmt.Sprintf("%s (%s): %s lines of code, %s comment lines, %s blank lines and %s lines of text in %s files.",
+		label, when, share.Comma(t.Code), share.Comma(t.Comment), share.Comma(t.Blank), share.Comma(t.Text), share.Comma(t.Files))
+	if d := strings.TrimSpace(sn.Project.Description); d != "" {
+		m.description += " " + d
+	} else {
+		m.description += fmt.Sprintf(" How %s grew, release by release, on histoloc.", sn.Project.Name)
+	}
+	m.image = fmt.Sprintf("/og/p/%s.png?v=%d", esc, t.Code)
+
+	measured := []any{
+		map[string]any{"@type": "PropertyValue", "name": "Lines of code", "value": t.Code},
+		map[string]any{"@type": "PropertyValue", "name": "Comment lines", "value": t.Comment},
+		map[string]any{"@type": "PropertyValue", "name": "Blank lines", "value": t.Blank},
+		map[string]any{"@type": "PropertyValue", "name": "Text lines", "value": t.Text},
+		map[string]any{"@type": "PropertyValue", "name": "Files", "value": t.Files},
+	}
+	code := map[string]any{"@type": "SoftwareSourceCode", "name": sn.Project.Name}
+	if sn.Kind != "daily" && sn.Ref != "HEAD" {
+		code["version"] = sn.Ref
+	}
+	commitURL := ""
+	if sn.Project.Repo != "" {
+		code["codeRepository"] = sn.Project.Repo
+		if strings.Contains(sn.Project.Repo, "github.com/") || strings.Contains(sn.Project.Repo, "gitlab.com/") {
+			commitURL = sn.Project.Repo + "/commit/" + sn.Commit
+		}
+	}
+	m.ld = append(m.ld, map[string]any{
+		"@type": "Dataset", "@id": s.abs(m.path) + "#dataset", "url": s.abs(m.path),
+		"name":                label + " lines of code",
+		"description":         m.description,
+		"temporalCoverage":    date,
+		"dateModified":        sn.At.UTC().Format(time.RFC3339),
+		"creator":             map[string]any{"@id": s.abs("/") + "#organization"},
+		"isAccessibleForFree": true,
+		"isPartOf":            map[string]any{"@id": s.abs("/p/"+esc) + "#dataset"},
+		"about":               code,
+		"variableMeasured":    measured,
+		"distribution": map[string]any{"@type": "DataDownload", "encodingFormat": "application/json",
+			"contentUrl": s.abs("/api/snapshots/" + strconv.FormatInt(sn.ID, 10))},
+	}, s.crumbs("/p/"+esc, sn.Project.Name, m.path, label))
+
+	m.body = render(snapshotTpl, map[string]any{
+		"Label": label, "Name": sn.Project.Name, "Description": sn.Project.Description, "Esc": template.URL(esc),
+		"Date": date, "When": when, "Commit": sn.Commit, "CommitURL": template.URL(commitURL), "Repo": template.URL(sn.Project.Repo),
+		"Code": share.Comma(t.Code), "Comment": share.Comma(t.Comment), "Blank": share.Comma(t.Blank), "Text": share.Comma(t.Text),
+		"Files": share.Comma(t.Files), "Total": share.Comma(t.Code + t.Comment + t.Blank + t.Text), "Langs": langs,
+	})
+}
+
 func signedComma(n int64) string {
 	if n > 0 {
 		return "+" + share.Comma(n)
@@ -274,11 +401,13 @@ func (s *Server) webPage(m pageMeta) map[string]any {
 	}
 }
 
-func (s *Server) crumbs(path, name string) map[string]any {
-	return map[string]any{"@type": "BreadcrumbList", "itemListElement": []any{
-		map[string]any{"@type": "ListItem", "position": 1, "name": siteName, "item": s.abs("/")},
-		map[string]any{"@type": "ListItem", "position": 2, "name": name, "item": s.abs(path)},
-	}}
+// crumbs: the site, then pairs of path and name down to the page.
+func (s *Server) crumbs(pathName ...string) map[string]any {
+	items := []any{map[string]any{"@type": "ListItem", "position": 1, "name": siteName, "item": s.abs("/")}}
+	for i := 0; i+1 < len(pathName); i += 2 {
+		items = append(items, map[string]any{"@type": "ListItem", "position": len(items) + 1, "name": pathName[i+1], "item": s.abs(pathName[i])})
+	}
+	return map[string]any{"@type": "BreadcrumbList", "itemListElement": items}
 }
 
 // siteLD describes the site itself; it is on every page.
@@ -395,6 +524,30 @@ var (
 <p>{{.P}}</p>
 {{if .Rows}}<ul>{{range .Rows}}<li><a href="/p/{{.Esc}}">{{.Name}}</a>: {{.Code}} lines of code</li>{{end}}</ul>{{end}}
 </article>`))
+	snapshotTpl = template.Must(template.New("snapshot").Funcs(template.FuncMap{"comma": share.Comma}).Parse(`<article>
+<h1>{{.Label}}</h1>
+<p>{{.Label}}, <time datetime="{{.Date}}">{{.When}}</time>: {{.Code}} lines of code, {{.Comment}} comment lines, {{.Blank}} blank lines and {{.Text}} lines of text in {{.Files}} files ({{.Total}} lines in all, as git counts them).</p>
+{{if .Description}}<p>{{.Description}}</p>{{end}}
+<dl>
+<dt>Lines of code</dt><dd>{{.Code}}</dd>
+<dt>Comment lines</dt><dd>{{.Comment}}</dd>
+<dt>Blank lines</dt><dd>{{.Blank}}</dd>
+<dt>Text lines</dt><dd>{{.Text}}</dd>
+<dt>Files</dt><dd>{{.Files}}</dd>
+<dt>Commit</dt><dd>{{if .CommitURL}}<a href="{{.CommitURL}}" rel="nofollow">{{.Commit}}</a>{{else}}{{.Commit}}{{end}}</dd>
+</dl>
+<table>
+<caption>Lines by language</caption>
+<thead><tr><th scope="col">Language</th><th scope="col">Code</th><th scope="col">Comments</th><th scope="col">Blank</th><th scope="col">Text</th><th scope="col">Files</th></tr></thead>
+<tbody>{{range .Langs}}
+<tr><th scope="row">{{.Name}}</th><td>{{comma .Code}}</td><td>{{comma .Comment}}</td><td>{{comma .Blank}}</td><td>{{comma .Txt}}</td><td>{{comma .Files}}</td></tr>{{end}}
+</tbody>
+</table>
+<nav aria-label="More about {{.Name}}"><ul>
+<li><a href="/p/{{.Esc}}">{{.Name}}: lines of code over time</a></li>
+{{if .Repo}}<li><a href="{{.Repo}}" rel="nofollow">Source repository</a></li>{{end}}
+</ul></nav>
+</article>`))
 	simpleTpl = template.Must(template.New("simple").Parse(`<article>
 <h1>{{.H1}}</h1>
 <p>{{.P}}</p>
@@ -438,6 +591,12 @@ func (s *Server) sitemap(c *gin.Context) {
 		esc := escapeSlug(p.Slug)
 		loc("/p/"+esc, p.LatestAt, "daily")
 		loc("/report/"+esc, p.LatestAt, "weekly")
+	}
+	// releases are what people search for ("Swift 6.0.13"); a sitemap holds at most 50,000 addresses
+	if rs, err := s.St.ReleaseSnapshots(c.Request.Context(), 45000); err == nil {
+		for _, r := range rs {
+			loc("/s/"+strconv.FormatInt(r.ID, 10), &r.At, "monthly")
+		}
 	}
 	b.WriteString("</urlset>\n")
 	c.Header("Cache-Control", "public, max-age=3600")

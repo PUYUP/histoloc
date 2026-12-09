@@ -48,16 +48,44 @@
   let total = $derived(groups.reduce((t, g) => t + g.code, 0));
   let totalLines = $derived(groups.reduce((t, g) => t + g.lines, 0));
   let hasText = $derived(groups.some((g) => g.text > 0));
+  // "Swift 6.0.13", "Swift core 6.0.13", "Rust 2026-12-07": what people search for (same as the server's title)
+  let label = $derived.by(() => {
+    if (!snap) return 'Snapshot';
+    const p = snap.project ?? {};
+    let name = p.name ?? '';
+    if (snap.series && snap.series !== 'main' && snap.series.toLowerCase() !== name.toLowerCase()) name += ' ' + snap.series;
+    return `${name} ${snap.ref === 'HEAD' ? 'latest' : snap.ref}`.trim();
+  });
+  let sums = $derived(groups.reduce((t, g) => ({ comment: t.comment + g.comment, blank: t.blank + g.blank, text: t.text + g.text, files: t.files + g.files }),
+    { comment: 0, blank: 0, text: 0, files: 0 }));
 </script>
 
-<svelte:head><title>{snap?.ref ?? 'Snapshot'} · histoloc</title></svelte:head>
+<svelte:head><title>{label}{snap && snap.ref !== snap.at?.slice(0, 10) ? ` · ${snap.at.slice(0, 10)}` : ''} · histoloc</title></svelte:head>
 
 {#if error}
   <p class="card err">{error}</p>
 {:else if snap}
   <p><button class="link" onclick={() => history.back()}>← back</button></p>
-  <h1>{snap.ref} <span class="muted">· {snap.series}</span></h1>
-  <p class="muted">{day(snap.at)} · commit <code>{snap.commit.slice(0, 12)}</code> · {num(total)} lines of code · {num(totalLines)} total lines with comments and blanks{hasText ? ' and text' : ''}</p>
+  <nav class="crumbs" aria-label="Breadcrumb">
+    <a href="/">histoloc</a> › <a href="/p/{snap.project.slug}">{snap.project.name}</a> › <span>{snap.ref}</span>
+  </nav>
+  <h1>{label}</h1>
+  {#if snap.project.description}<p class="desc">{snap.project.description}</p>{/if}
+  <p class="muted">
+    <time datetime={snap.at}>{day(snap.at)}</time> · commit
+    {#if snap.project.repo && /github\.com\/|gitlab\.com\//.test(snap.project.repo)}
+      <a href="{snap.project.repo}/commit/{snap.commit}" rel="nofollow"><code>{snap.commit.slice(0, 12)}</code></a>
+    {:else}<code>{snap.commit.slice(0, 12)}</code>{/if}
+    · series {snap.series}
+  </p>
+  <dl class="totals">
+    <div><dt>Lines of code</dt><dd>{num(total)}</dd></div>
+    <div><dt>Comment lines</dt><dd>{num(sums.comment)}</dd></div>
+    <div><dt>Blank lines</dt><dd>{num(sums.blank)}</dd></div>
+    {#if hasText}<div><dt>Text lines</dt><dd>{num(sums.text)}</dd></div>{/if}
+    <div><dt>Files</dt><dd>{num(sums.files)}</dd></div>
+    <div><dt>Total lines</dt><dd>{num(totalLines)}</dd></div>
+  </dl>
 
   <div class="card">
     <div class="seg" role="group" aria-label="group by">
@@ -128,6 +156,12 @@
 {/if}
 
 <style>
+  .crumbs { font-size: 13px; color: var(--text-secondary); margin: 4px 0 0; }
+  .desc { margin: 0 0 6px; max-width: 760px; }
+  .totals { display: flex; flex-wrap: wrap; gap: 10px 28px; margin: 12px 0 18px; }
+  .totals div { display: flex; flex-direction: column-reverse; }
+  .totals dt { font-size: 12px; color: var(--text-secondary); }
+  .totals dd { margin: 0; font-size: 20px; font-weight: 600; font-variant-numeric: tabular-nums; }
   h1 { margin: 0; font-size: 24px; }
   .link { border: 0; background: none; padding: 0; color: var(--accent); }
   .err { color: var(--danger); }

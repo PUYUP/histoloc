@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -312,8 +313,17 @@ type ChurnSection struct {
 	Rows    []ChurnRow `json:"rows"`
 }
 
+// SnapshotProject: whose snapshot it is, so the page can say what it is a snapshot of.
+type SnapshotProject struct {
+	Slug        string `json:"slug"`
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Repo        string `json:"repo"` // web address of the repository, without ".git"
+}
+
 type Snapshot struct {
 	Point
+	Project SnapshotProject `json:"project"`
 	Commit  string          `json:"commit"`
 	Metrics json.RawMessage `json:"metrics"`
 	Stats   []StatRow       `json:"stats"`
@@ -325,13 +335,16 @@ func (s *Store) GetSnapshot(ctx context.Context, id int64) (*Snapshot, error) {
 	var sha []byte
 	err := s.DB.QueryRow(ctx, `
 SELECT sn.id, so.series, sn.kind, sn.ref_name, sn.committed_at, sn.v_major, sn.prerelease, sn.commit_sha,
-       COALESCE(sn.metrics, '{}')
-  FROM snapshots sn JOIN sources so ON so.id = sn.source_id WHERE sn.id = $1`, id).
-		Scan(&sn.ID, &sn.Series, &sn.Kind, &sn.Ref, &sn.At, &sn.Major, &sn.Prerelease, &sha, &sn.Metrics)
+       COALESCE(sn.metrics, '{}'), p.slug, p.name, p.description, COALESCE(r.url, '')
+  FROM snapshots sn JOIN sources so ON so.id = sn.source_id JOIN projects p ON p.id = so.project_id
+  LEFT JOIN repos r ON r.id = so.repo_id WHERE sn.id = $1`, id).
+		Scan(&sn.ID, &sn.Series, &sn.Kind, &sn.Ref, &sn.At, &sn.Major, &sn.Prerelease, &sha, &sn.Metrics,
+			&sn.Project.Slug, &sn.Project.Name, &sn.Project.Description, &sn.Project.Repo)
 	if err != nil {
 		return nil, err
 	}
 	sn.Commit = fmt.Sprintf("%x", sha)
+	sn.Project.Repo = strings.TrimSuffix(sn.Project.Repo, ".git")
 	rows, err := s.DB.Query(ctx, `SELECT component, kind, language, files, code, comment, blank, text
 		FROM snapshot_stats WHERE snapshot_id = $1 ORDER BY code DESC`, id)
 	if err != nil {
@@ -607,4 +620,27 @@ SELECT count(*) FILTER (WHERE status = 'queued'),
 		j.Position = nil
 	}
 	return &j, err
+}
+
+// ReleaseSnapshot is a counted release of a listed project, for the sitemap.
+type ReleaseSnapshot struct {
+	ID int64
+	At time.Time
+}
+
+// ReleaseSnapshots lists the counted releases and HEADs of listed projects, newest first.
+func (s *Store) ReleaseSnapshots(ctx context.Context, limit int) ([]ReleaseSnapshot, error) {
+	rows, err := s.DB.Query(ctx, `
+SELECT sn.id, sn.committed_at
+  FROM snapshots sn JOIN sources so ON so.id = sn.source_id JOIN projects p ON p.id = so.project_id
+ WHERE p.listed AND sn.status = 'done' AND sn.kind IN ('tag', 'head') AND sn.committed_at IS NOT NULL
+ ORDER BY sn.committed_at DESC LIMIT $1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (ReleaseSnapshot, error) {
+		var x ReleaseSnapshot
+		err := r.Scan(&x.ID, &x.At)
+		return x, err
+	})
 }
