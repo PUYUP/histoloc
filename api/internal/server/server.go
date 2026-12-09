@@ -62,6 +62,9 @@ func (s *Server) Router() *gin.Engine {
 	r.GET("/badge/*slug", s.badge)
 	r.GET("/og/p/*slug", s.projectCard)
 	r.GET("/og/compare.png", s.compareCard)
+	r.GET("/robots.txt", s.robots)
+	r.GET("/sitemap.xml", s.sitemap)
+	r.GET("/llms.txt", s.llms)
 
 	api := r.Group("/api")
 	api.GET("/health", func(c *gin.Context) {
@@ -372,9 +375,7 @@ func (s *Server) orgs(c *gin.Context) {
 
 // GET /api/index
 func (s *Server) index(c *gin.Context) {
-	r, err := s.cache.get(c.Request.Context(), 0, "home|index", func(ctx context.Context) (any, error) {
-		return s.St.WeeklyIndex(ctx)
-	})
+	r, err := s.indexResult(c.Request.Context())
 	if err != nil {
 		fail(c, err)
 		return

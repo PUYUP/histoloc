@@ -4,9 +4,16 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><path d='M1 14 5 9l3 2 6-8' fill='none' stroke='%23257de0' stroke-width='2'/></svg>" />
+    <meta name="theme-color" content="#f7f7f5" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#111111" media="(prefers-color-scheme: dark)" />
+    <link rel="alternate" type="text/markdown" href="/llms.txt" title="histoloc for language models" />
+    <script>document.documentElement.classList.add('js')</script>
+    <style>html.js #seo { display: none; }</style>
     %sveltekit.head%
   </head>
   <body data-sveltekit-preload-data="hover">
+    <!-- the page as plain HTML for search engines and AI crawlers, filled in by the server; the app draws it for people -->
+    <!--seo-->
     <div style="display: contents">%sveltekit.body%</div>
   </body>
 </html>

@@ -25,6 +25,21 @@
   </nav>
 </header>
 <main>{@render children()}</main>
+<footer>
+  <p>
+    <strong>histoloc</strong> counts every line of a repository's history once: as code, comment, blank or text.
+    Lines of code means code only, read by each language's own reader.
+  </p>
+  <nav aria-label="Site">
+    <a href="/">Projects</a>
+    <a href="/index">Weekly LOC Index</a>
+    <a href="/ai">AI tools</a>
+    <a href="/org">Portfolios</a>
+    <a href="/compare">Compare</a>
+    <a href="/llms.txt">llms.txt</a>
+    <a href="/sitemap.xml">Sitemap</a>
+  </nav>
+</footer>
 
 <style>
   :global(:root) {
@@ -101,7 +116,7 @@
   nav { white-space: nowrap; }
   @media (max-width: 560px) { .tag { display: none; } }
   @media print {
-    header { display: none; }
+    header, footer { display: none; }
     main { padding: 0; max-width: none; }
     :global(:root) {
       color-scheme: light; background: #fff;
@@ -111,4 +126,10 @@
     :global(body) { print-color-adjust: exact; -webkit-print-color-adjust: exact; }
   }
   main { max-width: 1100px; margin: 0 auto; padding: 8px 24px 48px; }
+  footer {
+    max-width: 1100px; margin: 0 auto; padding: 16px 24px 40px;
+    border-top: 1px solid var(--border); color: var(--text-secondary); font-size: 13px;
+  }
+  footer p { margin: 0 0 8px; }
+  footer nav { margin: 0; justify-content: flex-start; flex-wrap: wrap; gap: 6px 16px; white-space: normal; }
 </style>

@@ -1,10 +1,8 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"fmt"
-	"html"
 	"net/url"
 	"strings"
 	"time"
@@ -147,86 +145,10 @@ func compareSlugs(q url.Values) []string {
 	return out
 }
 
-// pageMeta is what search engines and link previews read; they do not run our JavaScript.
-type pageMeta struct{ title, description, path, image string }
-
-func (s *Server) metaFor(ctx context.Context, u *url.URL) pageMeta {
-	m := pageMeta{
-		title:       "histoloc · historical lines of code",
-		description: "Lines of code for every release and every day of a repository's history, with churn, contributors and hotspots.",
-		path:        u.EscapedPath(),
-	}
-	size := func(t *store.Timeline) string { return t.Name + " " + share.Comma(t.Latest.Code) }
-	switch {
-	case strings.HasPrefix(u.Path, "/p/"), strings.HasPrefix(u.Path, "/report/"):
-		slug := strings.Trim(strings.TrimPrefix(strings.TrimPrefix(u.Path, "/report"), "/p"), "/")
-		if t, err := s.St.Headline(ctx, slug); err == nil {
-			m.title = fmt.Sprintf("%s: %s lines of code", t.Name, share.Comma(t.Latest.Code))
-			m.description = fmt.Sprintf("How %s grew to %s lines of code in %s files: size over time, code churn, contributors and hotspots.",
-				t.Name, share.Comma(t.Latest.Code), share.Comma(t.Latest.Files))
-			// apps keep pictures by address for a long time: a new size is a new address
-			m.image = fmt.Sprintf("/og/p/%s.png?v=%d", escapeSlug(t.Slug), t.Latest.Code)
-			m.path = "/p/" + escapeSlug(t.Slug)
-			if strings.HasPrefix(u.Path, "/report/") {
-				m.path = "/report/" + escapeSlug(t.Slug)
-				m.title = t.Name + ": code report"
-			}
-		}
-	case u.Path == "/compare":
-		var names, sizes []string
-		q := url.Values{}
-		var code int64
-		for _, slug := range compareSlugs(u.Query()) {
-			if t, err := s.St.Headline(ctx, slug); err == nil {
-				names, sizes = append(names, t.Name), append(sizes, size(t))
-				q.Add("p", t.Slug)
-				code += t.Latest.Code
-			}
-		}
-		m.title, m.description = "Compare projects · histoloc", "Compare the size of up to three projects over time."
-		if len(names) > 0 {
-			m.title = strings.Join(names, " vs ") + ": lines of code"
-			m.description = "Lines of code today: " + strings.Join(sizes, ", ") + ". See how they grew."
-			if u.Query().Get("from") == "start" {
-				q.Set("from", "start")
-			}
-			m.path += "?" + q.Encode()
-			m.image = fmt.Sprintf("/og/compare.png?%s&v=%d", q.Encode(), code)
-		}
-	}
-	return m
-}
-
 func escapeSlug(slug string) string {
 	segs := strings.Split(slug, "/")
 	for i := range segs {
 		segs[i] = url.PathEscape(segs[i])
 	}
 	return strings.Join(segs, "/")
-}
-
-// withMeta adds the tags to index.html. Absolute addresses are required, so links and pictures
-// need PUBLIC_URL.
-func (s *Server) withMeta(index []byte, m pageMeta) []byte {
-	var b strings.Builder
-	tag := func(attr, name, content string) {
-		fmt.Fprintf(&b, "<meta %s=\"%s\" content=\"%s\" />\n", attr, name, html.EscapeString(content))
-	}
-	fmt.Fprintf(&b, "<title>%s</title>\n", html.EscapeString(m.title))
-	tag("name", "description", m.description)
-	tag("property", "og:type", "website")
-	tag("property", "og:site_name", "histoloc")
-	tag("property", "og:title", m.title)
-	tag("property", "og:description", m.description)
-	if s.Cfg.PublicURL != "" {
-		tag("property", "og:url", s.Cfg.PublicURL+m.path)
-		if m.image != "" {
-			tag("property", "og:image", s.Cfg.PublicURL+m.image)
-			tag("property", "og:image:width", fmt.Sprint(share.W))
-			tag("property", "og:image:height", fmt.Sprint(share.H))
-			tag("property", "og:image:alt", m.title)
-			tag("name", "twitter:card", "summary_large_image")
-		}
-	}
-	return bytes.Replace(index, []byte("</head>"), []byte(b.String()+"</head>"), 1)
 }
