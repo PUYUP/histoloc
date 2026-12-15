@@ -163,6 +163,7 @@ func (s *Server) projectPage(ctx context.Context, u *url.URL, m *pageMeta) {
 		"creator":             map[string]any{"@id": s.abs("/") + "#organization"},
 		"publisher":           map[string]any{"@id": s.abs("/") + "#organization"},
 		"isAccessibleForFree": true,
+		"license":             dataLicense,
 		"variableMeasured":    measured,
 		"distribution": map[string]any{
 			"@type": "DataDownload", "encodingFormat": "application/json",
@@ -384,6 +385,7 @@ func (s *Server) snapshotPage(ctx context.Context, idText string, m *pageMeta) {
 		"dateModified":        sn.At.UTC().Format(time.RFC3339),
 		"creator":             map[string]any{"@id": s.abs("/") + "#organization"},
 		"isAccessibleForFree": true,
+		"license":             dataLicense,
 		"isPartOf":            map[string]any{"@id": s.abs("/p/"+esc) + "#dataset"},
 		"about":               code,
 		"variableMeasured":    measured,
@@ -398,6 +400,10 @@ func (s *Server) snapshotPage(ctx context.Context, idText string, m *pageMeta) {
 		"Files": share.Comma(t.Files), "Total": share.Comma(t.Code + t.Comment + t.Blank + t.Text), "Langs": langs,
 	})
 }
+
+// dataLicense is what the counts on every Dataset page are published under:
+// they are facts about public code, free to reuse without credit.
+const dataLicense = "https://creativecommons.org/publicdomain/zero/1.0/"
 
 func signedComma(n int64) string {
 	if n > 0 {
