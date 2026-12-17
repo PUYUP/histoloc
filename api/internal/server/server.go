@@ -66,7 +66,8 @@ func (s *Server) Router() *gin.Engine {
 	r.GET("/sitemap.xml", s.sitemap)
 	r.GET("/llms.txt", s.llms)
 
-	api := r.Group("/api")
+	// pages draw from /api/, so crawlers may fetch it, but its JSON is no search result of its own
+	api := r.Group("/api", func(c *gin.Context) { c.Header("X-Robots-Tag", "noindex") })
 	api.GET("/health", func(c *gin.Context) {
 		if err := s.St.DB.Ping(c); err != nil {
 			c.JSON(503, gin.H{"ok": false})
@@ -1013,8 +1014,15 @@ func (s *Server) spa(c *gin.Context) {
 			c.String(503, "frontend not built")
 			return
 		}
+		m := s.metaFor(c.Request.Context(), c.Request.URL)
+		status := 200
+		if m.down {
+			// a database hiccup must not tell search engines to drop a real page: 503 asks them to come back
+			status = 503
+			c.Header("Retry-After", "300")
+		}
 		c.Header("Cache-Control", "no-cache")
-		c.Data(200, "text/html; charset=utf-8", s.withMeta(b, s.metaFor(c.Request.Context(), c.Request.URL)))
+		c.Data(status, "text/html; charset=utf-8", s.withMeta(b, m))
 		return
 	}
 	if strings.HasPrefix(p, "_app/immutable/") {

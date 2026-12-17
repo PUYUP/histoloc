@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"html/template"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/jackc/pgx/v5"
 
 	"histoloc/api/internal/share"
 	"histoloc/api/internal/store"
@@ -35,6 +37,7 @@ const (
 type pageMeta struct {
 	title, description, path, image string
 	noindex                         bool
+	down                            bool          // the numbers could not be read: try again later, keep the page
 	ld                              []any         // JSON-LD nodes of the page, beside the site's own
 	body                            template.HTML // the page's content for readers without JavaScript
 }
@@ -107,7 +110,7 @@ func (s *Server) projectPage(ctx context.Context, u *url.URL, m *pageMeta) {
 	slug := strings.Trim(strings.TrimPrefix(strings.TrimPrefix(u.Path, "/report"), "/p"), "/")
 	t, err := s.St.Headline(ctx, slug)
 	if err != nil {
-		m.noindex = true
+		m.noindex, m.down = true, !errors.Is(err, pgx.ErrNoRows)
 		return
 	}
 	l := t.Latest
@@ -304,6 +307,7 @@ func (s *Server) snapshotPage(ctx context.Context, idText string, m *pageMeta) {
 	sn, err := s.St.GetSnapshot(ctx, id)
 	if err != nil || len(sn.Stats) == 0 {
 		m.noindex = true // unknown, or not counted yet
+		m.down = err != nil && !errors.Is(err, pgx.ErrNoRows)
 		return
 	}
 	var t store.Totals
